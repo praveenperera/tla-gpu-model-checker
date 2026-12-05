@@ -127,20 +127,36 @@ See [docs/fuzzing.md](../docs/fuzzing.md#generated-campaigns-fuzz-diff).
 
 ## Crate packaging
 
-`cargo xtask package-check` checks that each workspace crate's `cargo package` tarball would
-build on its own. It lists each crate's files with `cargo package --list` and fails on any of
+`cargo xtask package-check` is a fast static preflight for whether each workspace crate's
+`cargo package` tarball is self-contained. It lists each crate's files with
+`cargo package --list`, walks the module graph from Cargo's targets, and fails on any of
 these:
 
 - a normal or build path dependency with no version (cargo drops path-only dev dependencies)
-- a `#[path]`, `include!`, `include_str!` or `include_bytes!` path, plain or raw string, that
-  leaves the crate or names a file the tarball omits
-- a string starting with `..` in a statement that names `CARGO_MANIFEST_DIR`
-- a gzipped tarball over crates.io's 10 MiB limit
+  or an explicit wildcard `*` version (which crates.io rejects)
+- a `#[path]` or `#[cfg_attr(..., path = "...")]` attribute (resolving inline module
+  directories as rustc does), or an `include!`, `include_str!` or `include_bytes!` call
+  (with `(`, `{` or `[` delimiters, plain/escaped/raw strings, or
+  `concat!(env!("CARGO_MANIFEST_DIR"), ...)`) that leaves the crate or names a file the
+  tarball omits
+- a `CARGO_MANIFEST_DIR` path expression or local variable binding (including `.parent()`,
+  `.join(...)`, `.push(...)` and `.pop()` chains in `build.rs` or source files) that climbs
+  outside the crate
+- a `.crate` archive over crates.io's 10 MiB limit (measured from
+  `cargo package --no-verify --allow-dirty --offline` when Cargo can package the crate,
+  falling back to a local tar+gzip estimate when unpublished or unversioned dependencies
+  prevent packaging yet)
 
-Includes in tests, examples and items under `#[cfg(test)]` are counted but do not fail the
-check (`--verbose` lists them). Blockers left for the final rename and fold sit in
-`KNOWN_BLOCKERS` in `xtask/src/package_check.rs`. The check also fails when a listed blocker
-is gone, so the list only shrinks.
+Static scanning covers manifest dependencies, literal/concat include paths, local
+`CARGO_MANIFEST_DIR` chains and archive size; full compilation verification of unpacked
+archives (such as dynamic `build.rs` logic or macro-generated paths) comes from running
+`cargo package` once dependencies resolve from published crates.
+
+Includes in test, example and bench targets and items or modules reachable only behind
+test-only `#[cfg(...)]` predicates (whether leaving the crate or omitted from the tarball)
+are counted but do not fail the check (`--verbose` lists them). Blockers left for the final
+rename and fold sit in `KNOWN_BLOCKERS` in `xtask/src/package_check.rs`. The check also
+fails when a listed blocker is gone, so the list only shrinks.
 
 ## PlusCal translation parity
 

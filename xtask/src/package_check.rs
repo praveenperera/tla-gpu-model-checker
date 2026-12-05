@@ -1,13 +1,15 @@
-//! `cargo xtask package-check`: whether each workspace crate would build from its own
-//! `cargo package` tarball, with nothing from the rest of the repository around it.
+//! `cargo xtask package-check`: whether each workspace crate's `cargo package` tarball has
+//! obvious blockers to building on its own, with nothing from the rest of the repository
+//! around it.
 //!
-//! A crate passes when every internal path dependency also names a version, every source
-//! file the tarball compiles includes only files inside the tarball, and the files stay
-//! under crates.io's upload limit. Blockers the final rename and fold will remove are listed
-//! in [`KNOWN_BLOCKERS`]; the check fails on a blocker that is not listed and on a listed
-//! one that no longer occurs, so the list only shrinks
+//! A crate passes when every internal path dependency also names a concrete (non-wildcard)
+//! version, every source file the tarball compiles includes only files inside the tarball,
+//! build scripts and `CARGO_MANIFEST_DIR` paths stay inside the crate, and the `.crate`
+//! archive stays under crates.io's upload limit. Blockers the final rename and fold will
+//! remove are listed in [`KNOWN_BLOCKERS`]; the check fails on a blocker that is not listed
+//! and on a listed one that no longer occurs, so the list only shrinks
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::fmt;
 use std::io::Write;
 use std::path::{Component, Path, PathBuf};
@@ -22,15 +24,19 @@ use crate::util;
 /// crates.io refuses a `.crate` file, the gzipped tarball, larger than this
 pub const CRATES_IO_LIMIT: u64 = 10 << 20;
 
-/// Out-of-crate includes left for the final rename and fold, as (crate, source file
-/// relative to the crate, included path as written). Folding the backends into the
-/// single `warpspec` crate puts model/ and host/'s shared files inside one crate root
+/// Out-of-crate includes and unversioned path dependencies left for the final rename and
+/// fold, as (crate, source file relative to the crate, included path or dependency name).
+/// Folding the backends into the single `warpspec` crate puts model/ and host/'s shared
+/// files inside one crate root
 pub const KNOWN_BLOCKERS: &[(&str, &str, &str)] = &[
     ("warpspec-cuda", "src/lib.rs", "../../host/src/memory.rs"),
     ("warpspec-cuda", "src/lib.rs", "../../model/cset.rs"),
     ("warpspec-cuda", "src/spill.rs", "../../model/spill.rs"),
     ("warpspec-metal", "src/lib.rs", "../../model/cset.rs"),
     ("warpspec-metal", "src/lib.rs", "../../host/src/memory.rs"),
+    // build scripts that climb to the repository root before packaged layouts land
+    ("warpspec-ptx", "build.rs", ".."),
+    ("warpspec", "build.rs", ".."),
     // the CLI depends on the unpackaged tla-gpu-host, so it keeps plain path dependencies
     // until the fold makes it the one published crate
     ("warpspec", "Cargo.toml", "tla-gpu-host"),
@@ -45,10 +51,10 @@ pub const KNOWN_BLOCKERS: &[(&str, &str, &str)] = &[
     ("warpspec", "Cargo.toml", "warpspec-trace"),
 ];
 
-/// Why a crate's tarball would not build on its own
+/// Why a crate's tarball would not build or publish on its own
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Blocker {
-    /// A source file includes a path outside the crate root
+    /// A source file includes or reads a path outside the crate root
     OutsideCrate {
         /// The including file, relative to the crate root
         file: PathBuf,
@@ -81,6 +87,13 @@ pub enum Blocker {
         /// The dependency's package name
         dependency: String,
     },
+    /// A path dependency with an explicit wildcard version, which crates.io rejects
+    WildcardVersion {
+        /// The dependency's package name
+        dependency: String,
+        /// The wildcard version requirement as written in the manifest
+        req: String,
+    },
     /// The gzipped tarball of the listed files passes crates.io's limit
     TooLarge {
         /// Its size in bytes
@@ -96,7 +109,10 @@ impl Blocker {
                 Some((file.display().to_string(), target.clone()))
             }
             Self::Unversioned { dependency } => Some(("Cargo.toml".to_owned(), dependency.clone())),
-            Self::TestOnly { .. } | Self::NotPackaged { .. } | Self::TooLarge { .. } => None,
+            Self::TestOnly { .. }
+            | Self::NotPackaged { .. }
+            | Self::WildcardVersion { .. }
+            | Self::TooLarge { .. } => None,
         }
     }
 }
@@ -122,6 +138,10 @@ impl fmt::Display for Blocker {
             Self::Unversioned { dependency } => {
                 write!(f, "path dependency {dependency} has no version")
             }
+            Self::WildcardVersion { dependency, req } => write!(
+                f,
+                "path dependency {dependency} uses wildcard version \"{req}\", which crates.io rejects"
+            ),
             Self::TooLarge { bytes } => write!(
                 f,
                 "the files pack to {bytes} bytes, over crates.io's {CRATES_IO_LIMIT}"
@@ -135,11 +155,11 @@ impl fmt::Display for Blocker {
 pub struct CrateReport {
     /// The package name
     pub name: String,
-    /// The size in bytes of the gzipped tarball of the packaged files
+    /// The size in bytes of the `.crate` archive (or fallback tar+gzip estimate)
     pub bytes: u64,
     /// How many files the tarball holds
     pub files: usize,
-    /// Everything that keeps the tarball from building on its own
+    /// Everything that keeps the tarball from building or publishing on its own
     pub blockers: Vec<Blocker>,
 }
 
@@ -147,23 +167,35 @@ pub struct CrateReport {
 struct Metadata {
     packages: Vec<Package>,
     workspace_members: Vec<String>,
+    workspace_root: PathBuf,
 }
 
 #[derive(Deserialize)]
 struct Package {
     id: String,
     name: String,
+    version: String,
     manifest_path: PathBuf,
     dependencies: Vec<Dependency>,
+    #[serde(default)]
+    targets: Vec<Target>,
+}
+
+#[derive(Debug, Deserialize)]
+struct Target {
+    kind: Vec<String>,
+    src_path: PathBuf,
 }
 
 #[derive(Debug, Deserialize)]
 struct Dependency {
     name: String,
+    rename: Option<String>,
     req: String,
     path: Option<PathBuf>,
     /// `None` for a normal dependency
     kind: Option<DependencyKind>,
+    target: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
@@ -173,15 +205,101 @@ enum DependencyKind {
     Build,
 }
 
-/// The path dependencies `cargo package` refuses for having no version. It drops a
-/// path-only dev dependency from the published manifest instead
-fn unversioned(dependencies: &[Dependency]) -> Vec<Blocker> {
+fn is_test_only_target(target: &Target) -> bool {
+    !target.kind.is_empty()
+        && target
+            .kind
+            .iter()
+            .all(|k| matches!(k.as_str(), "test" | "example" | "bench"))
+}
+
+/// Looks up the explicit `version` requirement written for `dep` in `manifest` (resolving
+/// `workspace = true` against `workspace_manifest`), returning `None` when no version key
+/// is specified
+fn manifest_dep_version(
+    dep: &Dependency,
+    manifest: Option<&toml::Value>,
+    workspace_manifest: Option<&toml::Value>,
+) -> Option<String> {
+    let manifest = manifest?;
+    let section = match dep.kind {
+        None => "dependencies",
+        Some(DependencyKind::Build) => "build-dependencies",
+        Some(DependencyKind::Dev) => return None,
+    };
+    let key = dep.rename.as_deref().unwrap_or(&dep.name);
+    let entry = find_dep_entry(manifest, section, dep.target.as_deref(), key)?;
+    let resolved = if entry
+        .as_table()
+        .and_then(|t| t.get("workspace"))
+        .and_then(toml::Value::as_bool)
+        == Some(true)
+    {
+        workspace_manifest?
+            .get("workspace")?
+            .get("dependencies")?
+            .get(key)?
+    } else {
+        entry
+    };
+    match resolved {
+        toml::Value::String(ver) => Some(ver.clone()),
+        toml::Value::Table(tbl) => tbl
+            .get("version")
+            .and_then(toml::Value::as_str)
+            .map(str::to_owned),
+        _ => None,
+    }
+}
+
+fn find_dep_entry<'a>(
+    manifest: &'a toml::Value,
+    section: &str,
+    target_cfg: Option<&str>,
+    key: &str,
+) -> Option<&'a toml::Value> {
+    if let Some(cfg) = target_cfg {
+        let targets = manifest.get("target")?.as_table()?;
+        if let Some(entry) = targets
+            .get(cfg)
+            .and_then(|t| t.get(section))
+            .and_then(|s| s.get(key))
+        {
+            return Some(entry);
+        }
+        // cfg strings in Cargo.toml may differ in whitespace from cargo metadata's form
+        for tbl in targets.values() {
+            if let Some(entry) = tbl.get(section).and_then(|s| s.get(key)) {
+                return Some(entry);
+            }
+        }
+        return None;
+    }
+    manifest.get(section)?.get(key)
+}
+
+/// Checks path dependencies that `cargo metadata` reports with `req == "*"`, distinguishing
+/// a missing version (which `cargo package` refuses) from an explicit wildcard version
+/// (which crates.io refuses). Path-only dev dependencies are dropped by `cargo package`
+fn dependency_blockers(
+    dependencies: &[Dependency],
+    manifest: Option<&toml::Value>,
+    workspace_manifest: Option<&toml::Value>,
+) -> Vec<Blocker> {
     dependencies
         .iter()
         .filter(|d| d.path.is_some() && d.req == "*" && d.kind != Some(DependencyKind::Dev))
-        .map(|d| Blocker::Unversioned {
-            dependency: d.name.clone(),
-        })
+        .map(
+            |d| match manifest_dep_version(d, manifest, workspace_manifest) {
+                Some(req) => Blocker::WildcardVersion {
+                    dependency: d.name.clone(),
+                    req,
+                },
+                None => Blocker::Unversioned {
+                    dependency: d.name.clone(),
+                },
+            },
+        )
         .collect()
 }
 
@@ -258,6 +376,7 @@ pub fn check_workspace(root: &Path) -> Result<Vec<CrateReport>> {
     }
     let metadata: Metadata =
         serde_json::from_slice(&output.stdout).wrap_err("parsing cargo metadata")?;
+    let workspace_manifest = read_toml(&metadata.workspace_root.join("Cargo.toml"));
     let members: BTreeSet<&str> = metadata
         .workspace_members
         .iter()
@@ -267,32 +386,41 @@ pub fn check_workspace(root: &Path) -> Result<Vec<CrateReport>> {
         .packages
         .iter()
         .filter(|p| members.contains(p.id.as_str()))
-        .map(|p| check_crate(root, p))
+        .map(|p| check_crate(root, p, workspace_manifest.as_ref()))
         .collect::<Result<Vec<_>>>()?;
     reports.sort_by(|a, b| a.name.cmp(&b.name));
     Ok(reports)
 }
 
-fn check_crate(root: &Path, package: &Package) -> Result<CrateReport> {
+fn read_toml(path: &Path) -> Option<toml::Value> {
+    let text = std::fs::read_to_string(path).ok()?;
+    toml::from_str(&text).ok()
+}
+
+fn check_crate(
+    root: &Path,
+    package: &Package,
+    workspace_manifest: Option<&toml::Value>,
+) -> Result<CrateReport> {
     let dir = package
         .manifest_path
         .parent()
         .ok_or_else(|| eyre!("{} has no directory", package.manifest_path.display()))?;
     let listed = list_files(root, &package.name)?;
+    let crate_manifest = read_toml(&package.manifest_path);
 
-    let mut blockers = unversioned(&package.dependencies);
+    let mut blockers = dependency_blockers(
+        &package.dependencies,
+        crate_manifest.as_ref(),
+        workspace_manifest,
+    );
 
-    let bytes = packed_size(dir, &root.join("Cargo.lock"), &listed)?;
+    let bytes = packed_size(root, package, dir, &root.join("Cargo.lock"), &listed)?;
     if bytes > CRATES_IO_LIMIT {
         blockers.push(Blocker::TooLarge { bytes });
     }
 
-    for file in listed.iter().filter(|f| is_rust(f)) {
-        let Ok(text) = std::fs::read_to_string(dir.join(file)) else {
-            continue;
-        };
-        blockers.extend(include_blockers(file, &text, &listed));
-    }
+    blockers.extend(scan_crate_sources(dir, &package.targets, &listed));
     blockers.sort();
     blockers.dedup();
 
@@ -304,17 +432,90 @@ fn check_crate(root: &Path, package: &Package) -> Result<CrateReport> {
     })
 }
 
-/// The size of the gzipped tarball of `listed`, the files under `dir`. Cargo generates
-/// three of them: Cargo.toml.orig is the manifest, the normalized Cargo.toml is counted as
-/// the manifest again, Cargo.lock as `lock` (the workspace's, a superset of the crate's)
-/// and .cargo_vcs_info.json is left out. This is a few KiB from what `cargo package`
-/// writes, which needs a crate's dependencies published first
-fn packed_size(dir: &Path, lock: &Path, listed: &BTreeSet<PathBuf>) -> Result<u64> {
+/// Measures the `.crate` archive size. Prefers Cargo's actual `cargo package --no-verify`
+/// output so threshold checks match crates.io's limit to the byte; falls back to a local
+/// tar+gzip estimate when Cargo cannot package the crate yet (for example because of an
+/// unpublished sibling dependency or an unversioned path dependency)
+fn packed_size(
+    root: &Path,
+    package: &Package,
+    dir: &Path,
+    lock: &Path,
+    listed: &BTreeSet<PathBuf>,
+) -> Result<u64> {
+    if let Some(exact) = cargo_crate_size(root, package) {
+        return Ok(exact);
+    }
+    estimated_packed_size(dir, lock, listed, &package.name, &package.version)
+}
+
+/// Runs `cargo package --no-verify --allow-dirty --offline` into a temporary target
+/// directory and returns the exact byte length of the generated `.crate` archive when
+/// packaging succeeds
+fn cargo_crate_size(root: &Path, package: &Package) -> Option<u64> {
+    // keep scratch output under CARGO_TARGET_DIR when it exists so build artifacts stay off tmpfs
+    let tmp = std::env::var_os("CARGO_TARGET_DIR")
+        .map(PathBuf::from)
+        .filter(|dir| dir.is_dir())
+        .and_then(|dir| {
+            tempfile::Builder::new()
+                .prefix("package-check-")
+                .tempdir_in(dir)
+                .ok()
+        })
+        .or_else(|| tempfile::tempdir().ok())?;
+    let output = util::cargo()
+        .args([
+            "package",
+            "--no-verify",
+            "--allow-dirty",
+            "--offline",
+            "--target-dir",
+        ])
+        .arg(tmp.path())
+        .args(["-p", &package.name])
+        .current_dir(root)
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let archive = tmp
+        .path()
+        .join("package")
+        .join(format!("{}-{}.crate", package.name, package.version));
+    std::fs::metadata(archive).ok().map(|m| m.len())
+}
+
+/// Fallback compressed tarball estimate over `listed` when `cargo package --no-verify`
+/// cannot run yet
+fn estimated_packed_size(
+    dir: &Path,
+    lock: &Path,
+    listed: &BTreeSet<PathBuf>,
+    name: &str,
+    version: &str,
+) -> Result<u64> {
+    let prefix = PathBuf::from(format!("{name}-{version}"));
     let mut archive = tar::Builder::new(GzEncoder::new(
         CountingSink::default(),
         Compression::default(),
     ));
     for file in listed {
+        let entry_name = prefix.join(file);
+        if file == Path::new(".cargo_vcs_info.json") && !dir.join(file).is_file() {
+            // placeholder matching Cargo's generated VCS metadata size
+            let vcs =
+                br#"{"git":{"sha1":"0000000000000000000000000000000000000000"},"path_in_vcs":""}"#;
+            let mut header = tar::Header::new_gnu();
+            header.set_size(vcs.len() as u64);
+            header.set_mode(0o644);
+            header.set_cksum();
+            archive
+                .append_data(&mut header, &entry_name, &vcs[..])
+                .wrap_err("archiving .cargo_vcs_info.json")?;
+            continue;
+        }
         let source = match file.to_str() {
             Some("Cargo.toml.orig") => dir.join("Cargo.toml"),
             Some("Cargo.lock") if !dir.join("Cargo.lock").is_file() => lock.to_path_buf(),
@@ -324,7 +525,7 @@ fn packed_size(dir: &Path, lock: &Path, listed: &BTreeSet<PathBuf>) -> Result<u6
             continue;
         }
         archive
-            .append_path_with_name(&source, file)
+            .append_path_with_name(&source, &entry_name)
             .wrap_err_with(|| format!("archiving {}", source.display()))?;
     }
     let sink = archive.into_inner()?.finish()?;
@@ -370,164 +571,1204 @@ fn list_files(root: &Path, name: &str) -> Result<BTreeSet<PathBuf>> {
         .collect())
 }
 
+/// A child module file discovered while scanning a source file
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct ChildModule {
+    file: PathBuf,
+    in_test: bool,
+    via_path_attr: bool,
+}
+
+/// How a source file is loaded in the crate's module tree
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FileRole {
+    in_test: bool,
+    is_crate_root: bool,
+    via_path_attr: bool,
+}
+
+/// Walks every Cargo target's module graph so files reached from production targets are
+/// checked as production code (even if named `tests.rs`), while files reached only through
+/// test/example/bench targets or test-only `#[cfg(...)]` modules are classified as test code
+fn scan_crate_sources(dir: &Path, targets: &[Target], listed: &BTreeSet<PathBuf>) -> Vec<Blocker> {
+    let mut prod_queue: VecDeque<(PathBuf, bool, bool)> = VecDeque::new();
+    let mut test_queue: VecDeque<(PathBuf, bool, bool)> = VecDeque::new();
+
+    for target in targets {
+        let Ok(rel) = target.src_path.strip_prefix(dir) else {
+            continue;
+        };
+        let rel = rel.to_path_buf();
+        if !listed.contains(&rel) {
+            continue;
+        }
+        if is_test_only_target(target) {
+            test_queue.push_back((rel, true, false));
+        } else {
+            prod_queue.push_back((rel, true, false));
+        }
+    }
+
+    let mut roles: BTreeMap<PathBuf, FileRole> = BTreeMap::new();
+    let mut blockers = Vec::new();
+
+    // Phase 1: production targets and every module reachable without a test-only cfg
+    while let Some((file, is_crate_root, via_path_attr)) = prod_queue.pop_front() {
+        if roles.contains_key(&file) {
+            continue;
+        }
+        let role = FileRole {
+            in_test: false,
+            is_crate_root,
+            via_path_attr,
+        };
+        roles.insert(file.clone(), role);
+        let Ok(text) = std::fs::read_to_string(dir.join(&file)) else {
+            continue;
+        };
+        let (found, children) = scan_file(&file, &text, listed, role);
+        blockers.extend(found);
+        for child in children {
+            if !listed.contains(&child.file) {
+                continue;
+            }
+            if child.in_test {
+                test_queue.push_back((child.file, false, child.via_path_attr));
+            } else {
+                prod_queue.push_back((child.file, false, child.via_path_attr));
+            }
+        }
+    }
+
+    // Phase 2: test/example/bench targets and modules reached only behind test-only cfgs
+    while let Some((file, is_crate_root, via_path_attr)) = test_queue.pop_front() {
+        if roles.contains_key(&file) {
+            continue;
+        }
+        let role = FileRole {
+            in_test: true,
+            is_crate_root,
+            via_path_attr,
+        };
+        roles.insert(file.clone(), role);
+        let Ok(text) = std::fs::read_to_string(dir.join(&file)) else {
+            continue;
+        };
+        let (found, children) = scan_file(&file, &text, listed, role);
+        blockers.extend(found);
+        for child in children {
+            if listed.contains(&child.file) {
+                test_queue.push_back((child.file, false, child.via_path_attr));
+            }
+        }
+    }
+
+    // Phase 3: any remaining packaged `.rs` files not reached from a target's module graph
+    for file in listed.iter().filter(|f| is_rust(f)) {
+        if roles.contains_key(file) {
+            continue;
+        }
+        let Ok(text) = std::fs::read_to_string(dir.join(file)) else {
+            continue;
+        };
+        let role = default_file_role(file);
+        let (found, _) = scan_file(file, &text, listed, role);
+        blockers.extend(found);
+    }
+
+    blockers
+}
+
+/// Default role for a file scanned standalone without Cargo target metadata: only files
+/// under top-level `tests/`, `examples/`, or `benches/` directories are test-only
+fn default_file_role(file: &Path) -> FileRole {
+    let in_test = is_test_target_dir(file);
+    let is_crate_root = in_test
+        || file
+            .file_name()
+            .is_some_and(|n| n == "lib.rs" || n == "main.rs" || n == "build.rs");
+    FileRole {
+        in_test,
+        is_crate_root,
+        via_path_attr: false,
+    }
+}
+
+/// Whether `file` lives under a Cargo test, example, or bench target directory
+fn is_test_target_dir(file: &Path) -> bool {
+    matches!(
+        file.components().next(),
+        Some(Component::Normal(part)) if part == "tests" || part == "examples" || part == "benches"
+    )
+}
+
 /// The includes in `text`, the source of the packaged file `file`, that point outside the
-/// crate or at a file `listed` leaves out. Covers `#[path]`, `include!`, `include_str!`
-/// and `include_bytes!` with a literal path (plain or raw string), and a string starting
-/// with `..` in the statement that names `CARGO_MANIFEST_DIR`. An item under
-/// `#[cfg(test)]` is test code up to the end of that item
+/// crate or at a file `listed` leaves out. Covers `#[path]`, `#[cfg_attr(..., path = "...")]`,
+/// `include!`, `include_str!` and `include_bytes!` (with `(`, `{`, or `[` delimiters, plain
+/// or raw strings, or `concat!(env!("CARGO_MANIFEST_DIR"), ...)`), and `CARGO_MANIFEST_DIR`
+/// paths (direct or through local bindings) that climb outside the crate
 pub fn include_blockers(file: &Path, text: &str, listed: &BTreeSet<PathBuf>) -> Vec<Blocker> {
-    let base = file.parent().unwrap_or(Path::new(""));
-    let test_file = is_test_file(file);
+    scan_file(file, text, listed, default_file_role(file)).0
+}
+
+/// A `path = "..."` directive extracted from `#[path = "..."]` or `#[cfg_attr(..., path = "...")]`
+#[derive(Debug, Clone)]
+struct PathAttr {
+    target: String,
+    line: usize,
+    /// True when the enclosing `cfg_attr` predicate requires `cfg(test)`
+    test_only: bool,
+    /// True when the path attribute is unconditional (plain `#[path]` or `#[cfg_attr(all(), ...)]`)
+    unconditional: bool,
+}
+
+/// State of a path expression or local variable derived from `CARGO_MANIFEST_DIR`
+#[derive(Debug, Clone)]
+enum ManifestPathState {
+    /// Inside the crate root at this relative path (`""` is the crate root itself)
+    Inside(PathBuf),
+    /// Already climbed outside the crate root (already reported at the climbing step)
+    Outside,
+}
+
+/// Lexical scope frame for one `{ ... }` block (or the file root)
+#[derive(Debug, Clone)]
+struct BraceFrame {
+    in_test: bool,
+    /// Directory against which `#[path = "..."]` resolves in this frame
+    path_dir: PathBuf,
+    /// Directory against which plain `mod name;` and inline `mod name { ... }` resolve
+    child_base: PathBuf,
+    /// Local bindings in this block (`None` shadows an outer binding with a non-manifest value)
+    manifest_vars: HashMap<String, Option<ManifestPathState>>,
+}
+
+/// Outer attributes accumulated immediately before an item, field, arm, or expression
+#[derive(Debug, Clone)]
+struct PendingAttrs {
+    brace: usize,
+    paren: usize,
+    bracket: usize,
+    test_only: bool,
+    paths: Vec<PathAttr>,
+    is_item_decl: bool,
+    seen_eq: bool,
+    mod_name: Option<String>,
+}
+
+impl PendingAttrs {
+    fn at_depth(&self, brace: usize, paren: usize, bracket: usize) -> bool {
+        self.brace == brace && self.paren == paren && self.bracket == bracket
+    }
+}
+
+fn make_blocker(
+    file: &Path,
+    line: usize,
+    target: &str,
+    in_test: bool,
+    inside_crate: bool,
+) -> Blocker {
+    let file = file.to_path_buf();
+    let target = target.to_owned();
+    match (in_test, inside_crate) {
+        (true, _) => Blocker::TestOnly { file, line, target },
+        (false, false) => Blocker::OutsideCrate { file, line, target },
+        (false, true) => Blocker::NotPackaged { file, line, target },
+    }
+}
+
+fn check_resolved_path(
+    file: &Path,
+    base: &Path,
+    target: &str,
+    line: usize,
+    in_test: bool,
+    listed: &BTreeSet<PathBuf>,
+) -> (Option<Blocker>, Option<PathBuf>) {
+    match normalize(&base.join(target)) {
+        None => (Some(make_blocker(file, line, target, in_test, false)), None),
+        Some(inside) if !listed.contains(&inside) => (
+            Some(make_blocker(file, line, target, in_test, true)),
+            Some(inside),
+        ),
+        Some(inside) => (None, Some(inside)),
+    }
+}
+
+fn lookup_manifest_var(frames: &[BraceFrame], name: &str) -> Option<ManifestPathState> {
+    for frame in frames.iter().rev() {
+        if let Some(entry) = frame.manifest_vars.get(name) {
+            return entry.clone();
+        }
+    }
+    None
+}
+
+fn update_manifest_var(frames: &mut [BraceFrame], name: &str, state: ManifestPathState) {
+    for frame in frames.iter_mut().rev() {
+        if let Some(entry) = frame.manifest_vars.get_mut(name) {
+            *entry = Some(state);
+            return;
+        }
+    }
+}
+
+fn scan_file(
+    file: &Path,
+    text: &str,
+    listed: &BTreeSet<PathBuf>,
+    role: FileRole,
+) -> (Vec<Blocker>, Vec<ChildModule>) {
+    let file_dir = file.parent().unwrap_or(Path::new("")).to_path_buf();
+    let top_child_base = if role.is_crate_root
+        || role.via_path_attr
+        || file.file_name().is_some_and(|n| n == "mod.rs")
+    {
+        file_dir.clone()
+    } else {
+        file_dir.join(file.file_stem().unwrap_or_default())
+    };
+
     let tokens = tokenize(text);
-    let mut scope = TestScope::default();
-    let mut manifest_dir = false;
+    let mut frames = vec![BraceFrame {
+        in_test: role.in_test,
+        path_dir: file_dir.clone(),
+        child_base: top_child_base,
+        manifest_vars: HashMap::new(),
+    }];
+
+    let mut brace_depth = 0usize;
+    let mut paren_depth = 0usize;
+    let mut bracket_depth = 0usize;
+    let mut pending: Option<PendingAttrs> = None;
+
+    // Statement-scoped CARGO_MANIFEST_DIR tracking
+    let mut stmt_let_target: Option<String> = None;
+    let mut stmt_let_eq_seen = false;
+    let mut stmt_manifest: Option<ManifestPathState> = None;
+    let mut stmt_active_var: Option<String> = None;
+
     let mut out = Vec::new();
+    let mut children = Vec::new();
 
-    for (index, token) in tokens.iter().enumerate() {
-        let in_test = test_file || scope.in_test();
-        let at = |offset: usize| tokens.get(index + offset).map(|t| &t.kind);
-        let blocker = |target: &str, line: usize, inside_crate: bool| {
-            let file = file.to_path_buf();
-            let target = target.to_owned();
-            match (in_test, inside_crate) {
-                (true, false) => Some(Blocker::TestOnly { file, line, target }),
-                (false, false) => Some(Blocker::OutsideCrate { file, line, target }),
-                (false, true) => Some(Blocker::NotPackaged { file, line, target }),
-                (true, true) => None,
+    let flush_pending_paths = |pending: &mut Option<PendingAttrs>,
+                               frame: &BraceFrame,
+                               out: &mut Vec<Blocker>,
+                               children: &mut Vec<ChildModule>| {
+        if let Some(p) = pending.take() {
+            let item_in_test = frame.in_test || p.test_only;
+            for attr in &p.paths {
+                let eff_test = item_in_test || attr.test_only;
+                let (blk, resolved) = check_resolved_path(
+                    file,
+                    &frame.path_dir,
+                    &attr.target,
+                    attr.line,
+                    eff_test,
+                    listed,
+                );
+                out.extend(blk);
+                if let Some(inside) = resolved
+                    && is_rust(&inside)
+                {
+                    children.push(ChildModule {
+                        file: inside,
+                        in_test: eff_test,
+                        via_path_attr: true,
+                    });
+                }
             }
-        };
+        }
+    };
 
-        // `#[path = "..."]` and `include*!("...")`
-        let included = match (&token.kind, at(1), at(2), at(3)) {
-            (
-                Kind::Punct('#'),
-                Some(Kind::Punct('[')),
-                Some(Kind::Ident(id)),
-                Some(Kind::Punct('=')),
-            ) if id == "path" => tokens.get(index + 4),
-            (Kind::Ident(id), Some(Kind::Punct('!')), Some(Kind::Punct('(')), _)
-                if matches!(id.as_str(), "include" | "include_str" | "include_bytes") =>
-            {
-                tokens.get(index + 3)
-            }
-            _ => None,
-        };
-        if let Some(Token {
-            kind: Kind::Str(target),
-            line,
-        }) = included
+    let mut i = 0usize;
+    while i < tokens.len() {
+        let token = &tokens[i];
+        let current_frame = frames.last().expect("root frame");
+        let in_test = current_frame.in_test || pending.as_ref().is_some_and(|p| p.test_only);
+
+        // 1. Inner attribute `#![...]`
+        if token.kind == Kind::Punct('#')
+            && tokens.get(i + 1).map(|t| &t.kind) == Some(&Kind::Punct('!'))
+            && tokens.get(i + 2).map(|t| &t.kind) == Some(&Kind::Punct('['))
+            && let Some(close) = find_matching(&tokens, i + 2, '[', ']')
         {
-            let found = match normalize(&base.join(target)) {
-                None => blocker(target, *line, false),
-                Some(inside) if !listed.contains(&inside) => blocker(target, *line, true),
-                Some(_) => None,
-            };
-            out.extend(found);
+            let effect = parse_attr_slice(&tokens[i + 3..close]);
+            if effect.marks_test_only {
+                frames.last_mut().expect("root frame").in_test = true;
+            }
+            i = close + 1;
+            continue;
         }
 
-        // `CARGO_MANIFEST_DIR` joined with a path that climbs out, within one statement
+        // 2. Outer attribute `#[...]`
+        if token.kind == Kind::Punct('#')
+            && tokens.get(i + 1).map(|t| &t.kind) == Some(&Kind::Punct('['))
+            && let Some(close) = find_matching(&tokens, i + 1, '[', ']')
+        {
+            let effect = parse_attr_slice(&tokens[i + 2..close]);
+            if effect.marks_test_only || !effect.paths.is_empty() {
+                let entry = pending.get_or_insert_with(|| PendingAttrs {
+                    brace: brace_depth,
+                    paren: paren_depth,
+                    bracket: bracket_depth,
+                    test_only: false,
+                    paths: Vec::new(),
+                    is_item_decl: false,
+                    seen_eq: false,
+                    mod_name: None,
+                });
+                if entry.at_depth(brace_depth, paren_depth, bracket_depth) {
+                    entry.test_only |= effect.marks_test_only;
+                    entry.paths.extend(effect.paths);
+                }
+            }
+            i = close + 1;
+            continue;
+        }
+
+        // 3. `include!`, `include_str!`, `include_bytes!` with `(`, `{`, or `[` delimiters
+        if let Kind::Ident(id) = &token.kind
+            && matches!(id.as_str(), "include" | "include_str" | "include_bytes")
+            && tokens.get(i + 1).map(|t| &t.kind) == Some(&Kind::Punct('!'))
+            && let Some(&Kind::Punct(open @ ('(' | '{' | '['))) = tokens.get(i + 2).map(|t| &t.kind)
+            && let Some(close) = find_matching(&tokens, i + 2, open, closing_delim(open))
+        {
+            let args = &tokens[i + 3..close];
+            if let Some(inc) = parse_include_args(args) {
+                match inc {
+                    IncludeTarget::FileRelative { target, line } => {
+                        let (blk, _) =
+                            check_resolved_path(file, &file_dir, &target, line, in_test, listed);
+                        out.extend(blk);
+                    }
+                    IncludeTarget::ManifestRelative { target, line } => {
+                        if let Some(rel) = target
+                            .strip_prefix('/')
+                            .or_else(|| target.strip_prefix('\\'))
+                        {
+                            let (blk, _) = check_resolved_path(
+                                file,
+                                Path::new(""),
+                                rel,
+                                line,
+                                in_test,
+                                listed,
+                            );
+                            // preserve the written suffix in the reported target
+                            if let Some(mut blk) = blk {
+                                set_blocker_target(&mut blk, target);
+                                out.push(blk);
+                            }
+                        } else {
+                            // CARGO_MANIFEST_DIR has no trailing separator, so a suffix without a
+                            // leading slash refers to a sibling path outside the crate
+                            out.push(make_blocker(file, line, &target, in_test, false));
+                        }
+                    }
+                }
+            }
+            i = close + 1;
+            continue;
+        }
+
+        // 4. Track `mod <name>` declarations (both inline `mod foo { ... }` and external `mod foo;`)
+        if let Kind::Ident(id) = &token.kind {
+            let prev = i
+                .checked_sub(1)
+                .and_then(|k| tokens.get(k))
+                .map(|t| &t.kind);
+            let is_member_or_path = matches!(prev, Some(Kind::Punct('.' | ':')));
+
+            if !is_member_or_path
+                && matches!(
+                    id.as_str(),
+                    "pub"
+                        | "fn"
+                        | "const"
+                        | "static"
+                        | "mod"
+                        | "struct"
+                        | "enum"
+                        | "union"
+                        | "trait"
+                        | "impl"
+                        | "type"
+                        | "use"
+                        | "unsafe"
+                        | "async"
+                        | "extern"
+                        | "macro_rules"
+                )
+                && let Some(p) = pending.as_mut()
+                && p.at_depth(brace_depth, paren_depth, bracket_depth)
+                && !p.seen_eq
+            {
+                p.is_item_decl = true;
+            }
+
+            if !is_member_or_path
+                && id == "mod"
+                && paren_depth == 0
+                && bracket_depth == 0
+                && let Some(Token {
+                    kind: Kind::Ident(mod_name),
+                    ..
+                }) = tokens.get(i + 1)
+            {
+                let entry = pending.get_or_insert_with(|| PendingAttrs {
+                    brace: brace_depth,
+                    paren: paren_depth,
+                    bracket: bracket_depth,
+                    test_only: false,
+                    paths: Vec::new(),
+                    is_item_decl: true,
+                    seen_eq: false,
+                    mod_name: None,
+                });
+                if entry.at_depth(brace_depth, paren_depth, bracket_depth) && !entry.seen_eq {
+                    entry.is_item_decl = true;
+                    entry.mod_name = Some(mod_name.clone());
+                }
+            }
+
+            // `let [mut] <ident>` binding for CARGO_MANIFEST_DIR tracking
+            if !is_member_or_path && id == "let" && paren_depth == 0 && bracket_depth == 0 {
+                let mut k = i + 1;
+                if matches!(tokens.get(k).map(|t| &t.kind), Some(Kind::Ident(m)) if m == "mut") {
+                    k += 1;
+                }
+                if let Some(Token {
+                    kind: Kind::Ident(var),
+                    ..
+                }) = tokens.get(k)
+                    && matches!(
+                        tokens.get(k + 1).map(|t| &t.kind),
+                        Some(Kind::Punct('=' | ':'))
+                    )
+                {
+                    stmt_let_target = Some(var.clone());
+                    stmt_let_eq_seen = false;
+                    stmt_manifest = None;
+                    stmt_active_var = None;
+                }
+            } else if !is_member_or_path && id == "CARGO_MANIFEST_DIR" {
+                stmt_manifest = Some(ManifestPathState::Inside(PathBuf::new()));
+                stmt_active_var = None;
+            } else if !is_member_or_path
+                && (stmt_let_target.is_none() || stmt_let_eq_seen)
+                && !matches!(tokens.get(i + 1).map(|t| &t.kind), Some(Kind::Punct('!')))
+                && let Some(state) = lookup_manifest_var(&frames, id)
+            {
+                stmt_manifest = Some(state);
+                stmt_active_var = Some(id.clone());
+            }
+        }
+
+        // 5. `CARGO_MANIFEST_DIR` string literal and `.parent()` / `.join()` / `.push()` / `.pop()`
         match &token.kind {
-            Kind::Ident(id) | Kind::Str(id) if id == "CARGO_MANIFEST_DIR" => manifest_dir = true,
-            Kind::Punct(';' | '{' | '}') => manifest_dir = false,
-            Kind::Str(path) if manifest_dir && climbs(path) => {
-                out.extend(blocker(path, token.line, false));
+            Kind::Str(s) if s == "CARGO_MANIFEST_DIR" => {
+                stmt_manifest = Some(ManifestPathState::Inside(PathBuf::new()));
+                stmt_active_var = None;
+            }
+            Kind::Str(s) if stmt_manifest.is_some() && climbs(s) => {
+                if let Some(ManifestPathState::Inside(p)) = &stmt_manifest {
+                    let rel = s
+                        .strip_prefix('/')
+                        .or_else(|| s.strip_prefix('\\'))
+                        .unwrap_or(s);
+                    if normalize(&p.join(rel)).is_none() {
+                        out.push(make_blocker(file, token.line, s, in_test, false));
+                        stmt_manifest = Some(ManifestPathState::Outside);
+                    }
+                }
+            }
+            Kind::Punct('.') if stmt_manifest.is_some() => {
+                // ignore method calls whose receiver is an unrelated identifier (e.g. `other.join("..")`)
+                let unrelated_receiver =
+                    i.checked_sub(1)
+                        .and_then(|k| tokens.get(k))
+                        .is_some_and(|prev| match &prev.kind {
+                            Kind::Ident(recv) => {
+                                recv != "CARGO_MANIFEST_DIR"
+                                    && lookup_manifest_var(&frames, recv).is_none()
+                            }
+                            _ => false,
+                        });
+                if !unrelated_receiver
+                    && let Some(Token {
+                        kind: Kind::Ident(method),
+                        line: mline,
+                    }) = tokens.get(i + 1)
+                    && tokens.get(i + 2).map(|t| &t.kind) == Some(&Kind::Punct('('))
+                    && let Some(close) = find_matching(&tokens, i + 2, '(', ')')
+                {
+                    let args = &tokens[i + 3..close];
+                    match method.as_str() {
+                        "parent" | "pop" if args.is_empty() => {
+                            let next_state = match stmt_manifest.take() {
+                                Some(ManifestPathState::Inside(mut p)) => {
+                                    if p.pop() {
+                                        ManifestPathState::Inside(p)
+                                    } else {
+                                        out.push(make_blocker(file, *mline, "..", in_test, false));
+                                        ManifestPathState::Outside
+                                    }
+                                }
+                                Some(ManifestPathState::Outside) | None => {
+                                    ManifestPathState::Outside
+                                }
+                            };
+                            if method == "pop"
+                                && let Some(var) = &stmt_active_var
+                            {
+                                update_manifest_var(&mut frames, var, next_state.clone());
+                            }
+                            stmt_manifest = Some(next_state);
+                            i = close + 1;
+                            continue;
+                        }
+                        "join" | "push" => {
+                            if let Some((arg_str, arg_line)) = extract_path_arg(args) {
+                                let rel = arg_str
+                                    .strip_prefix('/')
+                                    .or_else(|| arg_str.strip_prefix('\\'))
+                                    .unwrap_or(&arg_str);
+                                let next_state = match stmt_manifest.take() {
+                                    Some(ManifestPathState::Inside(p)) => {
+                                        match normalize(&p.join(rel)) {
+                                            Some(joined) => ManifestPathState::Inside(joined),
+                                            None => {
+                                                out.push(make_blocker(
+                                                    file, arg_line, &arg_str, in_test, false,
+                                                ));
+                                                ManifestPathState::Outside
+                                            }
+                                        }
+                                    }
+                                    Some(ManifestPathState::Outside) | None => {
+                                        ManifestPathState::Outside
+                                    }
+                                };
+                                if method == "push"
+                                    && let Some(var) = &stmt_active_var
+                                {
+                                    update_manifest_var(&mut frames, var, next_state.clone());
+                                }
+                                stmt_manifest = Some(next_state);
+                                i = close + 1;
+                                continue;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
             }
             _ => {}
         }
 
-        scope.step(&tokens, index);
+        // 6. Track plain `=` on a pending item and on `let` statements
+        if token.kind == Kind::Punct('=') {
+            let prev = i
+                .checked_sub(1)
+                .and_then(|k| tokens.get(k))
+                .map(|t| &t.kind);
+            let next = tokens.get(i + 1).map(|t| &t.kind);
+            let is_plain_eq = !matches!(prev, Some(Kind::Punct('=' | '!' | '<' | '>')))
+                && !matches!(next, Some(Kind::Punct('=' | '>')));
+            if is_plain_eq {
+                if stmt_let_target.is_some() && paren_depth == 0 && bracket_depth == 0 {
+                    stmt_let_eq_seen = true;
+                }
+                if let Some(p) = pending.as_mut()
+                    && p.at_depth(brace_depth, paren_depth, bracket_depth)
+                {
+                    p.seen_eq = true;
+                }
+            }
+        }
+
+        // 7. Delimiter and statement transitions
+        match token.kind {
+            Kind::Punct('(') => paren_depth += 1,
+            Kind::Punct(')') => paren_depth = paren_depth.saturating_sub(1),
+            Kind::Punct('[') => bracket_depth += 1,
+            Kind::Punct(']') => bracket_depth = bracket_depth.saturating_sub(1),
+            Kind::Punct('{') => {
+                let parent = frames.last().expect("root frame").clone();
+                let mut next_frame = BraceFrame {
+                    in_test: parent.in_test,
+                    path_dir: parent.path_dir.clone(),
+                    child_base: parent.child_base.clone(),
+                    manifest_vars: HashMap::new(),
+                };
+                if let Some(p) = pending.as_ref()
+                    && p.at_depth(brace_depth, paren_depth, bracket_depth)
+                    && !p.seen_eq
+                {
+                    let p = pending.take().expect("checked");
+                    next_frame.in_test |= p.test_only;
+                    if let Some(mod_name) = p.mod_name {
+                        // inline `mod <name> { ... }`: resolve its `#[path]` (if any) as a directory
+                        let dir = if let Some(attr) = p
+                            .paths
+                            .iter()
+                            .find(|a| a.unconditional)
+                            .or_else(|| p.paths.first())
+                        {
+                            parent.path_dir.join(&attr.target)
+                        } else {
+                            parent.child_base.join(&mod_name)
+                        };
+                        next_frame.path_dir = dir.clone();
+                        next_frame.child_base = dir;
+                    } else {
+                        // non-mod item body (`fn`, `struct`, `impl`, match arm `=> { ... }`)
+                        let mut dummy = Some(p);
+                        flush_pending_paths(&mut dummy, &parent, &mut out, &mut children);
+                    }
+                } else if pending.as_ref().is_some_and(|p| p.test_only) {
+                    next_frame.in_test = true;
+                }
+                frames.push(next_frame);
+                brace_depth += 1;
+                stmt_let_target = None;
+                stmt_let_eq_seen = false;
+                stmt_manifest = None;
+                stmt_active_var = None;
+            }
+            Kind::Punct('}') => {
+                if pending
+                    .as_ref()
+                    .is_some_and(|p| p.at_depth(brace_depth, paren_depth, bracket_depth))
+                {
+                    let cur = frames.last().expect("root frame").clone();
+                    flush_pending_paths(&mut pending, &cur, &mut out, &mut children);
+                }
+                if frames.len() > 1 {
+                    frames.pop();
+                }
+                brace_depth = brace_depth.saturating_sub(1);
+                stmt_let_target = None;
+                stmt_let_eq_seen = false;
+                stmt_manifest = None;
+                stmt_active_var = None;
+            }
+            Kind::Punct(';') => {
+                if let Some(var) = stmt_let_target.take()
+                    && paren_depth == 0
+                    && bracket_depth == 0
+                {
+                    frames
+                        .last_mut()
+                        .expect("root frame")
+                        .manifest_vars
+                        .insert(var, stmt_manifest.take());
+                }
+                stmt_let_eq_seen = false;
+                stmt_manifest = None;
+                stmt_active_var = None;
+
+                if pending
+                    .as_ref()
+                    .is_some_and(|p| p.at_depth(brace_depth, paren_depth, bracket_depth))
+                {
+                    let p = pending.take().expect("checked");
+                    let cur = frames.last().expect("root frame");
+                    let item_in_test = cur.in_test || p.test_only;
+                    let has_unconditional_path = p.paths.iter().any(|a| a.unconditional);
+                    for attr in &p.paths {
+                        let eff_test = item_in_test || attr.test_only;
+                        let (blk, resolved) = check_resolved_path(
+                            file,
+                            &cur.path_dir,
+                            &attr.target,
+                            attr.line,
+                            eff_test,
+                            listed,
+                        );
+                        out.extend(blk);
+                        if let Some(inside) = resolved
+                            && is_rust(&inside)
+                        {
+                            children.push(ChildModule {
+                                file: inside,
+                                in_test: eff_test,
+                                via_path_attr: true,
+                            });
+                        }
+                    }
+                    if let Some(mod_name) = p.mod_name
+                        && !has_unconditional_path
+                    {
+                        for candidate in [
+                            cur.child_base.join(format!("{mod_name}.rs")),
+                            cur.child_base.join(&mod_name).join("mod.rs"),
+                        ] {
+                            if let Some(norm) = normalize(&candidate)
+                                && listed.contains(&norm)
+                            {
+                                children.push(ChildModule {
+                                    file: norm,
+                                    in_test: item_in_test,
+                                    via_path_attr: false,
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+            Kind::Punct(',') => {
+                // a comma ends a struct field, enum variant, match arm, or tuple/array element,
+                // never a top-level item declaration or anything inside nested delimiters
+                if let Some(p) = pending.as_ref()
+                    && p.at_depth(brace_depth, paren_depth, bracket_depth)
+                    && !p.is_item_decl
+                    && (brace_depth > 0 || paren_depth > 0 || bracket_depth > 0)
+                {
+                    let cur = frames.last().expect("root frame").clone();
+                    flush_pending_paths(&mut pending, &cur, &mut out, &mut children);
+                }
+            }
+            _ => {}
+        }
+
+        i += 1;
     }
-    out
+
+    if pending.is_some() {
+        let cur = frames.last().expect("root frame").clone();
+        flush_pending_paths(&mut pending, &cur, &mut out, &mut children);
+    }
+
+    (out, children)
+}
+
+fn set_blocker_target(blocker: &mut Blocker, new_target: String) {
+    match blocker {
+        Blocker::OutsideCrate { target, .. }
+        | Blocker::NotPackaged { target, .. }
+        | Blocker::TestOnly { target, .. } => *target = new_target,
+        Blocker::Unversioned { .. }
+        | Blocker::WildcardVersion { .. }
+        | Blocker::TooLarge { .. } => {}
+    }
+}
+
+/// Extracts a string path literal from `.join(...)` or `.push(...)` arguments, including
+/// `format!("../...", ...)`
+fn extract_path_arg(args: &[Token]) -> Option<(String, usize)> {
+    let args = trim_trailing_comma(args);
+    if let [
+        Token {
+            kind: Kind::Str(s),
+            line,
+        },
+    ] = args
+    {
+        return Some((s.clone(), *line));
+    }
+    // `format!("../model/gen/{name}.rs")`
+    if let Some(Token {
+        kind: Kind::Ident(id),
+        ..
+    }) = args.first()
+        && id == "format"
+        && args.get(1).map(|t| &t.kind) == Some(&Kind::Punct('!'))
+        && let Some(&Kind::Punct(open @ ('(' | '{' | '['))) = args.get(2).map(|t| &t.kind)
+        && let Some(close) = find_matching(args, 2, open, closing_delim(open))
+        && let Some(Token {
+            kind: Kind::Str(fmt_str),
+            line,
+        }) = args.get(3)
+        && close > 3
+    {
+        return Some((fmt_str.clone(), *line));
+    }
+    None
+}
+
+enum IncludeTarget {
+    FileRelative { target: String, line: usize },
+    ManifestRelative { target: String, line: usize },
+}
+
+/// Parses the token slice inside `include*(...)`, `include*{...}`, or `include*[...]`
+fn parse_include_args(args: &[Token]) -> Option<IncludeTarget> {
+    let args = trim_trailing_comma(args);
+    if let [
+        Token {
+            kind: Kind::Str(target),
+            line,
+        },
+    ] = args
+    {
+        return Some(IncludeTarget::FileRelative {
+            target: target.clone(),
+            line: *line,
+        });
+    }
+
+    // `concat!(...)` (optionally path-qualified as `core::concat!` / `std::concat!`)
+    let mut k = skip_path_prefix(args);
+    if matches!(args.get(k).map(|t| &t.kind), Some(Kind::Ident(id)) if id == "concat")
+        && args.get(k + 1).map(|t| &t.kind) == Some(&Kind::Punct('!'))
+        && let Some(&Kind::Punct(open @ ('(' | '{' | '['))) = args.get(k + 2).map(|t| &t.kind)
+        && let Some(close) = find_matching(args, k + 2, open, closing_delim(open))
+        && close + 1 == args.len()
+    {
+        k += 3;
+        let parts = split_top_level_commas(&args[k..close]);
+        if parts.is_empty() {
+            return None;
+        }
+        if is_manifest_dir_env_macro(parts[0]) {
+            let mut suffix = String::new();
+            let mut line = parts[0][0].line;
+            for part in &parts[1..] {
+                if let [
+                    Token {
+                        kind: Kind::Str(s),
+                        line: l,
+                    },
+                ] = *part
+                {
+                    if suffix.is_empty() {
+                        line = *l;
+                    }
+                    suffix.push_str(s);
+                } else {
+                    return None;
+                }
+            }
+            if !suffix.is_empty() {
+                return Some(IncludeTarget::ManifestRelative {
+                    target: suffix,
+                    line,
+                });
+            }
+            return None;
+        }
+        // plain `concat!("a", "/", "b.txt")`
+        let mut combined = String::new();
+        let mut line = None;
+        for part in parts {
+            if let [
+                Token {
+                    kind: Kind::Str(s),
+                    line: l,
+                },
+            ] = part
+            {
+                line.get_or_insert(*l);
+                combined.push_str(s);
+            } else {
+                return None;
+            }
+        }
+        return line.map(|l| IncludeTarget::FileRelative {
+            target: combined,
+            line: l,
+        });
+    }
+
+    None
+}
+
+fn is_manifest_dir_env_macro(tokens: &[Token]) -> bool {
+    let k = skip_path_prefix(tokens);
+    let Some(Token {
+        kind: Kind::Ident(id),
+        ..
+    }) = tokens.get(k)
+    else {
+        return false;
+    };
+    if !matches!(id.as_str(), "env" | "option_env") {
+        return false;
+    }
+    if tokens.get(k + 1).map(|t| &t.kind) != Some(&Kind::Punct('!')) {
+        return false;
+    }
+    let Some(&Kind::Punct(open @ ('(' | '{' | '['))) = tokens.get(k + 2).map(|t| &t.kind) else {
+        return false;
+    };
+    let Some(close) = find_matching(tokens, k + 2, open, closing_delim(open)) else {
+        return false;
+    };
+    if close + 1 != tokens.len() {
+        return false;
+    }
+    matches!(
+        trim_trailing_comma(&tokens[k + 3..close]),
+        [Token {
+            kind: Kind::Str(name),
+            ..
+        }] if name == "CARGO_MANIFEST_DIR"
+    )
+}
+
+/// Skips leading `::` / `ident::` path segments and returns the index of the final identifier
+fn skip_path_prefix(tokens: &[Token]) -> usize {
+    let mut k = 0;
+    if tokens.get(k).map(|t| &t.kind) == Some(&Kind::Punct(':'))
+        && tokens.get(k + 1).map(|t| &t.kind) == Some(&Kind::Punct(':'))
+    {
+        k += 2;
+    }
+    while matches!(tokens.get(k).map(|t| &t.kind), Some(Kind::Ident(_)))
+        && tokens.get(k + 1).map(|t| &t.kind) == Some(&Kind::Punct(':'))
+        && tokens.get(k + 2).map(|t| &t.kind) == Some(&Kind::Punct(':'))
+    {
+        k += 3;
+    }
+    k
+}
+
+fn trim_trailing_comma(tokens: &[Token]) -> &[Token] {
+    match tokens.last() {
+        Some(Token {
+            kind: Kind::Punct(','),
+            ..
+        }) => &tokens[..tokens.len() - 1],
+        _ => tokens,
+    }
+}
+
+fn closing_delim(open: char) -> char {
+    match open {
+        '(' => ')',
+        '{' => '}',
+        '[' => ']',
+        _ => unreachable!(),
+    }
+}
+
+/// Finds the index of the matching closing delimiter for `tokens[open_idx]`
+fn find_matching(tokens: &[Token], open_idx: usize, open: char, close: char) -> Option<usize> {
+    let mut depth = 0usize;
+    for (offset, tok) in tokens[open_idx..].iter().enumerate() {
+        match tok.kind {
+            Kind::Punct(c) if c == open => depth += 1,
+            Kind::Punct(c) if c == close => {
+                depth = depth.checked_sub(1)?;
+                if depth == 0 {
+                    return Some(open_idx + offset);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Splits `tokens` on top-level commas, ignoring commas inside `()`, `{}`, or `[]` and
+/// dropping empty trailing segments
+fn split_top_level_commas(tokens: &[Token]) -> Vec<&[Token]> {
+    let mut parts = Vec::new();
+    let mut start = 0usize;
+    let mut paren = 0usize;
+    let mut brace = 0usize;
+    let mut bracket = 0usize;
+
+    for (idx, tok) in tokens.iter().enumerate() {
+        match tok.kind {
+            Kind::Punct('(') => paren += 1,
+            Kind::Punct(')') => paren = paren.saturating_sub(1),
+            Kind::Punct('{') => brace += 1,
+            Kind::Punct('}') => brace = brace.saturating_sub(1),
+            Kind::Punct('[') => bracket += 1,
+            Kind::Punct(']') => bracket = bracket.saturating_sub(1),
+            Kind::Punct(',') if paren == 0 && brace == 0 && bracket == 0 => {
+                if start < idx {
+                    parts.push(&tokens[start..idx]);
+                }
+                start = idx + 1;
+            }
+            _ => {}
+        }
+    }
+    if start < tokens.len() {
+        parts.push(&tokens[start..]);
+    }
+    parts
+}
+
+/// Kleene three-valued truth value for evaluating `cfg(...)` under a production build
+/// (`test = False`, all other atoms unknown)
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Tri {
+    True,
+    False,
+    Unknown,
+}
+
+impl Tri {
+    fn not(self) -> Self {
+        match self {
+            Self::True => Self::False,
+            Self::False => Self::True,
+            Self::Unknown => Self::Unknown,
+        }
+    }
+
+    fn and(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::False, _) | (_, Self::False) => Self::False,
+            (Self::True, Self::True) => Self::True,
+            _ => Self::Unknown,
+        }
+    }
+
+    fn or(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::True, _) | (_, Self::True) => Self::True,
+            (Self::False, Self::False) => Self::False,
+            _ => Self::Unknown,
+        }
+    }
+}
+
+/// Evaluates a `cfg(...)` predicate in a non-test (production) build, where `test` is false
+/// and platform/feature atoms are unknown
+fn eval_cfg_without_test(tokens: &[Token]) -> Tri {
+    let tokens = trim_trailing_comma(tokens);
+    match tokens {
+        [
+            Token {
+                kind: Kind::Ident(id),
+                ..
+            },
+        ] => match id.as_str() {
+            "test" | "false" => Tri::False,
+            "true" => Tri::True,
+            _ => Tri::Unknown,
+        },
+        [
+            Token {
+                kind: Kind::Ident(id),
+                ..
+            },
+            Token {
+                kind: Kind::Punct('('),
+                ..
+            },
+            ..,
+        ] => {
+            let Some(close) = find_matching(tokens, 1, '(', ')') else {
+                return Tri::Unknown;
+            };
+            if close + 1 != tokens.len() {
+                return Tri::Unknown;
+            }
+            let inner = &tokens[2..close];
+            match id.as_str() {
+                "not" => eval_cfg_without_test(inner).not(),
+                "all" => split_top_level_commas(inner)
+                    .into_iter()
+                    .fold(Tri::True, |acc, part| acc.and(eval_cfg_without_test(part))),
+                "any" => split_top_level_commas(inner)
+                    .into_iter()
+                    .fold(Tri::False, |acc, part| acc.or(eval_cfg_without_test(part))),
+                _ => Tri::Unknown,
+            }
+        }
+        _ => Tri::Unknown,
+    }
+}
+
+#[derive(Debug, Default)]
+struct AttrEffect {
+    marks_test_only: bool,
+    paths: Vec<PathAttr>,
+}
+
+/// Parses the contents inside `#[...]` (or one meta item inside `cfg_attr(...)`)
+fn parse_attr_slice(tokens: &[Token]) -> AttrEffect {
+    let mut effect = AttrEffect::default();
+    let k = skip_path_prefix(tokens);
+    let rest = &tokens[k..];
+
+    // `path = "..."`
+    if let [
+        Token {
+            kind: Kind::Ident(id),
+            ..
+        },
+        Token {
+            kind: Kind::Punct('='),
+            ..
+        },
+        Token {
+            kind: Kind::Str(target),
+            line,
+        },
+    ] = rest
+        && id == "path"
+    {
+        effect.paths.push(PathAttr {
+            target: target.clone(),
+            line: *line,
+            test_only: false,
+            unconditional: true,
+        });
+        return effect;
+    }
+
+    // `cfg(...)`
+    if let Some(Token {
+        kind: Kind::Ident(id),
+        ..
+    }) = rest.first()
+        && id == "cfg"
+        && rest.get(1).map(|t| &t.kind) == Some(&Kind::Punct('('))
+        && let Some(close) = find_matching(rest, 1, '(', ')')
+        && close + 1 == rest.len()
+    {
+        if eval_cfg_without_test(&rest[2..close]) == Tri::False {
+            effect.marks_test_only = true;
+        }
+        return effect;
+    }
+
+    // `cfg_attr(pred, attr1, attr2, ...)`
+    if let Some(Token {
+        kind: Kind::Ident(id),
+        ..
+    }) = rest.first()
+        && id == "cfg_attr"
+        && rest.get(1).map(|t| &t.kind) == Some(&Kind::Punct('('))
+        && let Some(close) = find_matching(rest, 1, '(', ')')
+        && close + 1 == rest.len()
+    {
+        let parts = split_top_level_commas(&rest[2..close]);
+        if parts.len() >= 2 {
+            let cond = eval_cfg_without_test(parts[0]);
+            for inner in &parts[1..] {
+                let sub = parse_attr_slice(inner);
+                if cond == Tri::True && sub.marks_test_only {
+                    effect.marks_test_only = true;
+                }
+                for mut p in sub.paths {
+                    p.test_only |= cond == Tri::False;
+                    p.unconditional &= cond == Tri::True;
+                    effect.paths.push(p);
+                }
+            }
+        }
+    }
+
+    effect
 }
 
 /// Whether a path string climbs above the directory it is joined to
 fn climbs(path: &str) -> bool {
-    let path = path.strip_prefix('/').unwrap_or(path);
-    path == ".." || path.starts_with("../")
-}
-
-/// Where the scan is relative to items under `#[cfg(test)]`
-#[derive(Debug, Default)]
-enum TestScope {
-    /// Production code
-    #[default]
-    Outside,
-    /// After `#[cfg(test)]`, before its item's body or end, at brace depth `depth`
-    Pending { depth: usize, at: usize },
-    /// Inside the body of a test item that opened at brace depth `depth`
-    Inside { depth: usize, at: usize },
-    /// Production code at brace depth `at`
-    Depth { at: usize },
-}
-
-impl TestScope {
-    fn in_test(&self) -> bool {
-        matches!(self, Self::Pending { .. } | Self::Inside { .. })
-    }
-
-    fn depth(&self) -> usize {
-        match *self {
-            Self::Outside => 0,
-            Self::Pending { at, .. } | Self::Inside { at, .. } | Self::Depth { at } => at,
-        }
-    }
-
-    /// Moves past `tokens[index]`
-    fn step(&mut self, tokens: &[Token], index: usize) {
-        let depth = self.depth();
-        let kind = &tokens[index].kind;
-        *self = match (&*self, kind) {
-            (Self::Outside | Self::Depth { .. }, Kind::Punct('#'))
-                if is_cfg_test(&tokens[index..]) =>
-            {
-                Self::Pending { depth, at: depth }
-            }
-            (Self::Pending { depth: item, .. }, Kind::Punct('{')) if depth == *item => {
-                Self::Inside {
-                    depth: *item,
-                    at: depth + 1,
-                }
-            }
-            // `mod tests;`, or a field or match arm ending at `,`
-            (Self::Pending { depth: item, .. }, Kind::Punct(';' | ',')) if depth == *item => {
-                Self::Depth { at: depth }
-            }
-            // the last field or arm, ended by its parent's closing brace
-            (Self::Pending { depth: item, .. }, Kind::Punct('}')) if depth == *item => {
-                Self::Depth {
-                    at: depth.saturating_sub(1),
-                }
-            }
-            (Self::Inside { depth: item, .. }, Kind::Punct('}')) if depth == item + 1 => {
-                Self::Depth { at: *item }
-            }
-            (_, Kind::Punct('{')) => self.with_depth(depth + 1),
-            (_, Kind::Punct('}')) => self.with_depth(depth.saturating_sub(1)),
-            _ => return,
-        };
-    }
-
-    fn with_depth(&self, at: usize) -> Self {
-        match *self {
-            Self::Pending { depth, .. } => Self::Pending { depth, at },
-            Self::Inside { depth, .. } => Self::Inside { depth, at },
-            Self::Outside | Self::Depth { .. } => Self::Depth { at },
-        }
-    }
-}
-
-/// Whether `tokens` start with `#[cfg(test)]`
-fn is_cfg_test(tokens: &[Token]) -> bool {
-    let want = [
-        Kind::Punct('#'),
-        Kind::Punct('['),
-        Kind::Ident("cfg".to_owned()),
-        Kind::Punct('('),
-        Kind::Ident("test".to_owned()),
-        Kind::Punct(')'),
-        Kind::Punct(']'),
-    ];
-    tokens.len() >= want.len() && tokens.iter().zip(&want).all(|(t, w)| t.kind == *w)
+    let path = path
+        .strip_prefix('/')
+        .or_else(|| path.strip_prefix('\\'))
+        .unwrap_or(path);
+    path == ".." || path.starts_with("../") || path.starts_with("..\\")
 }
 
 /// A Rust token, as far as the include scan needs one
@@ -535,7 +1776,9 @@ fn is_cfg_test(tokens: &[Token]) -> bool {
 enum Kind {
     /// An identifier or keyword
     Ident(String),
-    /// A string literal's contents, plain, byte, C or raw
+    /// A raw identifier such as `r#mod` (never treated as a keyword)
+    RawIdent(String),
+    /// A string literal's contents, plain, byte, C or raw (unescaped per Rust rules)
     Str(String),
     /// Any other single character outside literals and comments
     Punct(char),
@@ -608,21 +1851,25 @@ fn tokenize(text: &str) -> Vec<Token> {
             });
         } else if c == '"' || (matches!(c, 'b' | 'c') && next == Some('"')) {
             advance(&mut i, &mut line, if c == '"' { 1 } else { 2 });
-            let mut value = String::new();
-            while i < chars.len() && chars[i] != '"' {
-                if chars[i] == '\\' {
-                    if let Some(&escaped) = chars.get(i + 1) {
-                        value.push(escaped);
-                    }
-                    advance(&mut i, &mut line, 2);
-                } else {
-                    value.push(chars[i]);
-                    advance(&mut i, &mut line, 1);
-                }
-            }
-            advance(&mut i, &mut line, 1);
+            let value = read_escaped_string(&chars, &mut i, &mut line);
             tokens.push(Token {
                 kind: Kind::Str(value),
+                line: start,
+            });
+        } else if c == 'r'
+            && next == Some('#')
+            && chars
+                .get(i + 2)
+                .is_some_and(|ch| ch.is_alphabetic() || *ch == '_')
+        {
+            i += 2;
+            let begin = i;
+            while i < chars.len() && (chars[i].is_alphanumeric() || chars[i] == '_') {
+                i += 1;
+            }
+            let ident: String = chars[begin..i].iter().collect();
+            tokens.push(Token {
+                kind: Kind::RawIdent(ident),
                 line: start,
             });
         } else if c == '\'' || (c == 'b' && next == Some('\'')) {
@@ -630,16 +1877,23 @@ fn tokenize(text: &str) -> Vec<Token> {
             match (chars.get(quote + 1), chars.get(quote + 2)) {
                 // an escaped character literal
                 (Some('\\'), _) => {
-                    i = quote + 3;
-                    while i < chars.len() && chars[i] != '\'' {
-                        i += 1;
+                    let mut end = (quote + 3).min(chars.len());
+                    while end < chars.len() && chars[end] != '\'' {
+                        end += 1;
                     }
-                    i += 1;
+                    let delta = (end + 1).min(chars.len()) - i;
+                    advance(&mut i, &mut line, delta);
                 }
                 // a one-character literal
-                (Some(_), Some('\'')) => i = quote + 3,
+                (Some(_), Some('\'')) => {
+                    let delta = quote + 3 - i;
+                    advance(&mut i, &mut line, delta);
+                }
                 // a lifetime or label: skip the quote, the name follows as an identifier
-                _ => i = quote + 1,
+                _ => {
+                    let delta = quote + 1 - i;
+                    advance(&mut i, &mut line, delta);
+                }
             }
         } else if c.is_alphabetic() || c == '_' {
             let begin = i;
@@ -668,6 +1922,129 @@ fn tokenize(text: &str) -> Vec<Token> {
     tokens
 }
 
+/// Decodes a Rust string literal body starting immediately after the opening `"`, advancing
+/// `i` past the closing `"` while keeping `line` in sync
+fn read_escaped_string(chars: &[char], i: &mut usize, line: &mut usize) -> String {
+    let mut value = String::new();
+    while *i < chars.len() && chars[*i] != '"' {
+        match chars[*i] {
+            '\\' => {
+                *i += 1;
+                let Some(&esc) = chars.get(*i) else {
+                    break;
+                };
+                match esc {
+                    '\\' => {
+                        value.push('\\');
+                        *i += 1;
+                    }
+                    '"' => {
+                        value.push('"');
+                        *i += 1;
+                    }
+                    '\'' => {
+                        value.push('\'');
+                        *i += 1;
+                    }
+                    'n' => {
+                        value.push('\n');
+                        *i += 1;
+                    }
+                    'r' => {
+                        value.push('\r');
+                        *i += 1;
+                    }
+                    't' => {
+                        value.push('\t');
+                        *i += 1;
+                    }
+                    '0' => {
+                        value.push('\0');
+                        *i += 1;
+                    }
+                    'x' => {
+                        *i += 1;
+                        if let (Some(&h1), Some(&h2)) = (chars.get(*i), chars.get(*i + 1))
+                            && let (Some(d1), Some(d2)) = (h1.to_digit(16), h2.to_digit(16))
+                        {
+                            value.push(char::from((d1 * 16 + d2) as u8));
+                            *i += 2;
+                        }
+                    }
+                    'u' if chars.get(*i + 1) == Some(&'{') => {
+                        *i += 2;
+                        let mut code = 0u32;
+                        let mut digits = 0usize;
+                        let mut valid = true;
+                        while *i < chars.len() && chars[*i] != '}' {
+                            let ch = chars[*i];
+                            *i += 1;
+                            if ch == '_' {
+                                continue;
+                            }
+                            if let Some(d) = ch.to_digit(16) {
+                                code = code.saturating_mul(16).saturating_add(d);
+                                digits += 1;
+                            } else {
+                                valid = false;
+                            }
+                        }
+                        if *i < chars.len() && chars[*i] == '}' {
+                            *i += 1;
+                        }
+                        if valid
+                            && digits > 0
+                            && let Some(decoded) = char::from_u32(code)
+                        {
+                            value.push(decoded);
+                        }
+                    }
+                    // line continuation: `\` followed by `\n` or `\r\n` strips following whitespace
+                    '\n' | '\r' => {
+                        if esc == '\r' && chars.get(*i + 1) == Some(&'\n') {
+                            *i += 2;
+                            *line += 1;
+                        } else {
+                            if esc == '\n' {
+                                *line += 1;
+                            }
+                            *i += 1;
+                        }
+                        while *i < chars.len() && matches!(chars[*i], ' ' | '\t' | '\n' | '\r') {
+                            if chars[*i] == '\n' {
+                                *line += 1;
+                            }
+                            *i += 1;
+                        }
+                    }
+                    other => {
+                        value.push(other);
+                        *i += 1;
+                    }
+                }
+            }
+            '\r' if chars.get(*i + 1) == Some(&'\n') => {
+                value.push('\n');
+                *i += 2;
+                *line += 1;
+            }
+            '\n' => {
+                value.push('\n');
+                *i += 1;
+                *line += 1;
+            }
+            ch => {
+                value.push(ch);
+                *i += 1;
+            }
+        }
+    }
+    if *i < chars.len() && chars[*i] == '"' {
+        *i += 1;
+    }
+    value
+}
+
 /// The prefix length and hash count when `chars` start a raw string: `r"`, `r#"`, `br##"`
 /// and so on, also `cr`
 fn raw_string_start(chars: &[char]) -> Option<(usize, usize)> {
@@ -681,15 +2058,6 @@ fn raw_string_start(chars: &[char]) -> Option<(usize, usize)> {
         .take_while(|&&c| c == '#')
         .count();
     (chars.get(after_prefix + hashes) == Some(&'"')).then_some((after_prefix + hashes + 1, hashes))
-}
-
-/// Whether `file` holds only test, example or bench code: a target under tests/, examples/
-/// or benches/, or a module file named `tests` or under a `tests` directory
-fn is_test_file(file: &Path) -> bool {
-    let dirs = file.parent().into_iter().flat_map(Path::components);
-    dirs.into_iter().any(|c| {
-        matches!(c, Component::Normal(part) if part == "tests" || part == "examples" || part == "benches")
-    }) || file.file_stem().is_some_and(|stem| stem == "tests")
 }
 
 /// `path` with `.` and `..` resolved, or `None` when it climbs above its start
@@ -827,25 +2195,294 @@ mod cset;
     }
 
     #[test]
-    fn path_only_dev_dependencies_are_allowed() {
+    fn include_delimiters_and_rust_string_escapes() {
+        let listed: BTreeSet<PathBuf> = ["src/lib.rs", "src/payload.txt", "src/uni.txt"]
+            .into_iter()
+            .map(PathBuf::from)
+            .collect();
+        let text = r#"
+pub const A: &str = include_str!{ "../../shared.txt" };
+pub const B: &[u8] = include_bytes!["../../shared.txt"];
+include!{"../../shared.rs"}
+pub const OK_HEX: &str = include_str!("\x70ayload.txt");
+pub const OK_UNI: &str = include_str!("\u{00_75}ni.txt");
+pub const OK_CONT: &str = include_str!("pay\
+    load.txt");
+"#;
+        assert_eq!(
+            include_blockers(Path::new("src/lib.rs"), text, &listed),
+            vec![
+                Blocker::OutsideCrate {
+                    file: PathBuf::from("src/lib.rs"),
+                    line: 2,
+                    target: "../../shared.txt".to_owned(),
+                },
+                Blocker::OutsideCrate {
+                    file: PathBuf::from("src/lib.rs"),
+                    line: 3,
+                    target: "../../shared.txt".to_owned(),
+                },
+                Blocker::OutsideCrate {
+                    file: PathBuf::from("src/lib.rs"),
+                    line: 4,
+                    target: "../../shared.rs".to_owned(),
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn inline_module_path_dirs_and_cfg_attr_paths() {
+        let listed: BTreeSet<PathBuf> = [
+            "src/lib.rs",
+            "src/outer/kept.rs",
+            "src/alt/inside.rs",
+            "src/sub.rs",
+            "src/sub/inner/deep.rs",
+        ]
+        .into_iter()
+        .map(PathBuf::from)
+        .collect();
+
+        let lib_text = r#"
+pub mod outer {
+    #[path = "kept.rs"]
+    pub mod kept;
+}
+#[path = "alt"]
+pub mod custom {
+    #[path = "inside.rs"]
+    pub mod inside;
+}
+#[cfg_attr(all(), path = "../../shared.rs")]
+pub mod data;
+#[cfg_attr(unix, allow(dead_code), path = "../../unix.rs")]
+pub mod unix_data;
+#[cfg_attr(test, path = "../../test_only.rs")]
+pub mod test_data;
+"#;
+        assert_eq!(
+            include_blockers(Path::new("src/lib.rs"), lib_text, &listed),
+            vec![
+                Blocker::OutsideCrate {
+                    file: PathBuf::from("src/lib.rs"),
+                    line: 11,
+                    target: "../../shared.rs".to_owned(),
+                },
+                Blocker::OutsideCrate {
+                    file: PathBuf::from("src/lib.rs"),
+                    line: 13,
+                    target: "../../unix.rs".to_owned(),
+                },
+                Blocker::TestOnly {
+                    file: PathBuf::from("src/lib.rs"),
+                    line: 15,
+                    target: "../../test_only.rs".to_owned(),
+                },
+            ]
+        );
+
+        // non-mod.rs submodule: inline `mod inner` resolves inside `src/sub/inner/`
+        let sub_text = r#"
+pub mod inner {
+    #[path = "deep.rs"]
+    pub mod deep;
+}
+"#;
+        assert_eq!(
+            include_blockers(Path::new("src/sub.rs"), sub_text, &listed),
+            Vec::new()
+        );
+    }
+
+    #[test]
+    fn compound_test_cfg_and_tuple_commas_and_omitted_test_includes() {
+        let listed: BTreeSet<PathBuf> = [PathBuf::from("src/lib.rs")].into();
+        let text = r#"
+#[cfg(all(test, unix))]
+const TEST_TEXT: &str = include_str!("../../shared.txt");
+
+#[cfg(test)]
+const TEST_PAIR: (&str, &str) = ("a", include_str!("../../shared.txt"));
+
+#[cfg(test)]
+const TEST_OMITTED: &str = include_str!("payload.txt");
+
+#[cfg(any(test, feature = "host"))]
+const PROD_WHEN_HOST: &str = include_str!("../../host_only.txt");
+"#;
+        assert_eq!(
+            include_blockers(Path::new("src/lib.rs"), text, &listed),
+            vec![
+                Blocker::TestOnly {
+                    file: PathBuf::from("src/lib.rs"),
+                    line: 3,
+                    target: "../../shared.txt".to_owned(),
+                },
+                Blocker::TestOnly {
+                    file: PathBuf::from("src/lib.rs"),
+                    line: 6,
+                    target: "../../shared.txt".to_owned(),
+                },
+                Blocker::TestOnly {
+                    file: PathBuf::from("src/lib.rs"),
+                    line: 9,
+                    target: "payload.txt".to_owned(),
+                },
+                Blocker::OutsideCrate {
+                    file: PathBuf::from("src/lib.rs"),
+                    line: 12,
+                    target: "../../host_only.txt".to_owned(),
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn production_tests_rs_is_checked_as_production() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        std::fs::create_dir_all(dir.path().join("src")).expect("mkdir");
+        std::fs::write(dir.path().join("src/lib.rs"), "pub mod tests;\n").expect("write lib");
+        std::fs::write(
+            dir.path().join("src/tests.rs"),
+            "pub const TEXT: &str = include_str!(\"../../shared.txt\");\n",
+        )
+        .expect("write tests");
+        let listed: BTreeSet<PathBuf> = ["src/lib.rs", "src/tests.rs"]
+            .into_iter()
+            .map(PathBuf::from)
+            .collect();
+        let targets = vec![Target {
+            kind: vec!["lib".to_owned()],
+            src_path: dir.path().join("src/lib.rs"),
+        }];
+        assert_eq!(
+            scan_crate_sources(dir.path(), &targets, &listed),
+            vec![Blocker::OutsideCrate {
+                file: PathBuf::from("src/tests.rs"),
+                line: 1,
+                target: "../../shared.txt".to_owned(),
+            }]
+        );
+
+        // when gated behind #[cfg(test)], src/tests.rs is classified as test code
+        std::fs::write(dir.path().join("src/lib.rs"), "#[cfg(test)]\nmod tests;\n")
+            .expect("write gated lib");
+        assert_eq!(
+            scan_crate_sources(dir.path(), &targets, &listed),
+            vec![Blocker::TestOnly {
+                file: PathBuf::from("src/tests.rs"),
+                line: 1,
+                target: "../../shared.txt".to_owned(),
+            }]
+        );
+    }
+
+    #[test]
+    fn manifest_relative_concat_and_build_rs_variable_tracking() {
+        let listed: BTreeSet<PathBuf> = ["src/lib.rs", "src/kept.txt", "build.rs"]
+            .into_iter()
+            .map(PathBuf::from)
+            .collect();
+        let lib_text = r#"
+pub const KEPT: &str = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/kept.txt"));
+pub const OMITTED: &str = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/payload.txt"));
+pub const ESCAPED: &str = include_bytes!(concat!(option_env!("CARGO_MANIFEST_DIR"), "/../shared.txt"));
+pub const GENERATED: &str = include_str!(concat!(env!("OUT_DIR"), "/sources.txt"));
+"#;
+        assert_eq!(
+            include_blockers(Path::new("src/lib.rs"), lib_text, &listed),
+            vec![
+                Blocker::NotPackaged {
+                    file: PathBuf::from("src/lib.rs"),
+                    line: 3,
+                    target: "/payload.txt".to_owned(),
+                },
+                Blocker::OutsideCrate {
+                    file: PathBuf::from("src/lib.rs"),
+                    line: 4,
+                    target: "/../shared.txt".to_owned(),
+                },
+            ]
+        );
+
+        let build_text = r#"
+use std::path::PathBuf;
+
+fn main() {
+    let root = PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").unwrap());
+    let inside = root.join("src").parent().unwrap();
+    let _ok = inside.join("src/lib.rs");
+    std::fs::read(root.join("../shared.txt")).expect("read build input");
+    let up = root.parent().unwrap();
+    let _ = up.join("sibling");
+}
+"#;
+        assert_eq!(
+            include_blockers(Path::new("build.rs"), build_text, &listed),
+            vec![
+                Blocker::OutsideCrate {
+                    file: PathBuf::from("build.rs"),
+                    line: 8,
+                    target: "../shared.txt".to_owned(),
+                },
+                Blocker::OutsideCrate {
+                    file: PathBuf::from("build.rs"),
+                    line: 9,
+                    target: "..".to_owned(),
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn distinguishes_missing_version_from_explicit_wildcard() {
         let dependencies: Vec<Dependency> = serde_json::from_str(
             r#"[
-                {"name": "warpspec-syntax", "req": "*", "path": "/w/syntax", "kind": "dev"},
-                {"name": "warpspec-lir", "req": "*", "path": "/w/lir", "kind": null},
-                {"name": "warpspec-ptx", "req": "*", "path": "/w/ptx", "kind": "build"},
-                {"name": "warpspec-trace", "req": "=0.2.1", "path": "/w/trace", "kind": null},
-                {"name": "serde", "req": "*", "path": null, "kind": null}
+                {"name": "warpspec-syntax", "rename": null, "req": "*", "path": "/w/syntax", "kind": "dev", "target": null},
+                {"name": "warpspec-lir", "rename": null, "req": "*", "path": "/w/lir", "kind": null, "target": null},
+                {"name": "warpspec-ptx", "rename": null, "req": "*", "path": "/w/ptx", "kind": "build", "target": null},
+                {"name": "itoa", "rename": null, "req": "*", "path": "/w/itoa", "kind": null, "target": null},
+                {"name": "warpspec-trace", "rename": null, "req": "=0.2.1", "path": "/w/trace", "kind": null, "target": null},
+                {"name": "serde", "rename": null, "req": "*", "path": null, "kind": null, "target": null}
             ]"#,
         )
         .expect("metadata dependencies");
+        let manifest: toml::Value = toml::from_str(
+            r#"
+[dependencies]
+warpspec-lir = { path = "../lir" }
+itoa = { path = "../itoa", version = "*" }
+warpspec-trace = { path = "../trace", version = "=0.2.1" }
+serde = "*"
+
+[build-dependencies]
+warpspec-ptx = { workspace = true }
+
+[dev-dependencies]
+warpspec-syntax = { path = "../syntax" }
+"#,
+        )
+        .expect("manifest toml");
+        let workspace: toml::Value = toml::from_str(
+            r#"
+[workspace.dependencies]
+warpspec-ptx = { path = "ptx" }
+"#,
+        )
+        .expect("workspace toml");
         assert_eq!(
-            unversioned(&dependencies),
+            dependency_blockers(&dependencies, Some(&manifest), Some(&workspace)),
             vec![
                 Blocker::Unversioned {
                     dependency: "warpspec-lir".to_owned(),
                 },
                 Blocker::Unversioned {
                     dependency: "warpspec-ptx".to_owned(),
+                },
+                Blocker::WildcardVersion {
+                    dependency: "itoa".to_owned(),
+                    req: "*".to_owned(),
                 },
             ]
         );
@@ -861,8 +2498,14 @@ mod cset;
 
         // 11 MiB of zeros packs far below the limit
         std::fs::write(dir.path().join("padding.txt"), vec![0u8; 11 << 20]).expect("write");
-        let compressible =
-            packed_size(dir.path(), Path::new("/nonexistent"), &listed).expect("packed size");
+        let compressible = estimated_packed_size(
+            dir.path(),
+            Path::new("/nonexistent"),
+            &listed,
+            "demo",
+            "0.1.0",
+        )
+        .expect("packed size");
         assert!(compressible > 0 && compressible < 1 << 20, "{compressible}");
 
         // 11 MiB that gzip cannot shrink packs above it
@@ -876,8 +2519,14 @@ mod cset;
             })
             .collect();
         std::fs::write(dir.path().join("noise.bin"), noise).expect("write");
-        let incompressible =
-            packed_size(dir.path(), Path::new("/nonexistent"), &listed).expect("packed size");
+        let incompressible = estimated_packed_size(
+            dir.path(),
+            Path::new("/nonexistent"),
+            &listed,
+            "demo",
+            "0.1.0",
+        )
+        .expect("packed size");
         assert!(incompressible > CRATES_IO_LIMIT, "{incompressible}");
     }
 }
