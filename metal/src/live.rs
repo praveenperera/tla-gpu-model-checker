@@ -20,7 +20,7 @@ use std::collections::{HashMap, HashSet};
 use std::time::Instant;
 
 use eyre::{Result, bail, eyre};
-use warpspec_lir::meta::{AtomError, AtomPhase, InitItem, InitPropCheck, PrunedFail};
+use warpspec_lir::meta::{AtomError, AtomPhase, InitCutoff, InitItem, InitPropCheck, PrunedFail};
 use warpspec_trace::Lasso;
 
 use crate::bfs::{ERR_DEADLOCK, ERR_ENCODING, ERR_INVARIANT, ERR_TABLE_FULL, Totals};
@@ -916,10 +916,7 @@ fn record(run: &mut Run, tot: &mut Totals) -> Result<Option<Verdict>> {
         let inv = c[R_INV];
         Ok(
             (err & (ERR_INVARIANT | ERR_DEADLOCK | ERR_ENCODING) != 0).then_some(Verdict::Stopped(
-                Stop {
-                    err,
-                    inv: if inv == 0 { 0 } else { u32::MAX - inv },
-                },
+                Stop::new(err, if inv == 0 { 0 } else { u32::MAX - inv }),
             )),
         )
     };
@@ -970,10 +967,23 @@ fn record(run: &mut Run, tot: &mut Totals) -> Result<Option<Verdict>> {
     // SAFETY: nothing is queued
     let init_bits = unsafe { run.sbits.slice::<u64>(n_init * sw) };
     // walk kept and pruned initial states in Init's generation order (`init_at`), checking
-    // invariants and then initial-state PROPERTY predicates on each state as TLC does
+    // invariants, initial-state PROPERTY predicates, and temporal state atoms on each state
+    // as TLC does
     let mut seen_ids = HashSet::with_capacity(n_init);
+    let mut kept_seen: u64 = 0;
     let pruned = meta.pruned.codes();
-    for (_, item) in meta.init_items() {
+    let is_init_pred = |code: u32| live.init.iter().any(|&(_, a)| a + 1 == code);
+    let cutoff = |at: u32, distinct: usize| InitCutoff {
+        generated: (u64::from(at) + 1).min(meta.init_generated),
+        distinct: distinct as u64,
+    };
+    let apply_cutoff = |tot: &mut Totals, cut: InitCutoff, kept: u64| {
+        tot.gen_all = cut.generated;
+        tot.gen_in = kept;
+        tot.distinct = cut.distinct;
+        tot.depth = 1;
+    };
+    for (at, item) in meta.init_items() {
         match item {
             InitItem::Kept(i) => {
                 let Some(&id) = run.kept_id.get(i) else {
@@ -982,18 +992,38 @@ fn record(run: &mut Run, tot: &mut Totals) -> Result<Option<Verdict>> {
                 if !seen_ids.insert(id) {
                     continue;
                 }
+                kept_seen += 1;
+                let cut = cutoff(at, seen_ids.len());
                 let inv = init_err[2 * id + 1];
-                if inv != 0 {
-                    return Ok(Some(Verdict::Stopped(Stop {
-                        err: ERR_INVARIANT,
+                let state_err = init_err[2 * id];
+                if inv != 0 && inv & (meta.inv_eval_error | meta.inv_overflow) != 0 {
+                    apply_cutoff(tot, cut, kept_seen);
+                    return Ok(Some(Verdict::Stopped(Stop::in_init(
+                        ERR_INVARIANT,
                         inv,
-                    })));
+                        cut,
+                    ))));
+                }
+                if inv != 0 {
+                    if state_err != 0 && !is_init_pred(state_err) {
+                        return Ok(Some(atom(0, state_err, AtomPhase::Search)));
+                    }
+                    apply_cutoff(tot, cut, kept_seen);
+                    return Ok(Some(Verdict::Stopped(Stop::in_init(
+                        ERR_INVARIANT,
+                        inv,
+                        cut,
+                    ))));
                 }
                 if !live.init.is_empty() {
                     let bits = &init_bits[id * sw..(id + 1) * sw];
-                    match live.check_init_props(bits, init_err[2 * id]) {
+                    match live.check_init_props(bits, state_err) {
                         InitPropCheck::Holds => {}
                         InitPropCheck::Violated(idx) => {
+                            if state_err != 0 && !is_init_pred(state_err) {
+                                return Ok(Some(atom(0, state_err, AtomPhase::Search)));
+                            }
+                            apply_cutoff(tot, cut, kept_seen);
                             return Ok(Some(Verdict::PropertyViolated {
                                 property: live.init[idx].0.clone(),
                                 at: Violated::Initial(item),
@@ -1001,9 +1031,16 @@ fn record(run: &mut Run, tot: &mut Totals) -> Result<Option<Verdict>> {
                         }
                         // an initial predicate, which TLC evaluates as it computes Init
                         InitPropCheck::Error(e) => {
-                            return Ok(Some(atom(0, e, AtomPhase::Init)));
+                            if is_init_pred(e) {
+                                apply_cutoff(tot, cut, kept_seen);
+                                return Ok(Some(atom(0, e, AtomPhase::Init(cut))));
+                            }
+                            return Ok(Some(atom(0, e, AtomPhase::Search)));
                         }
                     }
+                }
+                if state_err != 0 {
+                    return Ok(Some(atom(0, state_err, AtomPhase::Search)));
                 }
             }
             InitItem::Pruned(j) => {
@@ -1012,18 +1049,19 @@ fn record(run: &mut Run, tot: &mut Totals) -> Result<Option<Verdict>> {
                 if code == 0 {
                     continue;
                 }
+                let cut = cutoff(at, seen_ids.len());
                 match p.parse(code) {
                     PrunedFail::Invariant(inv) => {
-                        return Ok(Some(Verdict::Stopped(Stop {
-                            err: ERR_INVARIANT,
+                        apply_cutoff(tot, cut, kept_seen);
+                        return Ok(Some(Verdict::Stopped(Stop::in_init(
+                            ERR_INVARIANT,
                             inv,
-                        })));
+                            cut,
+                        ))));
                     }
                     PrunedFail::Truncated => {
-                        return Ok(Some(Verdict::Stopped(Stop {
-                            err: ERR_ENCODING,
-                            inv: 0,
-                        })));
+                        apply_cutoff(tot, cut, kept_seen);
+                        return Ok(Some(Verdict::Stopped(Stop::in_init(ERR_ENCODING, 0, cut))));
                     }
                     PrunedFail::Property => {
                         if let Some((idx, is_err)) =
@@ -1031,9 +1069,11 @@ fn record(run: &mut Run, tot: &mut Totals) -> Result<Option<Verdict>> {
                         {
                             if is_err {
                                 let a = live.init.get(idx).map_or(0, |&(_, a)| a + 1);
-                                return Ok(Some(atom(0, a, AtomPhase::Init)));
+                                apply_cutoff(tot, cut, kept_seen);
+                                return Ok(Some(atom(0, a, AtomPhase::Init(cut))));
                             }
                             if let Some((name, _)) = live.init.get(idx) {
+                                apply_cutoff(tot, cut, kept_seen);
                                 return Ok(Some(Verdict::PropertyViolated {
                                     property: name.clone(),
                                     at: Violated::Initial(item),

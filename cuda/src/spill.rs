@@ -100,7 +100,7 @@ impl Cuda<'_> {
     /// buffer
     fn check(&self, err: u64) -> Result<()> {
         if err != 0 {
-            bail!("{}", self.meta.stop_message(&Stop { err, inv: 0 }));
+            bail!("{}", self.meta.stop_message(&Stop::new(err, 0)));
         }
         Ok(())
     }
@@ -313,7 +313,7 @@ pub(crate) fn run(
         if err == 0 {
             return Ok(());
         }
-        let s = Stop { err, inv };
+        let s = Stop::new(err, inv);
         let msg = m.stop_message(&s);
         stop.set(Some(s));
         bail!("{msg}")

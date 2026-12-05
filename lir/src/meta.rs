@@ -139,7 +139,7 @@ impl PrunedCodes {
     /// What Init's pruned states fail, as a search folds them into its first level: error bits
     /// (1 for an invariant, 4 for a sequence cut short) and the lowest invariant code
     pub fn init_failure(&self) -> Stop {
-        let mut stop = Stop { err: 0, inv: 0 };
+        let mut stop = Stop::new(0, 0);
         for &c in &self.init {
             match self.parse(c) {
                 PrunedFail::Invariant(c) => {
@@ -324,12 +324,21 @@ impl LiveMeta {
     }
 }
 
+/// What TLC has counted when it stops inside Init at a failure
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct InitCutoff {
+    /// Init's states generated up to and including the failing one, pruned ones too
+    pub generated: u64,
+    /// Distinct kept states among them, the failing one too when kept, all still on the queue
+    pub distinct: u64,
+}
+
 /// When evaluating a liveness atom raised an error, which decides how TLC reports it
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AtomPhase {
     /// A PROPERTY's initial predicate on an initial state, which TLC evaluates as it computes
-    /// Init, so the error stops it there (exit 75)
-    Init,
+    /// Init, so the error stops it there (exit 75), with TLC's counts at that point
+    Init(InitCutoff),
     /// Any other atom, which TLC evaluates once Init is checked (exit 76)
     Search,
 }
@@ -367,12 +376,34 @@ pub struct InitStop {
     pub stop: Stop,
 }
 
-/// Why a search stopped before exhausting the state space: the kernels' error bits, and the
-/// code of the first invariant that failed when one did
+/// Why a search stopped before exhausting the state space: the kernels' error bits, the code
+/// of the first invariant that failed when one did, and TLC's Init cutoff when the stop
+/// happened while checking initial states
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Stop {
     pub err: u64,
     pub inv: u32,
+    pub init: Option<InitCutoff>,
+}
+
+impl Stop {
+    /// A search-phase stop (depth > 0, or before Init ordering resolves it)
+    pub const fn new(err: u64, inv: u32) -> Self {
+        Self {
+            err,
+            inv,
+            init: None,
+        }
+    }
+
+    /// A stop inside Init's ordered walk, carrying TLC's counts at that point
+    pub const fn in_init(err: u64, inv: u32, cutoff: InitCutoff) -> Self {
+        Self {
+            err,
+            inv,
+            init: Some(cutoff),
+        }
+    }
 }
 
 /// Why a state failed the invariants, from a nonzero `invariants_hold` code
@@ -496,22 +527,31 @@ impl ModelMeta {
         kept_fps: Option<&[u64]>,
     ) -> Option<InitStop> {
         let mut seen = kept_fps.map(|fps| std::collections::HashSet::with_capacity(fps.len()));
+        let mut distinct: u64 = 0;
         let pruned = self.pruned.codes();
+        let cutoff = |at: u32, distinct: u64| InitCutoff {
+            generated: (u64::from(at) + 1).min(self.init_generated),
+            distinct,
+        };
         for (at, item) in self.init_items() {
             match item {
                 InitItem::Kept(i) => {
-                    if let (Some(fps), Some(seen)) = (kept_fps, seen.as_mut())
-                        && let Some(&fp) = fps.get(i)
-                        && !seen.insert(fp)
-                    {
-                        continue;
+                    if let (Some(fps), Some(seen)) = (kept_fps, seen.as_mut()) {
+                        if let Some(&fp) = fps.get(i)
+                            && !seen.insert(fp)
+                        {
+                            continue;
+                        }
+                        distinct = seen.len() as u64;
+                    } else {
+                        distinct += 1;
                     }
                     let c = kept_codes.get(i).copied().unwrap_or(0);
                     if c != 0 {
                         return Some(InitStop {
                             at,
                             item,
-                            stop: Stop { err: 1, inv: c },
+                            stop: Stop::in_init(1, c, cutoff(at, distinct)),
                         });
                     }
                 }
@@ -526,14 +566,14 @@ impl ModelMeta {
                             return Some(InitStop {
                                 at,
                                 item,
-                                stop: Stop { err: 1, inv: code },
+                                stop: Stop::in_init(1, code, cutoff(at, distinct)),
                             });
                         }
                         PrunedFail::Truncated => {
                             return Some(InitStop {
                                 at,
                                 item,
-                                stop: Stop { err: 4, inv: 0 },
+                                stop: Stop::in_init(4, 0, cutoff(at, distinct)),
                             });
                         }
                         PrunedFail::Property => {}
@@ -563,9 +603,15 @@ impl ModelMeta {
     /// The runner's `checker error: ...` message for a stopped search, worded as the CPU and
     /// CUDA drivers word it (host/src/main.rs `err_message`), so the CLI ranks it the same way
     pub fn stop_message(&self, stop: &Stop) -> String {
-        let inv = self
-            .inv_failure(stop.inv)
-            .map_or_else(|| "invariant violated".to_string(), |f| f.to_string());
+        let inv = self.inv_failure(stop.inv).map_or_else(
+            || "invariant violated".to_string(),
+            |f| match f {
+                InvFailure::EvalError(_) if stop.init.is_some() => {
+                    format!("{f} on an initial state")
+                }
+                other => other.to_string(),
+            },
+        );
         let names: [(u64, &str); 6] = [
             (1, &inv),
             (2, "frontier full"),
@@ -680,25 +726,30 @@ mod tests {
     fn stop_messages_match_the_runner() {
         let m = meta();
         assert_eq!(
-            m.stop_message(&Stop { err: 1, inv: 2 }),
+            m.stop_message(&Stop::new(1, 2)),
             "checker error: invariant violated: Safe"
         );
         assert_eq!(
-            m.stop_message(&Stop {
-                err: 1 | 16,
-                inv: 1 | (1 << 30)
-            }),
+            m.stop_message(&Stop::new(1 | 16, 1 | (1 << 30))),
             "checker error: error evaluating invariant TypeOK, deadlock"
         );
         assert_eq!(
-            m.stop_message(&Stop { err: 4, inv: 0 }),
+            m.stop_message(&Stop::in_init(
+                1,
+                1 | (1 << 30),
+                InitCutoff {
+                    generated: 2,
+                    distinct: 2,
+                },
+            )),
+            "checker error: error evaluating invariant TypeOK on an initial state"
+        );
+        assert_eq!(
+            m.stop_message(&Stop::new(4, 0)),
             "checker error: encoding overflow"
         );
         assert_eq!(
-            m.stop_message(&Stop {
-                err: 1,
-                inv: 2 | (1 << 29)
-            }),
+            m.stop_message(&Stop::new(1, 2 | (1 << 29))),
             "checker error: encoding overflow in invariant Safe"
         );
     }
@@ -714,18 +765,33 @@ mod tests {
             Some(InitStop {
                 at: 0,
                 item: InitItem::Kept(0),
-                stop: Stop { err: 1, inv: 2 },
+                stop: Stop::in_init(
+                    1,
+                    2,
+                    InitCutoff {
+                        generated: 1,
+                        distinct: 1,
+                    },
+                ),
             })
         );
         // SYMMETRY orbit dedup: state 0 (fp 10) passes, state 1 (duplicate fp 10) is skipped
         // even though it breaks inv 1, and state 2 (fp 30) fails inv 2
         m.init = vec![0, 1, 2];
+        m.init_generated = 3;
         assert_eq!(
             m.first_init_failure(&[0, 1, 2], Some(&[10, 10, 30])),
             Some(InitStop {
                 at: 2,
                 item: InitItem::Kept(2),
-                stop: Stop { err: 1, inv: 2 },
+                stop: Stop::in_init(
+                    1,
+                    2,
+                    InitCutoff {
+                        generated: 3,
+                        distinct: 2,
+                    },
+                ),
             })
         );
         // pruned state at init_at = 0 failing inv 2 beats kept state at init_at = 1 failing inv 1
@@ -736,6 +802,7 @@ mod tests {
             cursor_words: 1,
         };
         m.init = vec![1, 2];
+        m.init_generated = 3;
         m.pruned = Pruned::Checked(pruned_codes.clone());
         m.init_at = vec![1, 2, 0];
         assert_eq!(
@@ -743,7 +810,14 @@ mod tests {
             Some(InitStop {
                 at: 0,
                 item: InitItem::Pruned(0),
-                stop: Stop { err: 1, inv: 2 },
+                stop: Stop::in_init(
+                    1,
+                    2,
+                    InitCutoff {
+                        generated: 1,
+                        distinct: 0,
+                    },
+                ),
             })
         );
         // pruned property codes parse index and error bit, and are ignored by first_init_failure
@@ -763,13 +837,21 @@ mod tests {
             init: vec![(1 << 28) | 1, 1 << 27],
             ..pruned_codes
         });
+        m.init_generated = 4;
         m.init_at = vec![2, 3, 0, 1];
         assert_eq!(
             m.first_init_failure(&[1, 0], Some(&[11, 22])),
             Some(InitStop {
                 at: 1,
                 item: InitItem::Pruned(1),
-                stop: Stop { err: 4, inv: 0 },
+                stop: Stop::in_init(
+                    4,
+                    0,
+                    InitCutoff {
+                        generated: 2,
+                        distinct: 0,
+                    },
+                ),
             })
         );
     }

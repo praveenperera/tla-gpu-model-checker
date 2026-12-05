@@ -80,18 +80,9 @@ impl Cause {
 
     fn stop(self) -> KernelStop {
         match self {
-            Self::Deadlock => KernelStop {
-                err: ERR_DEADLOCK,
-                inv: 0,
-            },
-            Self::Invariant(code) => KernelStop {
-                err: ERR_INVARIANT,
-                inv: code,
-            },
-            Self::Overflow => KernelStop {
-                err: ERR_ENCODING,
-                inv: 0,
-            },
+            Self::Deadlock => KernelStop::new(ERR_DEADLOCK, 0),
+            Self::Invariant(code) => KernelStop::new(ERR_INVARIANT, code),
+            Self::Overflow => KernelStop::new(ERR_ENCODING, 0),
         }
     }
 }

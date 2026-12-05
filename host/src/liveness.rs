@@ -715,6 +715,12 @@ fn explore<P: Spec>(
         match stop.fail {
             Live::Safety(f) => check_init::<P>(Stop { at: stop.at, item: stop.item, fail: f })?,
             Live::Error(code) => return Err(stop.property_error::<P>(code).into()),
+            Live::TemporalError(code) => {
+                // a later Init branch that raises TLC's error (exit 75) takes precedence over
+                // a temporal state atom error on an earlier initial state (InitTemporalFault)
+                init_error::<P>()?;
+                atom_error::<P>(0, code, false)?;
+            }
             Live::Property(k) => {
                 let name = P::meta().live.init[k].0;
                 let v = Violation {

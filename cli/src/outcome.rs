@@ -38,6 +38,9 @@ pub struct DepthBound {
 #[derive(Clone, Debug, Serialize, PartialEq)]
 pub struct SearchStats {
     pub init: u64,
+    /// States Init generated before deduplication and CONSTRAINT pruning
+    #[serde(skip_serializing)]
+    pub init_generated: u64,
     pub widest_level: u64,
     /// Search time, without setup or compilation
     pub seconds: f64,
@@ -88,13 +91,13 @@ pub enum Verdict {
     PropertyViolated {
         kind: String,
         property: String,
-        stats: Option<Stats>,
+        stats: Option<Box<Stats>>,
     },
     /// A temporal/liveness `PROPERTY` was violated
     LivenessViolated {
         property: String,
         lasso: Option<Lasso>,
-        stats: Option<Stats>,
+        stats: Option<Box<Stats>>,
     },
     /// A reachable state has no successor and the cfg checks deadlock
     Deadlock,
@@ -103,7 +106,7 @@ pub enum Verdict {
     PostconditionFailed {
         postcondition: String,
         message: String,
-        stats: Option<Stats>,
+        stats: Option<Box<Stats>>,
     },
     /// `--continue` searched every reachable state and found these failures
     Violations { found: Violations, stats: Stats },
@@ -624,7 +627,7 @@ impl Verdict {
             Some(s),
         ) = (&mut self, other.stats())
         {
-            *stats = Some(s.clone());
+            *stats = Some(Box::new(s.clone()));
         }
         self
     }
@@ -636,7 +639,7 @@ impl Verdict {
             }
             Self::PropertyViolated { stats, .. }
             | Self::LivenessViolated { stats, .. }
-            | Self::PostconditionFailed { stats, .. } => stats.as_ref(),
+            | Self::PostconditionFailed { stats, .. } => stats.as_deref(),
             _ => None,
         }
     }
@@ -833,9 +836,24 @@ pub struct StoppedBfs {
     pub queue: u64,
     /// Distinct initial states, once level 1 started
     pub init: Option<u64>,
+    /// Generated initial states (including pruned/duplicate ones), once level 1 started
+    pub init_generated: Option<u64>,
 }
 
 impl StoppedBfs {
+    /// TLC's totals after an error inside Init, at depth 1 with the distinct states on the
+    /// queue and no count of initial states, as Init never finished
+    pub fn of_init_cutoff(c: warpspec_lir::meta::InitCutoff) -> Self {
+        Self {
+            depth: 1,
+            generated: c.generated,
+            distinct: c.distinct,
+            queue: c.distinct,
+            init: None,
+            init_generated: None,
+        }
+    }
+
     /// The runner's `stopped_bfs` object
     fn of(v: &Value) -> Option<Self> {
         let u = |k: &str| v.get(k).and_then(Value::as_u64);
@@ -845,6 +863,7 @@ impl StoppedBfs {
             distinct: u("distinct")?,
             queue: u("queue")?,
             init: u("init"),
+            init_generated: u("init_generated"),
         })
     }
 }
@@ -933,7 +952,7 @@ pub fn parse_runner(success: bool, stdout: &str, stderr: &str) -> RunnerOutcome 
                 Verdict::LivenessViolated {
                     property: prop,
                     lasso,
-                    stats,
+                    stats: stats.map(Box::new),
                 }
             }
             "paused" => match (stats, v["checkpoint"]["dir"].as_str()) {
@@ -954,7 +973,7 @@ pub fn parse_runner(success: bool, stdout: &str, stderr: &str) -> RunnerOutcome 
                     .unwrap_or("property")
                     .to_string(),
                 property: prop,
-                stats,
+                stats: stats.map(Box::new),
             },
             // evaluating a [][A]_v conjunct raised an error, which TLC stops on with the
             // behavior up to the step
@@ -980,6 +999,7 @@ pub fn parse_runner(success: bool, stdout: &str, stderr: &str) -> RunnerOutcome 
                 distinct: s.distinct,
                 queue: 0,
                 init: Some(s.search.init),
+                init_generated: Some(s.search.init_generated),
             }),
             _ => None,
         };
@@ -1258,12 +1278,14 @@ fn split_trace_text(before: Vec<String>) -> (Vec<String>, Option<String>) {
 fn stats_of(v: &Value) -> Option<Stats> {
     let u = |k: &str| v.get(k).and_then(Value::as_u64);
     let f = |k: &str| v.get(k).and_then(Value::as_f64);
+    let init = u("init")?;
     Some(Stats {
         distinct: u("distinct")?,
         generated: u("generated_all")?,
         depth: u("depth")?,
         search: SearchStats {
-            init: u("init")?,
+            init,
+            init_generated: u("init_generated").unwrap_or(init),
             widest_level: u("widest_level").unwrap_or(0),
             seconds: f("seconds")?,
             distinct_per_s: f("distinct_per_s").unwrap_or(0.0),
@@ -1400,7 +1422,7 @@ enum CheckerError {
 /// stops inside Init on it (exit 75), and any other atom's is an error of the search (exit 76)
 pub fn liveness_atom_error(e: &warpspec_lir::meta::AtomError) -> String {
     let on = match e.phase {
-        warpspec_lir::meta::AtomPhase::Init => tla_gpu_host::generated::INIT_SUFFIX,
+        warpspec_lir::meta::AtomPhase::Init(_) => tla_gpu_host::generated::INIT_SUFFIX,
         warpspec_lir::meta::AtomPhase::Search => "",
     };
     format!(
@@ -1586,7 +1608,7 @@ mod tests {
 
     #[test]
     fn gpu_liveness_atom_errors_keep_their_phase() {
-        use warpspec_lir::meta::{AtomError, AtomPhase};
+        use warpspec_lir::meta::{AtomError, AtomPhase, InitCutoff};
         let parsed = |phase| {
             let e = AtomError {
                 atom: "P: initial predicate".to_string(),
@@ -1595,7 +1617,10 @@ mod tests {
             parse_runner(false, "", &format!("Error: {}", liveness_atom_error(&e))).verdict
         };
         // an initial predicate's error stops TLC inside Init, exit 75
-        let init = parsed(AtomPhase::Init);
+        let init = parsed(AtomPhase::Init(InitCutoff {
+            generated: 2,
+            distinct: 2,
+        }));
         assert!(
             matches!(&init, Verdict::Error(EvalError::InitInvariant(n)) if n == "P: initial predicate"),
             "{init:?}"

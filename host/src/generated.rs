@@ -1549,10 +1549,16 @@ impl<P: Spec> GenSink<P::St> for LevelSink<'_, P> {
     }
 
     fn overflow(&mut self) {
+        if self.err & ERR_TABLE_FULL != 0 {
+            return;
+        }
         self.err |= ERR_ENCODING;
     }
 
     fn pruned(&mut self, code: u32) {
+        if self.err & ERR_TABLE_FULL != 0 {
+            return;
+        }
         PrunedFail::parse::<P>(code).fold_safety(&mut self.err, &mut self.inv);
     }
 }
@@ -1916,7 +1922,7 @@ impl<'a, P: Spec> CpuSink<'a, P> {
     /// [`CpuSink::admit`] for a state `how` says was or was not checked
     #[inline(always)]
     fn admit_as(&mut self, s: &P::St, how: Admit) {
-        if halted::<P>() {
+        if halted::<P>() || self.err & ERR_TABLE_FULL != 0 {
             return;
         }
         let fp = P::fingerprint(s);
@@ -1951,7 +1957,9 @@ impl<'a, P: Spec> CpuSink<'a, P> {
                         }
                     },
                     OnFull::Wait => self.wait(s, how),
-                    OnFull::Stop => self.err |= ERR_TABLE_FULL,
+                    // a full fixed table leaves this state unchecked, so stop here rather than
+                    // letting later effects run or a later pruned failure replace it
+                    OnFull::Stop => self.fail(ERR_TABLE_FULL),
                 },
             }
             return;
@@ -2002,7 +2010,7 @@ impl<'a, P: Spec> CpuSink<'a, P> {
     /// Records an invariant failing with `code`, on a kept successor or a pruned one alike;
     /// once a search that keeps TLC's order has halted, no later failure counts
     fn fail_invariant(&mut self, code: u32) {
-        if halted::<P>() {
+        if halted::<P>() || self.err & ERR_TABLE_FULL != 0 {
             return;
         }
         self.fail(ERR_INVARIANT);
@@ -2021,12 +2029,18 @@ impl<P: Spec> GenSink<P::St> for CpuSink<'_, P> {
     }
 
     fn overflow(&mut self) {
+        if self.err & ERR_TABLE_FULL != 0 {
+            return;
+        }
         self.fail(ERR_ENCODING);
     }
 
     // a pruned successor's failure stops a search that keeps TLC's order where Next generates
     // it, as a kept one's does, so no later action prints or fails
     fn pruned(&mut self, code: u32) {
+        if halted::<P>() || self.err & ERR_TABLE_FULL != 0 {
+            return;
+        }
         match PrunedFail::parse::<P>(code) {
             PrunedFail::Invariant(c) => self.fail_invariant(c),
             PrunedFail::Truncated => self.fail(ERR_ENCODING),
@@ -2114,12 +2128,19 @@ fn expand_from<'t, P: Spec, V: AsRef<[P::St]> + Sync>(table: &'t FpTable, room: 
             let Some(&(g, a)) = chunks.get(k) else { break };
             let seg = segs[g].as_ref();
             for s in &seg[a..(a + CHUNK).min(seg.len())] {
+                if halted::<P>() || sink.err & ERR_TABLE_FULL != 0 {
+                    break;
+                }
                 work(&mut sink, s);
             }
 
             let d = sink.added - sink.told;
             sink.told = sink.added;
-            if added.fetch_add(d, Ordering::Relaxed) + d >= trip || !sink.pending.is_empty() {
+            if added.fetch_add(d, Ordering::Relaxed) + d >= trip
+                || !sink.pending.is_empty()
+                || halted::<P>()
+                || sink.err & ERR_TABLE_FULL != 0
+            {
                 stop.store(true, Ordering::Relaxed);
             }
         }
@@ -2166,7 +2187,7 @@ fn pow2(n: u64) -> String {
 pub(crate) fn summary<P: Spec>(mode: &str, t: &Totals, secs: f64, extra: Value) -> Value {
     json!({
         "spec": P::meta().name, "mode": mode, "generated_model": true, "state_bytes": P::W * 8,
-        "init": P::init().len(), "distinct": t.distinct,
+        "init": P::init().len(), "init_generated": P::meta().init_generated, "distinct": t.distinct,
         "generated_all": t.gen_all, "generated_in_model": t.gen_in,
         "depth": t.depth, "widest_level": t.widest, "seconds": secs,
         "distinct_per_s": t.distinct as f64 / secs, "generated_per_s": t.gen_all as f64 / secs,

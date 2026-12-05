@@ -826,17 +826,30 @@ pub struct Live {
     pub init: bool,
 }
 
-/// TLC's message that the initial states are computed
-fn init_done(init: u64, at: SystemTime) -> Msg {
-    Msg::new(
-        2190,
-        Class::Info,
-        format!(
-            "Finished computing initial states: {init} distinct state{} generated at {}.",
-            if init == 1 { "" } else { "s" },
-            timestamp(at, ' ')
-        ),
-    )
+/// TLC's message that the initial states are computed (`EC.TLC_INIT_GENERATED1` = 2190 when
+/// all generated initial states are distinct, `EC.TLC_INIT_GENERATED2` = 2191 otherwise)
+fn init_done(distinct: u64, generated: u64, at: SystemTime) -> Msg {
+    if generated != distinct {
+        Msg::new(
+            2191,
+            Class::Info,
+            format!(
+                "Finished computing initial states: {generated} state{} generated, with {distinct} of them distinct at {}.",
+                if generated == 1 { "" } else { "s" },
+                timestamp(at, ' ')
+            ),
+        )
+    } else {
+        Msg::new(
+            2190,
+            Class::Info,
+            format!(
+                "Finished computing initial states: {distinct} distinct state{} generated at {}.",
+                if distinct == 1 { "" } else { "s" },
+                timestamp(at, ' ')
+            ),
+        )
+    }
 }
 
 /// TLC's message that a depth-first search computed its initial states, which TLC prints
@@ -875,8 +888,19 @@ impl progress::Render for Progress {
             live.prints = header.prints.len();
         }
         match (live.init, snap) {
-            (false, progress::Snapshot::Bfs { init: Some(n), .. }) => {
-                out.push(init_done(*n, SystemTime::now()));
+            (
+                false,
+                progress::Snapshot::Bfs {
+                    init: Some(n),
+                    init_generated,
+                    ..
+                },
+            ) => {
+                out.push(init_done(
+                    *n,
+                    init_generated.unwrap_or(*n),
+                    SystemTime::now(),
+                ));
                 live.init = true;
             }
             (false, progress::Snapshot::Dfid { init: Some(n), .. }) => {
@@ -1306,11 +1330,14 @@ fn lines(out: &mut Lines, report: &Report, inv: &Invocation, clock: &Clock, live
                 found_failure(out, f, dfid, report.overflow_cause(), &draft.notes);
             }
         }
-        if let (false, Some(init)) = (
-            live.init,
-            closing(verdict, draft, searched).and_then(|s| s.init),
-        ) {
-            out.push(init_done(init, clock.finished));
+        if let (false, Some(s)) = (live.init, closing(verdict, draft, searched))
+            && let Some(init) = s.init
+        {
+            out.push(init_done(
+                init,
+                s.init_generated.unwrap_or(init),
+                clock.finished,
+            ));
         }
     }
     // the states of a trace the ALIAS could not rewrite print as they are; a condition on
@@ -1569,6 +1596,7 @@ fn closing(verdict: &Verdict, draft: &Draft, searched: bool) -> Option<StoppedBf
                 distinct: s.distinct,
                 queue: if in_init { s.distinct } else { 0 },
                 init: (!in_init).then_some(s.search.init),
+                init_generated: (!in_init).then_some(s.search.init_generated),
             })
         }
         None if searched && draft.mode == Mode::Exhaustive => draft.stopped_bfs,
@@ -2364,5 +2392,39 @@ mod tests {
         let t = SystemTime::UNIX_EPOCH + Duration::from_secs(1_796_310_083);
         assert_eq!(utc(t), (2026, 12, 3, 15, 1, 23));
         assert_eq!(utc(SystemTime::UNIX_EPOCH), (1970, 1, 1, 0, 0, 0));
+    }
+
+    #[test]
+    fn init_done_includes_generated_count_when_init_prunes_or_dedups() {
+        let t = SystemTime::UNIX_EPOCH;
+        let ts = timestamp(t, ' ');
+        let same_one = init_done(1, 1, t);
+        assert_eq!(same_one.code, 2190);
+        assert_eq!(
+            same_one.text,
+            format!("Finished computing initial states: 1 distinct state generated at {ts}.")
+        );
+        let same_two = init_done(2, 2, t);
+        assert_eq!(same_two.code, 2190);
+        assert_eq!(
+            same_two.text,
+            format!("Finished computing initial states: 2 distinct states generated at {ts}.")
+        );
+        let diff_many = init_done(2, 3, t);
+        assert_eq!(diff_many.code, 2191);
+        assert_eq!(
+            diff_many.text,
+            format!(
+                "Finished computing initial states: 3 states generated, with 2 of them distinct at {ts}."
+            )
+        );
+        let diff_one = init_done(0, 1, t);
+        assert_eq!(diff_one.code, 2191);
+        assert_eq!(
+            diff_one.text,
+            format!(
+                "Finished computing initial states: 1 state generated, with 0 of them distinct at {ts}."
+            )
+        );
     }
 }

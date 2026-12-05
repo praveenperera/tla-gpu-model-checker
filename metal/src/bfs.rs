@@ -193,7 +193,7 @@ pub(crate) fn read_stats(b: &Buffer) -> Stats {
 pub(crate) fn init_pruned_stop(m: &crate::ModelMeta) -> Stop {
     m.pruned
         .codes()
-        .map_or(Stop { err: 0, inv: 0 }, |c| c.init_failure())
+        .map_or(Stop::new(0, 0), |c| c.init_failure())
 }
 
 /// Resolves a seed-level stop to the first failing initial state in Init's order (`init_at`),
@@ -239,6 +239,7 @@ pub(crate) fn resolve_init_stop(
         return Ok(Stop {
             err: other | first.stop.err,
             inv: first.stop.inv,
+            init: first.stop.init,
         });
     }
     Ok(stop)
@@ -534,10 +535,7 @@ pub fn run(model: &Model, opts: &Options) -> Result<Outcome> {
         depth: u64::from(c[CTL_DEPTH]),
         widest: u64::from(c[CTL_WIDEST]),
     };
-    let stop = match (st.err != 0).then_some(Stop {
-        err: st.err,
-        inv: st.inv,
-    }) {
+    let stop = match (st.err != 0).then_some(Stop::new(st.err, st.inv)) {
         Some(s) if tot.depth == 0 => Some(resolve_init_stop(&gpu, &lib, &model.meta, s)?),
         other => other,
     };

@@ -570,11 +570,11 @@ pub fn run<P: Spec>(args: &GenArgs, threads: usize, sim: &SimArgs) -> Result<Val
         crate::init_order::Item::Pruned(j) => (Vec::new(), End::PrunedInit(j)),
     };
     if props && !live.init.is_empty() {
-        if let Some(stop) = crate::init_order::first_live_failure::<P>(trace::PrunedChecks::Checked, crate::init_order::Candidates::Every) {
+        if let Some(stop) = crate::init_order::check_sim_live::<P>(trace::PrunedChecks::Checked, crate::init_order::Candidates::Every) {
             let (states, end) = item_end(stop.item);
             let fault = match stop.fail {
                 crate::init_order::Live::Safety(f) => Fault::Safety { err: f.err, code: f.inv },
-                crate::init_order::Live::Error(code) => {
+                crate::init_order::Live::Error(code) | crate::init_order::Live::TemporalError(code) => {
                     liveness::atom_error::<P>(0, code, false)?;
                     unreachable!("nonzero atom error always bails")
                 }
@@ -583,7 +583,7 @@ pub fn run<P: Spec>(args: &GenArgs, threads: usize, sim: &SimArgs) -> Result<Val
             let f = Failure { trace_id: 0, fault, states, end, regs: Vec::new() };
             return finish::<P>(f, traced, summary(&Tally::default(), None));
         }
-    } else if let Some(stop) = crate::init_order::first_failure::<P>(trace::PrunedChecks::Checked, crate::init_order::Candidates::Every) {
+    } else if let Some(stop) = crate::init_order::check_safety::<P>(trace::PrunedChecks::Checked, crate::init_order::Candidates::Every) {
         let (states, end) = item_end(stop.item);
         let f = Failure {
             trace_id: 0,

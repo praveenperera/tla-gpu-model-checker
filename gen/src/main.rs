@@ -3219,6 +3219,8 @@ fn compile_staged(
     let mut cut = None;
     let mut kept_after_pruned_fail = false;
     let mut pruned_init_reads = false;
+    let mut init_constraint_reads = false;
+    let mut init_view_reads = false;
     for (i, b) in init_brs.iter().enumerate() {
         if !b.pre.is_empty() || !b.post.is_empty() {
             bail!("Init has a guard that is not constant");
@@ -3278,6 +3280,7 @@ fn compile_staged(
         let at = emitted.min(u32::MAX as u64) as u32;
         emitted = emitted.saturating_add(1);
         let mut ok = true;
+        let reads = g.rt.reads();
         for c in &cfg.constraints {
             // TLC stops at the first CONSTRAINT that is false, so the ones after it never fail
             if !ok {
@@ -3290,6 +3293,9 @@ fn compile_staged(
                 V::C(CV::Bool(x)) => ok &= x,
                 v => bail!("constraint {c} on an initial state is not constant: {v:?}"),
             }
+        }
+        if g.rt.reads() > reads && !init.is_empty() {
+            init_constraint_reads = true;
         }
         if let Some((c, _)) = cx.checks.first() {
             bail!("a CONSTRAINT on an initial state raises a check that may fail: {c}");
@@ -3401,6 +3407,7 @@ fn compile_staged(
             };
             // on an initial state every check is constant, so one left is one that fails,
             // such as a false Assert
+            let reads = g.rt.reads();
             let ev = match g.ev(&mut cx, &None, body) {
                 _ if vc.ok == "false" => Err(cv::eval_error("it fails on every state".into())),
                 Ok(V::C(_)) if !cx.checks.is_empty() => {
@@ -3408,6 +3415,9 @@ fn compile_staged(
                 }
                 r => r,
             };
+            if g.rt.reads() > reads && !init.is_empty() {
+                init_view_reads = true;
+            }
             match ev {
                 Ok(V::C(v)) => {
                     let mut vw = vec![0u64; vc.words];
@@ -3873,6 +3883,20 @@ fn compile_staged(
             "an invariant reads a register on an initial state the CONSTRAINT prunes while an \
              invariant writes one on an earlier initial state: TLC checks each initial state's \
              invariants in Init's order, which is not supported"
+        );
+    }
+    if init_constraint_reads && g.rt.sets() > sets_before_invariants {
+        bail!(
+            "a CONSTRAINT reads a register on an initial state while an invariant writes one on \
+             an earlier initial state: TLC checks each initial state's invariants before the next \
+             state's CONSTRAINT, which is not supported"
+        );
+    }
+    if init_view_reads && g.rt.sets() > sets_before_invariants {
+        bail!(
+            "a VIEW reads a register on an initial state while an invariant writes one on an \
+             earlier initial state: TLC checks each initial state's invariants before the next \
+             state's VIEW, which is not supported"
         );
     }
     // a successor the CONSTRAINT or ACTION_CONSTRAINT prunes has its invariants checked over

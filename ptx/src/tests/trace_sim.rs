@@ -818,7 +818,17 @@ fn init_order_resolves_earliest_failing_initial_state() {
         .first_init_failure(&codes, Some(&fps))
         .expect("init failure");
     assert_eq!(first.item, InitItem::Kept(0));
-    assert_eq!(first.stop, Stop { err: 1, inv: 2 });
+    assert_eq!(
+        first.stop,
+        Stop::in_init(
+            1,
+            2,
+            warpspec_lir::meta::InitCutoff {
+                generated: 1,
+                distinct: 1,
+            },
+        )
+    );
     assert_eq!(meta.invariant_names[(first.stop.inv - 1) as usize], "B");
 
     // InitOrderPruned: pruned x = 0 fails B (code 2, init_at 0) before kept x = 1 fails A
@@ -830,7 +840,17 @@ fn init_order_resolves_earliest_failing_initial_state() {
         .first_init_failure(&codes, Some(&fps))
         .expect("pruned init failure");
     assert_eq!(first.item, InitItem::Pruned(0));
-    assert_eq!(first.stop, Stop { err: 1, inv: 2 });
+    assert_eq!(
+        first.stop,
+        Stop::in_init(
+            1,
+            2,
+            warpspec_lir::meta::InitCutoff {
+                generated: 1,
+                distinct: 0,
+            },
+        )
+    );
     assert_eq!(meta.invariant_names[(first.stop.inv - 1) as usize], "B");
 }
 

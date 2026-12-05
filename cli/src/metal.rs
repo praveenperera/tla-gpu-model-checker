@@ -139,6 +139,8 @@ pub struct Ran {
     /// Where a property conjunct failed outside a liveness check, when one did: the
     /// initial state, or the liveness pass's behavior through the step that violates it
     pub violated: Option<live::Violated>,
+    /// TLC's counts when an error stopped the search inside Init
+    pub stopped_bfs: Option<crate::outcome::StoppedBfs>,
 }
 
 impl Ran {
@@ -154,6 +156,7 @@ impl Ran {
             notes: Vec::new(),
             lasso: None,
             violated: None,
+            stopped_bfs: None,
         }
     }
 }
@@ -230,6 +233,7 @@ pub fn run(
     }
     if let Some(stop) = out.stop {
         ran.stderr = format!("Error: {}", model.meta.stop_message(&stop));
+        ran.stopped_bfs = stop.init.map(crate::outcome::StoppedBfs::of_init_cutoff);
         ran.stop = Some(stop);
         return Ok(Searched::Ran(ran));
     }
@@ -238,7 +242,8 @@ pub fn run(
     let secs = out.seconds.max(1e-9);
     let summary = json!({
         "spec": model.meta.name, "mode": "metal", "generated_model": true,
-        "state_bytes": 8 * model.meta.words as u64, "init": init, "distinct": t.distinct,
+        "state_bytes": 8 * model.meta.words as u64, "init": init,
+        "init_generated": model.meta.init_generated, "distinct": t.distinct,
         "generated_all": t.gen_all, "generated_in_model": t.gen_in,
         "depth": t.depth, "widest_level": t.widest, "seconds": out.seconds,
         "distinct_per_s": t.distinct as f64 / secs, "generated_per_s": t.gen_all as f64 / secs,
@@ -480,6 +485,7 @@ fn live(
     let mut summary = json!({
         "spec": model.meta.name, "mode": "metal-liveness", "generated_model": true,
         "state_bytes": 8 * model.meta.words as u64, "init": model.init_states(),
+        "init_generated": model.meta.init_generated,
         "distinct": tot.distinct, "generated_all": tot.gen_all, "generated_in_model": tot.gen_in,
         "depth": tot.depth, "widest_level": tot.widest, "seconds": secs,
         "distinct_per_s": tot.distinct as f64 / per_s, "generated_per_s": tot.gen_all as f64 / per_s,
@@ -503,10 +509,14 @@ fn live(
         }
         live::Verdict::Stopped(stop) => {
             ran.stderr = format!("Error: {}", model.meta.stop_message(&stop));
+            ran.stopped_bfs = stop.init.map(crate::outcome::StoppedBfs::of_init_cutoff);
             ran.stop = Some(stop);
         }
         live::Verdict::AtomError(e) => {
             ran.stderr = format!("Error: {}", crate::outcome::liveness_atom_error(&e));
+            if let warpspec_lir::meta::AtomPhase::Init(cut) = e.phase {
+                ran.stopped_bfs = Some(crate::outcome::StoppedBfs::of_init_cutoff(cut));
+            }
         }
         live::Verdict::ActionError(property) => {
             // the GPU cannot tell a false Assert, which keeps the model on the CPU, from any
@@ -601,6 +611,7 @@ pub fn run_compact(
             notes: Vec::new(),
             lasso: None,
             violated: None,
+            stopped_bfs: None,
         }));
     }
     if !(MIN_BUCKETS..=1 << 32).contains(&buckets) {
@@ -696,6 +707,7 @@ pub fn run_compact(
                     notes: Vec::new(),
                     lasso: None,
                     violated: None,
+                    stopped_bfs: None,
                 }))
             };
         }
@@ -706,6 +718,7 @@ pub fn run_compact(
             success: false,
             stdout: String::new(),
             stderr: format!("Error: {}", model.meta.stop_message(&stop)),
+            stopped_bfs: stop.init.map(crate::outcome::StoppedBfs::of_init_cutoff),
             stop: Some(stop),
             compile_s,
             run_s,
@@ -720,7 +733,8 @@ pub fn run_compact(
     let secs = out.seconds.max(1e-9);
     let summary = json!({
         "spec": model.meta.name, "mode": "metal", "generated_model": true,
-        "state_bytes": 8 * model.meta.words as u64, "init": model.init_states(), "distinct": t.distinct,
+        "state_bytes": 8 * model.meta.words as u64, "init": model.init_states(),
+        "init_generated": model.meta.init_generated, "distinct": t.distinct,
         "generated_all": t.gen_all, "generated_in_model": t.gen_in,
         "depth": t.depth, "widest_level": t.widest, "seconds": out.seconds,
         "distinct_per_s": t.distinct as f64 / secs, "generated_per_s": t.gen_all as f64 / secs,
@@ -745,6 +759,7 @@ pub fn run_compact(
         notes: Vec::new(),
         lasso: None,
         violated: None,
+        stopped_bfs: None,
     }))
 }
 
@@ -1189,7 +1204,7 @@ pub fn stage(
     }
     report.runner_log = parsed.log;
     report.runner = parsed.raw;
-    report.stopped_bfs = parsed.stopped_bfs;
+    report.stopped_bfs = parsed.stopped_bfs.or(ran.stopped_bfs);
     let mut verdict = parsed.verdict;
     // the liveness pass records no behavior to a step whose [][A]_v conjunct failed to
     // evaluate, so the CPU runner's search, which stops on the same step, traces it

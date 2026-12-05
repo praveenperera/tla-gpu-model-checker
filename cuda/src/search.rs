@@ -585,10 +585,7 @@ pub(crate) fn checks_pruned(m: &crate::ModelMeta) -> R<()> {
 
 /// A stop on `err`, unless it is zero
 fn stopped(err: u64, inv: u64) -> Option<Stop> {
-    (err != 0).then(|| Stop {
-        err,
-        inv: inv_code(inv),
-    })
+    (err != 0).then(|| Stop::new(err, inv_code(inv)))
 }
 
 /// Resolves a seed-level stop to the first failing initial state in Init's order (`init_at`),
@@ -603,6 +600,7 @@ pub(crate) fn resolve_init_stop(gpu: &Gpu, m: &crate::ModelMeta, stop: Stop) -> 
         return Ok(Stop {
             err: other | first.stop.err,
             inv: first.stop.inv,
+            init: first.stop.init,
         });
     }
     Ok(stop)

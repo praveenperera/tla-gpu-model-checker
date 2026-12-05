@@ -69,10 +69,7 @@ impl Faults {
         if self.err == 0 {
             return Ok(());
         }
-        Err(Halt::Stop(Stop {
-            err: self.err,
-            inv: self.inv,
-        }))
+        Err(Halt::Stop(Stop::new(self.err, self.inv)))
     }
 }
 

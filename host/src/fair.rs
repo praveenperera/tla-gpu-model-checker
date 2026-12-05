@@ -550,6 +550,10 @@ pub fn run<P: Spec, D: Dev>(
         match stop.fail {
             Live::Safety(f) => check_init::<P>(Stop { at: stop.at, item: stop.item, fail: f })?,
             Live::Error(code) => return Err(stop.property_error::<P>(code).into()),
+            Live::TemporalError(code) => {
+                crate::generated::init_error::<P>()?;
+                atom_error::<P>(0, u64::from(code), false)?;
+            }
             Live::Property(k) => {
                 let name = P::meta().live.init[k].0;
                 // the counts TLC has when it stops inside Init, not all of Init's
