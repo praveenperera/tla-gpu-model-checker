@@ -3958,13 +3958,8 @@ impl<'a> Gen<'a> {
             .collect();
         // TLC sorts both sets first, which stops on two elements one holds that it cannot
         // compare, whatever the other holds
-        let mut sorting = V::C(CV::Bool(false));
-        for (p, w, all) in [(&pa, &wa, &xs), (&pb, &wb, &ys)] {
-            for (is, js) in stop_rows(p.iter().copied(), p.iter().copied(), all, all, &self.order) {
-                let two = self.two_held(cx, w, &is, &js)?;
-                sorting = self.or(cx, sorting, two)?;
-            }
-        }
+        let (sa, sb) = (self.sort_stop(cx, &a)?, self.sort_stop(cx, &b)?);
+        let sorting = self.or(cx, sa, sb)?;
         let stops = stop_rows(
             pa.iter().copied(),
             pb.iter().copied(),
@@ -4049,6 +4044,53 @@ impl<'a> Gen<'a> {
         }
         let err = self.and(cx, size, err)?;
         self.or(cx, sorting, err)
+    }
+
+    /// Where TLC stops sorting set `x`, as it does before comparing or enumerating it: where
+    /// `x` holds two elements it cannot compare, two that stop it only on some values taken
+    /// as stopping it wherever they meet (see `unsortable`). False for a set whose members
+    /// are not listed here
+    fn sort_stop(&self, cx: &mut Cx, x: &V) -> R<V> {
+        let (all, ws) = match x {
+            V::C(c) => match c.elems() {
+                Ok(xs) => (xs, None),
+                Err(_) => return Ok(V::C(CV::Bool(false))),
+            },
+            V::Set(u, ws) => (u.list.clone(), Some(ws.clone())),
+            V::Elems(xs) => {
+                let mut out = V::C(CV::Bool(false));
+                for (i, a) in xs.iter().enumerate() {
+                    for b in &xs[i + 1..] {
+                        let (ab, ba) = (self.tri(cx, a, b)?.err, self.tri(cx, b, a)?.err);
+                        let either = self.or(cx, ab, ba)?;
+                        out = self.or(cx, out, either)?;
+                    }
+                }
+                return Ok(out);
+            }
+            _ => return Ok(V::C(CV::Bool(false))),
+        };
+        let held: Vec<(usize, &CV)> = all
+            .iter()
+            .enumerate()
+            .filter(|&(i, _)| {
+                ws.as_ref()
+                    .is_none_or(|ws| ws[i / 64].1 >> (i % 64) & 1 == 1)
+            })
+            .collect();
+        let mut out = V::C(CV::Bool(false));
+        let rows = stop_rows(
+            held.iter().copied(),
+            held.iter().copied(),
+            &all,
+            &all,
+            &self.order,
+        );
+        for (is, js) in rows {
+            let two = self.two_held(cx, &ws, &is, &js)?;
+            out = self.or(cx, out, two)?;
+        }
+        Ok(out)
     }
 
     /// Whether a set holds two distinct members, one of `is` and one of `js`, of its universe,
@@ -4432,8 +4474,6 @@ impl<'a> Gen<'a> {
     /// value is tested only where every test before it held
     fn var_in_rec_set(&self, cx: &mut Cx, x: &V, fs: &[(String, V)]) -> R<V> {
         let (shape, rf) = rec_parts(x).ok_or_else(|| format!("{x:?} is not a record"))?;
-        let mut fs: Vec<&(String, V)> = fs.iter().collect();
-        fs.sort_by(|a, b| a.0.cmp(&b.0));
         let shapes = match &shape {
             V::E(u, _) => u.list.clone(),
             V::C(c) => vec![c.clone()],
@@ -4445,22 +4485,35 @@ impl<'a> Gen<'a> {
             .into_iter()
             .filter(|sh| !crate::ty::is_atom_shape(sh))
         {
-            let names = sh.elems()?;
             let mut ok = self.eq(cx, &shape, &V::C(sh.clone()))?;
-            if names.len() != fs.len() {
-                continue;
+            let mut have = Vec::new();
+            for n in sh.elems()? {
+                let CV::Str(n) = n else {
+                    return Err(format!("field name {n} of a variant record"));
+                };
+                let (_, v) = rf
+                    .iter()
+                    .find(|(m, _)| *m == n)
+                    .ok_or("field of no shape")?;
+                have.push((n, v));
             }
-            for (have, (n, s)) in names.iter().zip(&fs) {
-                if matches!(ok, V::C(CV::Bool(false))) || *have != CV::Str(n.clone()) {
-                    ok = V::C(CV::Bool(false));
+            let tests = member::field_tests(
+                &self.order,
+                have,
+                fs.iter().map(|(n, s)| (n.clone(), s)).collect(),
+            )?;
+            for (v, s) in tests.pairs {
+                if matches!(ok, V::C(CV::Bool(false))) {
                     break;
                 }
-                let (_, v) = rf.iter().find(|(m, _)| m == n).ok_or("field of no shape")?;
                 let inside = match &ok {
                     V::B(g) => Self::under(cx, g, true, |cx| self.mem(cx, v, s))?,
                     _ => self.mem(cx, v, s)?,
                 };
                 ok = self.and(cx, ok, inside)?;
+            }
+            if tests.differs {
+                continue;
             }
             acc = self.or(cx, acc, ok)?;
         }
@@ -5961,18 +6014,16 @@ impl<'a> Gen<'a> {
                     }
                     return Ok(self.shapeless(cx, x));
                 };
-                if rf.len() != fs.len() || rf.iter().zip(fs).any(|((a, _), (b, _))| a != b) {
+                let tests = member::field_tests(
+                    &self.order,
+                    rf,
+                    fs.iter().map(|(n, s)| (n.clone(), s)).collect(),
+                )?;
+                let inside = all(self, cx, C(CV::Bool(true)), tests.pairs)?;
+                if tests.differs {
                     return Ok(C(CV::Bool(false)));
                 }
-                all(
-                    self,
-                    cx,
-                    C(CV::Bool(true)),
-                    rf.iter()
-                        .map(|(_, v)| v.clone())
-                        .zip(fs.iter().map(|(_, s)| s))
-                        .collect(),
-                )
+                Ok(inside)
             }
         }
     }
@@ -5989,9 +6040,30 @@ impl<'a> Gen<'a> {
         if let (V::C(p), V::C(q)) = (x, y)
             && self.raising()
         {
-            // TLC tests the elements in order up to the first outside
+            let xs = p.elems()?;
+            // TLC sorts a listed set before it tests any element, which stops on two
+            // elements it cannot compare whatever the right side holds
+            if matches!(p, CV::Set(_)) && sort_stops(&xs, &self.order) {
+                return Err(eval_error(format!(
+                    "{p} \\subseteq {q}, whose left side TLC cannot sort"
+                )));
+            }
+            // TLC tests the elements in its order up to the first outside
+            let Some(xs) = self.order.sort(&xs) else {
+                let members: Vec<(CV, V)> = xs
+                    .iter()
+                    .map(|e| (e.clone(), V::C(CV::Bool(true))))
+                    .collect();
+                self.subset_stops(cx, &members, y)?;
+                for e in &xs {
+                    if !e.member(q)? {
+                        return Ok(V::C(CV::Bool(false)));
+                    }
+                }
+                return Ok(V::C(CV::Bool(true)));
+            };
             let m = member::Members::new(q);
-            for e in p.elems()? {
+            for e in xs {
                 if !self.cv_mem_in(cx, &e, &m)? {
                     return Ok(V::C(CV::Bool(false)));
                 }
@@ -6009,6 +6081,21 @@ impl<'a> Gen<'a> {
                 return Ok(V::C(CV::Bool(true)));
             };
             return Ok(V::C(CV::Bool(p.elems()?.iter().all(|e| qs.contains(e)))));
+        }
+        // TLC sorts x before it tests any element, as for a constant x above
+        if self.raising() && matches!(x, V::Set(..) | V::Elems(_)) {
+            match self.sort_stop(cx, x)? {
+                V::C(CV::Bool(false)) => {}
+                V::C(_) => {
+                    return Err(eval_error(format!(
+                        "{x:?} \\subseteq {y:?}, whose left side TLC cannot sort"
+                    )));
+                }
+                stop => {
+                    let ok = self.not(cx, stop)?;
+                    self.check(cx, bv(&ok)?, Kind::Error);
+                }
+            }
         }
         let listed = matches!(y, V::Set(..)) || matches!(y, V::C(c) if c.elems().is_ok());
         if listed && matches!(x, V::C(_) | V::Set(..) | V::Elems(_)) && !self.subset_may_stop(x, y)
@@ -6496,18 +6583,13 @@ impl<'a> Gen<'a> {
                 }
                 Rec(..) | Fun(..) | C(CV::Rec(_)) if rec_fields(x).is_some() => {
                     let rf = rec_fields(x).expect("a record");
-                    let mut sorted = fs.clone();
-                    sorted.sort_by(|a, b| a.0.cmp(&b.0));
-                    if rf.len() != sorted.len()
-                        || rf.iter().zip(&sorted).any(|((a, _), (b, _))| a != b)
-                    {
-                        return Ok(C(CV::Bool(false)));
+                    let tests = member::field_tests(&self.order, rf, fs.clone())?;
+                    let inside = all(self, cx, tests.pairs)?;
+                    if tests.differs {
+                        C(CV::Bool(false))
+                    } else {
+                        inside
                     }
-                    let pairs = rf
-                        .into_iter()
-                        .map(|(_, v)| v)
-                        .zip(sorted.into_iter().map(|(_, s)| s));
-                    all(self, cx, pairs.collect())?
                 }
                 // the empty function is the empty record, which no nonempty record set holds
                 _ if graph(x).is_some_and(|g| g.is_empty()) => C(CV::Bool(fs.is_empty())),
@@ -12838,15 +12920,108 @@ impl<'a> Gen<'a> {
             Err(m) if m.starts_with(crate::cv::EVAL_ERROR) => m,
             Err(m) => return Err(m),
         };
-        // e at each value the key may take, past the usual limit
+        // the build's error may come from a key TLC never evaluates, so it is no evidence
+        // of TLC's error at the applied key: what cannot be staged at that key alone is
+        // refused
+        let unstaged =
+            || format!("applying a function at a key the generator cannot stage alone ({why})");
         let Some(parts) = key_parts(bounds, sets, ks) else {
-            return Err(why);
+            return Err(unstaged());
         };
         if parts.iter().any(|p| !matches!(p.set, V::C(_))) {
-            return Err(why);
+            return Err(unstaged());
         }
-        let wide = self.apply_cons(cx, &lenv, &parts, body, MAX_WIDE_KEYS)?;
-        wide.ok_or(why)
+        // e at each value the key may take, past the usual limit, else at each member of
+        // the domain the key may equal
+        if let Some(v) = self.apply_cons(cx, &lenv, &parts, body, MAX_WIDE_KEYS)? {
+            return Ok(v);
+        }
+        let mut probe = cx.clone();
+        match self.apply_dom(&mut probe, &lenv, &parts, body, MAX_WIDE_KEYS)? {
+            Some(v) => {
+                *cx = probe;
+                Ok(v)
+            }
+            None => Err(unstaged()),
+        }
+    }
+
+    /// `[x \in S, ... |-> e][k]` as TLC evaluates it, where the key's runtime parts may take
+    /// too many values to enumerate: taken apart by the members of each part's constant set
+    /// instead, e evaluated with each name a member under the test that its part equals it.
+    /// The key's parts are tested against their sets in order as TLC tests them, and a key
+    /// outside them is TLC's error. None where a set is not a constant finite set or its
+    /// members make more than `max` combinations
+    fn apply_dom(
+        &self,
+        cx: &mut Cx,
+        env: &Env<'a>,
+        parts: &[KeyPart<'a>],
+        body: &'a Ast,
+        max: usize,
+    ) -> R<Option<V>> {
+        let mut combos: Vec<Vec<CV>> = vec![vec![]];
+        for p in parts {
+            let V::C(s) = &p.set else {
+                return Ok(None);
+            };
+            let Ok(ms) = s.elems() else {
+                return Ok(None);
+            };
+            if combos.len().saturating_mul(ms.len()) > max {
+                return Ok(None);
+            }
+            combos = combos
+                .into_iter()
+                .flat_map(|c| {
+                    ms.iter()
+                        .map(move |m| [c.clone(), vec![m.clone()]].concat())
+                })
+                .collect();
+        }
+        // TLC tests the parts in order and stops at the first outside its set
+        let mut inside = V::C(CV::Bool(true));
+        for p in parts {
+            let held = self.test_reached(cx, &inside, |cx| self.mem(cx, &p.key, &p.set))?;
+            inside = self.and(cx, inside, held)?;
+        }
+        let mut picked = Vec::new();
+        for cs in combos {
+            let mut g = inside.clone();
+            for (p, c) in parts.iter().zip(&cs) {
+                let at = self.eq(cx, &p.key, &V::C(c.clone()))?;
+                g = self.and(cx, g, at)?;
+            }
+            if matches!(g, V::C(CV::Bool(false))) {
+                continue;
+            }
+            let vals: Vec<V> = cs.into_iter().map(V::C).collect();
+            let Some(e2) = bind_parts(env, parts, &vals) else {
+                return Ok(None);
+            };
+            if let Some(v) = self.ev_reached(cx, &e2, &g, true, body)? {
+                picked.push((g, v));
+            }
+        }
+        let outside = || {
+            crate::cv::eval_error(format!(
+                "applying a function outside its domain {:?}, or where its value fails",
+                parts.iter().map(|p| &p.set).collect::<Vec<_>>()
+            ))
+        };
+        match &inside {
+            V::C(CV::Bool(true)) => {}
+            V::C(_) => return Err(outside()),
+            c => self.check(cx, bv(c)?, Kind::Error),
+        }
+        let mut acc: Option<V> = None;
+        for (g, v) in picked.into_iter().rev() {
+            acc = Some(match acc {
+                None => v,
+                Some(rest) => self.select(cx, &g, v, rest)?,
+            });
+        }
+        acc.map(Some).ok_or_else(outside)
     }
 
     /// The function `f` evaluates to, as one it can apply at a key without building it: a
@@ -12967,22 +13142,19 @@ impl<'a> Gen<'a> {
                 Ast::FuncCons(bounds, _) => {
                     return match &bounds[..] {
                         [b] if !b.tuple && b.names.len() == 1 => {
-                            if self.interval_set(&env, &b.set) {
-                                IntDomain::Interval
-                            } else if matches!(b.set, Ast::SetEnum(_)) {
-                                IntDomain::Listed
-                            } else {
-                                IntDomain::Unknown
+                            match self.set_form(&env, &b.set) {
+                                Some(Ast::Bin("..", ..)) => IntDomain::Interval,
+                                Some(Ast::SetEnum(_)) => IntDomain::Listed,
+                                _ => IntDomain::Unknown,
                             }
                         }
                         _ => IntDomain::Unknown,
                     };
                 }
                 Ast::Except(g, _) => (&**g, env),
-                Ast::Ident(n) => match (lookup(&env, n), self.op_named(&env, n)) {
-                    (Some(Bind::Lazy(x, e)), _) => (*x, e.clone()),
-                    (_, Some(Bind::Op([], _, body, e))) => (body, e),
-                    _ => return IntDomain::Unknown,
+                Ast::Ident(n) => match self.nullary_body(&env, n) {
+                    Some(next) => next,
+                    None => return IntDomain::Unknown,
                 },
                 _ => return IntDomain::Unknown,
             };
@@ -12993,20 +13165,22 @@ impl<'a> Gen<'a> {
     /// Whether set expression `s` is an interval `a..b`, possibly named through definitions
     /// without parameters, which TLC keeps as the domain of a function built on it
     fn interval_set(&self, env: &Env<'a>, s: &'a Ast) -> bool {
+        matches!(self.set_form(env, s), Some(Ast::Bin("..", ..)))
+    }
+
+    /// The expression set `s` names through definitions without parameters (`nullary_body`),
+    /// or `s` itself; None where a name is no such definition or the chain is too long
+    fn set_form(&self, env: &Env<'a>, s: &'a Ast) -> Option<&'a Ast> {
         /// The most names followed
         const MAX_NAMES: usize = 32;
         let (mut s, mut env) = (s, env.clone());
         for _ in 0..MAX_NAMES {
             let Ast::Ident(n) = s else {
-                return matches!(s, Ast::Bin("..", ..));
+                return Some(s);
             };
-            (s, env) = match (lookup(&env, n), self.op_named(&env, n)) {
-                (Some(Bind::Lazy(x, e)), _) => (*x, e.clone()),
-                (_, Some(Bind::Op([], _, body, e))) => (body, e),
-                _ => return false,
-            };
+            (s, env) = self.nullary_body(&env, n)?;
         }
-        false
+        None
     }
 
     /// `fv[a1, ...]`, the arguments as one key, or a tuple of them

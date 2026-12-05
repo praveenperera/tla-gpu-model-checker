@@ -22,6 +22,55 @@ fn untyped(x: &CV) -> bool {
     matches!(x, CV::Model(m) if model_type(m).is_none())
 }
 
+/// What TLC tests of a record against a record set: both field lists sorted in its order of
+/// field names, then each position's name and value together, stopping at the first whose
+/// names differ or whose value is outside its set
+pub(crate) struct FieldTests<T, S> {
+    /// Each value with its field's set, in the order TLC tests them, up to the first
+    /// position whose names differ
+    pub(crate) pairs: Vec<(T, S)>,
+    /// Whether TLC reaches a position whose names differ, or finds the field counts differ
+    /// before testing anything, so the record is outside once every pair is inside
+    pub(crate) differs: bool,
+}
+
+/// `FieldTests` of record fields `rf` against record set fields `fs`, each in any order;
+/// an error where TLC's order of the names is not known (`TlcOrder::fields`)
+pub(crate) fn field_tests<T, S>(
+    ord: &TlcOrder,
+    rf: Vec<(String, T)>,
+    fs: Vec<(String, S)>,
+) -> R<FieldTests<T, S>> {
+    if rf.len() != fs.len() {
+        return Ok(FieldTests {
+            pairs: Vec::new(),
+            differs: true,
+        });
+    }
+    fn sorted<X>(ord: &TlcOrder, xs: Vec<(String, X)>) -> R<Vec<(String, X)>> {
+        let names: Vec<&str> = xs.iter().map(|(n, _)| n.as_str()).collect();
+        let order = ord.fields(&names).ok_or_else(|| {
+            format!("record fields {names:?}, whose order TLC compares them in is not known")
+        })?;
+        let mut slots: Vec<Option<(String, X)>> = xs.into_iter().map(Some).collect();
+        Ok(order.into_iter().filter_map(|i| slots[i].take()).collect())
+    }
+    let mut pairs = Vec::new();
+    for ((a, v), (b, s)) in sorted(ord, rf)?.into_iter().zip(sorted(ord, fs)?) {
+        if a != b {
+            return Ok(FieldTests {
+                pairs,
+                differs: true,
+            });
+        }
+        pairs.push((v, s));
+    }
+    Ok(FieldTests {
+        pairs,
+        differs: false,
+    })
+}
+
 /// The components of `x` as TLC converts it to a tuple: a tuple, or a function on 1..n.
 /// None for anything else, which TLC cannot test against a product or `Seq(S)`
 fn tuple_items(x: &CV) -> Option<Vec<CV>> {
@@ -42,7 +91,7 @@ fn tuple_items(x: &CV) -> Option<Vec<CV>> {
 /// The fields of `x` as TLC converts it to a record: a record, or a function on strings,
 /// the empty function being the empty record. None for anything else
 fn record_fields(x: &CV) -> Option<Vec<(String, CV)>> {
-    let mut fs = match x {
+    let fs = match x {
         CV::Rec(fs) => fs.clone(),
         CV::Tup(xs) if xs.is_empty() => Vec::new(),
         CV::Fun(kv) => kv
@@ -54,7 +103,6 @@ fn record_fields(x: &CV) -> Option<Vec<(String, CV)>> {
             .collect::<Option<Vec<_>>>()?,
         _ => return None,
     };
-    fs.sort_by(|a, b| a.0.cmp(&b.0));
     Some(fs)
 }
 
@@ -294,15 +342,11 @@ fn sym_mem(x: &CV, s: &CV, sym: &Sym, ord: &TlcOrder) -> R<Option<bool>> {
             let Some(rf) = record_fields(x) else {
                 return shapeless("non-record");
             };
-            let mut sorted = fs.clone();
-            sorted.sort_by(|a, b| a.0.cmp(&b.0));
-            if rf.len() != sorted.len() || rf.iter().zip(&sorted).any(|((a, _), (b, _))| a != b) {
-                return Ok(Some(false));
+            let tests = field_tests(ord, rf, fs.clone())?;
+            match all_in(tests.pairs.iter().map(|(v, s)| (v, s)), ord)? {
+                Some(true) if tests.differs => Ok(Some(false)),
+                other => Ok(other),
             }
-            all_in(
-                rf.iter().map(|(_, v)| v).zip(sorted.iter().map(|(_, s)| s)),
-                ord,
-            )
         }
         Sym::FuncSet(d, c) => {
             let Some(g) = x.graph() else {

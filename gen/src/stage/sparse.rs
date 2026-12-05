@@ -697,7 +697,7 @@ impl Gen<'_> {
             _ if matches!(a, V::Sparse(..)) => {
                 let keep_in = op == "\\cap";
                 let keep = self.sp_slot_keep(cx, &a, |g, cx, x| {
-                    let inside = g.holds(cx, x, &b)?;
+                    let inside = g.mem(cx, x, &b)?;
                     if keep_in {
                         Ok(inside)
                     } else {
@@ -753,7 +753,7 @@ impl Gen<'_> {
                 return Ok(acc);
             }
             let members = self.sp_members(cx, x)?;
-            return self.subseteq_walk(cx, members, |g, cx, e| g.holds(cx, e, y));
+            return self.subseteq_walk(cx, members, |g, cx, e| g.mem(cx, e, y));
         }
         // y is sparse: more members than it has room for never fit, unless one TLC tests on
         // the way may stop it with an error

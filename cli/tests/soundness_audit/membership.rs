@@ -11,7 +11,7 @@ use std::path::Path;
 use serde_json::{Value, json};
 
 use crate::harness::{counts, json, run};
-use crate::support::{BACKENDS, arg, write_spec};
+use crate::support::{BACKENDS, arg, check_all_modes, write_spec};
 
 /// The exit code and report of checking `Inv` over `VARIABLE v` with `init`, on `backend`
 fn check(dir: &Path, name: &str, init: &str, inv: &str, backend: &str) -> (Option<i32>, Value) {
@@ -275,49 +275,6 @@ fn membership_tlc_decides_by_its_order_stops_the_run() {
     }
 }
 
-/// Checks a full spec across both CPU backends and exact, compact, and spilled storage modes
-fn check_all_modes(
-    dir: &Path,
-    name: &str,
-    tla: &str,
-    cfg: &str,
-    mut assert_case: impl FnMut(&str, Option<i32>, &Value),
-) {
-    let (spec, conf) = write_spec(dir, name, tla, cfg);
-    let spill = dir.join(format!("spill-{name}"));
-    let spill_s = arg(&spill).to_string();
-    let modes: [(&str, &[&str]); 3] = [
-        ("exact", &[]),
-        ("compact", &["--compact", "16"]),
-        (
-            "spill",
-            &["--compact", "16", "--spill", &spill_s, "--spill-ram", "0"],
-        ),
-    ];
-    for backend in BACKENDS {
-        for (label, extra) in modes {
-            if label == "spill" {
-                // each spilling run starts from an empty directory
-                let _ = std::fs::remove_dir_all(&spill);
-            }
-            let mut args = vec![
-                "check",
-                arg(&spec),
-                arg(&conf),
-                "--cpu",
-                "--cpu-backend",
-                backend,
-                "--json",
-            ];
-            args.extend_from_slice(extra);
-            let out = run(&args);
-            let v = json(&out);
-            let at = format!("{name} {backend} {label}");
-            assert_case(&at, out.status.code(), &v);
-        }
-    }
-}
-
 /// TLC has no untyped-model-value exemption for `SUBSET`: testing `M` against a runtime
 /// powerset stops with exit 75, whether the base is a literal `{v}` or a variable `v`
 #[test]
@@ -426,5 +383,237 @@ fn runtime_record_set_handles_packed_sequences_by_length() {
             assert_eq!(v["result"], "error", "{at}: {v}");
             assert_eq!(first(v), json!("<<1>>"), "{at}: {v}");
         },
+    );
+}
+
+/// A spec over `VARIABLE v` and `CONSTANT M` with `defs`, `init` and invariant `inv`, and
+/// its cfg, which also checks `TypeOK` where `defs` defines it
+fn spec(name: &str, defs: &str, init: &str, inv: &str) -> (String, String) {
+    let tla = format!(
+        "---- MODULE {name} ----\nEXTENDS Naturals, Sequences, FiniteSets\nCONSTANT M\nVARIABLE v\n{defs}\nInit == {init}\nNext == UNCHANGED v\nInv == {inv}\n====\n"
+    );
+    let typeok = if defs.contains("TypeOK ==") {
+        "INVARIANT TypeOK\n"
+    } else {
+        ""
+    };
+    let cfg = format!("CONSTANT M = M\nINIT Init\nNEXT Next\nINVARIANT Inv\n{typeok}");
+    (tla, cfg)
+}
+
+/// Each `(name, defs, init, inv, first state)` stops with TLC's exit 75 at that state, on
+/// both CPU backends in exact, compact and spilled storage
+fn stops_everywhere(dir: &Path, cases: &[(&str, &str, &str, &str, &str)]) {
+    for &(name, defs, init, inv, state) in cases {
+        let (tla, cfg) = spec(name, defs, init, inv);
+        check_all_modes(dir, name, &tla, &cfg, |at, code, v| {
+            assert_eq!(code, Some(75), "{at}: {v}");
+            assert_eq!(v["result"], "error", "{at}: {v}");
+            assert_eq!(v["error"]["invariant"], "Inv", "{at}: {v}");
+            assert_eq!(first(v), json!(state), "{at}: {v}");
+        });
+    }
+}
+
+/// A run's distinct, generated and depth counts
+type Counts = (u64, u64, u64);
+
+/// Each `(name, defs, init, inv, counts)` passes with TLC's counts, on both CPU backends in
+/// exact, compact and spilled storage
+fn passes_everywhere(dir: &Path, cases: &[(&str, &str, &str, &str, Counts)]) {
+    for &(name, defs, init, inv, want) in cases {
+        let (tla, cfg) = spec(name, defs, init, inv);
+        check_all_modes(dir, name, &tla, &cfg, |at, code, v| {
+            assert_eq!(code, Some(0), "{at}: {v}");
+            assert_eq!(v["result"], "ok", "{at}: {v}");
+            assert_eq!(counts(v), want, "{at}: {v}");
+        });
+    }
+}
+
+/// `\subseteq`, `\cap` and `\` of a sparse set against a function set test each member TLC
+/// holds against it, which stops TLC on the integer `1` (exit 75): the generator once tested
+/// them without TLC's errors and passed
+#[test]
+fn sparse_set_operations_raise_membership_errors() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let sparse = r"TypeOK == v \in SUBSET (1..100000) /\ Cardinality(v) <= 1";
+    stops_everywhere(
+        dir.path(),
+        &[
+            (
+                "SparseSubsetFnSet",
+                sparse,
+                "v = {1}",
+                r"~(v \subseteq [{1} -> Nat])",
+                "{1}",
+            ),
+            (
+                "SparseCapFnSet",
+                sparse,
+                "v = {1}",
+                r"(v \cap [{1} -> Nat]) = {}",
+                "{1}",
+            ),
+            (
+                "SparseDiffFnSet",
+                sparse,
+                "v = {1}",
+                r"(v \ [{1} -> Nat]) = v",
+                "{1}",
+            ),
+        ],
+    );
+}
+
+/// TLC tests a record against a record set field by field in its order of field names
+/// (the order it interned them, here `z` before `a` as the spec spells `z` first), each
+/// name with its value, stopping at the first name that differs or value outside its set.
+/// The generator once sorted the fields by spelling and matched every name first
+#[test]
+fn record_set_membership_follows_tlc_field_order() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    // `z` is outside {1} before TLC reaches `a`, which it cannot compare with FALSE
+    passes_everywhere(
+        dir.path(),
+        &[
+            (
+                "RecOrderRuntime",
+                "",
+                "v = 0",
+                r"~([z |-> v, a |-> 1] \in [z : {1}, a : {FALSE}])",
+                (1, 2, 1),
+            ),
+            (
+                "RecOrderConst",
+                "",
+                "v = 0",
+                r"v = 0 /\ ~([z |-> 0, a |-> 1] \in [z : {1}, a : {FALSE}])",
+                (1, 2, 1),
+            ),
+            (
+                "RecOrderRuntimeSet",
+                "",
+                "v = 0",
+                r"~([z |-> v, a |-> 1] \in [z : {v + 1}, a : {FALSE}])",
+                (1, 2, 1),
+            ),
+            (
+                "RecOrderVariant",
+                "",
+                r"v \in {[z |-> 0, a |-> 1], [b |-> 0]}",
+                r"~(v \in [z : {1}, a : {FALSE}])",
+                (2, 4, 1),
+            ),
+        ],
+    );
+    // TLC compares `a` and its value, which it cannot compare with FALSE, before it reaches
+    // the names `z` and `b` that differ
+    let first_a = "Unused == [a |-> 0, z |-> 0]";
+    stops_everywhere(
+        dir.path(),
+        &[
+            (
+                "RecShapeRuntime",
+                first_a,
+                "v = 0",
+                r"~([a |-> v, z |-> 1] \in [a : {FALSE}, b : {1}])",
+                "0",
+            ),
+            (
+                "RecShapeConst",
+                first_a,
+                "v = 0",
+                r"v = 0 /\ ~([a |-> 0, z |-> 1] \in [a : {FALSE}, b : {1}])",
+                "0",
+            ),
+            (
+                "RecShapeVariant",
+                first_a,
+                r"v \in {[a |-> 0, z |-> 1], [b |-> 0]}",
+                r"~(v \in [a : {FALSE}, b : {1}])",
+                "[a |-> 0, z |-> 1]",
+            ),
+        ],
+    );
+}
+
+/// TLC sorts the left side of `\subseteq` before it tests any element, which stops on an
+/// integer and a string (exit 75) whatever the right side holds. The generator once tested
+/// the elements first and returned FALSE at `0`
+#[test]
+fn subset_sorts_its_left_side_first() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    stops_everywhere(
+        dir.path(),
+        &[
+            (
+                "SubsetMixedConst",
+                "",
+                "v = 0",
+                r#"v = 0 /\ ~({"a", 0} \subseteq {1})"#,
+                "0",
+            ),
+            (
+                "SubsetMixedReverse",
+                "",
+                "v = 0",
+                r#"v = 0 /\ ~({0, "a"} \subseteq {1})"#,
+                "0",
+            ),
+            (
+                "SubsetMixedRuntime",
+                "",
+                "v = 0",
+                r#"~({v, "a"} \subseteq {1})"#,
+                "0",
+            ),
+        ],
+    );
+}
+
+/// An EXCEPT sees how its function's domain was built through definitions of no
+/// arguments, a module's or a LET's: a key `M` stops TLC (exit 75) in a function built on
+/// an interval, empty or not, and is merely outside one built on a listed set. The
+/// generator once lost the domain behind `D` and passed the first and stopped the last as
+/// an encoding overflow (exit 76)
+#[test]
+fn except_sees_domains_through_definitions() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    stops_everywhere(
+        dir.path(),
+        &[
+            (
+                "ExceptEmptyAlias",
+                "D == 1..0",
+                "v = 0",
+                r"(DOMAIN [[i \in D |-> v] EXCEPT ![M] = 1]) = {}",
+                "0",
+            ),
+            (
+                "ExceptEmptyLetAlias",
+                "",
+                "v = 0",
+                r"LET D == 1..0 IN (DOMAIN [[i \in D |-> v] EXCEPT ![M] = 1]) = {}",
+                "0",
+            ),
+            (
+                "ExceptIntervalAlias",
+                "D == 0..1",
+                "v = 0",
+                r"(DOMAIN [[i \in D |-> v] EXCEPT ![M] = 1]) = {0, 1}",
+                "0",
+            ),
+        ],
+    );
+    passes_everywhere(
+        dir.path(),
+        &[(
+            "ExceptListedAlias",
+            "D == {0, 1}",
+            "v = 0",
+            r"(DOMAIN [[i \in D |-> v] EXCEPT ![M] = 1]) = {0, 1}",
+            (1, 2, 1),
+        )],
     );
 }

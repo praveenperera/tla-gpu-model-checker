@@ -8,7 +8,7 @@ use std::path::Path;
 use serde_json::{Value, json};
 
 use crate::harness::{counts, json, run};
-use crate::support::{BACKENDS, arg, write_spec};
+use crate::support::{BACKENDS, arg, check_all_modes, write_spec};
 
 /// The exit code and report of checking `Inv` over `VARIABLE v` with `init` and `next`, on
 /// `backend`
@@ -141,5 +141,58 @@ fn a_key_and_a_body_run_their_effects_once() {
             assert_eq!(v["result"], "ok", "{name} {b}: {v}");
             assert_eq!(counts(&v), want, "{name} {b}: {v}");
         }
+    }
+}
+
+/// A key `v` of 5001 values, too many to evaluate e at each: TLC still applies the function
+/// at that key alone, so the division by zero at `i = 1` is no error where `v` is 0 (exit 0),
+/// while the key 1, where e divides by zero, or a key outside the domain is its error (exit
+/// 75). The generator once built the whole function and reported the error at `i = 1` as the
+/// invariant's
+#[test]
+fn a_key_too_wide_to_enumerate_is_applied_at_the_domain() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let module = |name: &str, defs: &str| {
+        format!(
+            "---- MODULE {name} ----\nEXTENDS Naturals\nVARIABLE v\nInit == v = 0\nNext == UNCHANGED v\n{defs}\n====\n"
+        )
+    };
+    let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\n";
+    let chosen =
+        "F == IF v = 0 THEN [i \\in {0, 1} |-> 1 \\div (1 - i)] ELSE [i \\in {0, 1} |-> 1]";
+    let passing = [
+        (
+            "WideIf",
+            format!("{chosen}\nInv == v \\in 0..5000 /\\ F[v] = 1"),
+        ),
+        (
+            "WideTwoBounds",
+            r"Inv == v \in 0..5000 /\ [i \in {0, 1}, j \in {0} |-> 1 \div (1 - i)][v, 0] = 1"
+                .to_string(),
+        ),
+    ];
+    for (name, defs) in &passing {
+        check_all_modes(dir.path(), name, &module(name, defs), cfg, |at, code, v| {
+            assert_eq!(code, Some(0), "{at}: {v}");
+            assert_eq!(v["result"], "ok", "{at}: {v}");
+            assert_eq!(counts(v), (1, 2, 1), "{at}: {v}");
+        });
+    }
+    let outside = [
+        (
+            "WideIfOutside",
+            format!("{chosen}\nInv == v \\in 0..5000 /\\ F[v + 1] = 1"),
+        ),
+        (
+            "WideOutside",
+            r"Inv == v \in 0..5000 /\ [i \in {0, 1} |-> 1][v + 2] = 1".to_string(),
+        ),
+    ];
+    for (name, defs) in &outside {
+        check_all_modes(dir.path(), name, &module(name, defs), cfg, |at, code, v| {
+            assert_eq!(code, Some(75), "{at}: {v}");
+            assert_eq!(v["error"]["invariant"], "Inv", "{at}: {v}");
+            assert_eq!(v["trace"][0]["tla"]["v"], json!("0"), "{at}: {v}");
+        });
     }
 }
