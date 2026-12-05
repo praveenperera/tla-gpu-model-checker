@@ -1,4 +1,4 @@
-/* The warpspec model ABI, version 10, for C99 (host/src/model_abi.rs is the reference)
+/* The warpspec model ABI, version 11, for C99 (host/src/model_abi.rs is the reference)
  *
  * A model library exports `warpspec_model_vtable`, returning a table that stays valid while
  * the library is loaded. A state is `words` 64-bit words. Every callback may run on many
@@ -20,8 +20,10 @@
  * which tell a false Assert and an evaluation error from an encoding overflow, and
  * init_error. Version 9 appends successors_batch, which hands over a state's successors in one
  * call. Version 10 appends overflow_site, which names what an overflowing action's failed
- * check was. Version 11 appends init_constraint_error, and version 12 init_property_first;
- * a runner reads all twelve
+ * check was. Version 11 appends tableau_atoms to the liveness tables and live_tableau to the
+ * table, which a model with a VIEW gives; a runner checks no temporal property under a VIEW
+ * for an older model. Version 12 appends init_constraint_error and init_property_first; a
+ * runner reads all twelve
  */
 #ifndef WARPSPEC_MODEL_ABI_H
 #define WARPSPEC_MODEL_ABI_H
@@ -110,6 +112,10 @@ typedef struct {
     size_t n_action;
     const ws_liveness_check *checks;
     size_t n_checks;
+    /* version 11: the state atoms the checks' tableaux read, which TLC tests on each successor
+     * as Next generates it rather than on the state its VIEW stands for */
+    const uint32_t *tableau_atoms;
+    size_t n_tableau_atoms;
 } ws_liveness_tables;
 
 typedef struct {
@@ -245,7 +251,12 @@ typedef struct {
        short, UINT64_MAX - 2 for a branch count past MULT_MAX, else an entry of the
        generator's site table, from 1), or 0 when the model cannot name one */
     uint64_t (*overflow_site)(void *ctx, const uint64_t *state);
-    /* version 11: TLC's error evaluating a CONSTRAINT on the initial state after the last state
+    /* version 11, required with a has_view model's liveness tables that list tableau_atoms:
+       sets bit k of out for each of those state atoms that holds in state, evaluating no
+       other atom, and returns as live_state. TLC tests only its tableaux on a successor whose
+       view another state stands for, so an atom it never evaluates there raises no error */
+    uint32_t (*live_tableau)(void *ctx, const uint64_t *state, uint64_t *out);
+    /* version 12: TLC's error evaluating a CONSTRAINT on the initial state after the last state
        init emits, which stops the run once those states are checked; empty (len 0) when none does */
     ws_str init_constraint_error;
     /* version 12: which list holds the first initial state whose PROPERTY conjunct fails,
