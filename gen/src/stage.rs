@@ -494,9 +494,13 @@ type Lazy<'a> = (Env<'a>, LazyFn<'a>, u32);
 /// How a function's domain was built, as far as the generator knows, which decides whether
 /// TLC stops looking up a key of another kind among its integers: it does in a function on
 /// an interval `a..b`, and finds the key outside the same integers listed
+/// How TLC represents a function-like value for EXCEPT key lookup (`select`): an interval
+/// function or tuple requires an integer key even when empty, a record literal requires a
+/// string key, and a listed-domain function compares keys against its domain elements
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum IntDomain {
     Interval,
+    Record,
     Listed,
     Unknown,
 }
@@ -6040,35 +6044,27 @@ impl<'a> Gen<'a> {
         if let (V::C(p), V::C(q)) = (x, y)
             && self.raising()
         {
-            let xs = p.elems()?;
-            // TLC sorts a listed set before it tests any element, which stops on two
-            // elements it cannot compare whatever the right side holds
-            if matches!(p, CV::Set(_)) && sort_stops(&xs, &self.order) {
-                return Err(eval_error(format!(
-                    "{p} \\subseteq {q}, whose left side TLC cannot sort"
-                )));
-            }
-            // TLC tests the elements in its order up to the first outside
-            let Some(xs) = self.order.sort(&xs) else {
-                let members: Vec<(CV, V)> = xs
-                    .iter()
-                    .map(|e| (e.clone(), V::C(CV::Bool(true))))
-                    .collect();
-                self.subset_stops(cx, &members, y)?;
-                for e in &xs {
-                    if !e.member(q)? {
-                        return Ok(V::C(CV::Bool(false)));
+            return match member::cv_subset_in(p, q, &self.order)? {
+                Some(b) => Ok(V::C(CV::Bool(b))),
+                None => {
+                    self.check(
+                        cx,
+                        "false".into(),
+                        overflow(
+                            Why::Value,
+                            "\\subseteq",
+                            "members TLC may test in either order",
+                        ),
+                    );
+                    let xs = p.elems()?;
+                    for e in &xs {
+                        if !e.member(q)? {
+                            return Ok(V::C(CV::Bool(false)));
+                        }
                     }
+                    Ok(V::C(CV::Bool(true)))
                 }
-                return Ok(V::C(CV::Bool(true)));
             };
-            let m = member::Members::new(q);
-            for e in xs {
-                if !self.cv_mem_in(cx, &e, &m)? {
-                    return Ok(V::C(CV::Bool(false)));
-                }
-            }
-            return Ok(V::C(CV::Bool(true)));
         }
         if let (V::C(p), V::C(q)) = (x, y) {
             // a described q, such as `Nat \ {0}`, is tested element by element
@@ -6103,16 +6099,9 @@ impl<'a> Gen<'a> {
             let d = self.set_op(cx, "\\", x.clone(), y.clone())?;
             return self.eq(cx, &d, &V::C(CV::Set(vec![])));
         }
-        // TLC tests the elements in order up to the first outside, an order a runtime set's
-        // members need not follow here, so `subset_stops` raised its errors
+        // TLC tests the elements in its sorted order up to the first outside
         if let V::Elems(xs) = x {
-            let mut acc = V::C(CV::Bool(true));
-            for e in xs {
-                let reached = acc.clone();
-                let inside = self.test_reached(cx, &reached, |cx| self.mem(cx, e, y))?;
-                acc = self.and(cx, acc, inside)?;
-            }
-            return Ok(acc);
+            return self.elems_subseteq(cx, xs, y);
         }
         let members = self.domain_of(cx, x)?;
         self.subset_stops(cx, &members, y)?;
@@ -6528,6 +6517,18 @@ impl<'a> Gen<'a> {
                 Sparse(..) => self.subseteq(cx, x, &C(b.clone()))?,
                 Set(u, ws) => {
                     if self.raising() {
+                        match self.sort_stop(cx, x)? {
+                            C(CV::Bool(false)) => {}
+                            C(_) => {
+                                return Err(eval_error(format!(
+                                    "{x:?} \\in SUBSET {b}, whose left side TLC cannot sort"
+                                )));
+                            }
+                            stop => {
+                                let ok = self.not(cx, stop)?;
+                                self.check(cx, bv(&ok)?, Kind::Error);
+                            }
+                        }
                         let mut members = Vec::new();
                         for (i, v) in u.list.iter().enumerate() {
                             let (code, m) = &ws[i / 64];
@@ -6566,11 +6567,7 @@ impl<'a> Gen<'a> {
                     }
                     acc
                 }
-                Elems(xs) => all(
-                    self,
-                    cx,
-                    xs.iter().map(|y| (y.clone(), b.clone())).collect(),
-                )?,
+                Elems(_) => self.subseteq(cx, x, &C(b.clone()))?,
                 X(_) => self.subseteq(cx, x, &C(b.clone()))?,
                 // TLC stops on anything but a set, an untyped model value included
                 _ => self.non_set(cx),
@@ -8682,6 +8679,125 @@ impl<'a> Gen<'a> {
         self.check(cx, bv(&unordered)?, k);
         let some = self.any(cx, outs)?;
         if forall { self.not(cx, some) } else { Ok(some) }
+    }
+
+    /// Stages `f` with TLC evaluation-error checks and overflow checks taken out, returning
+    /// `(value, eval_err, overflow)` for the caller to raise as reachability decides; other
+    /// checks stay raised
+    pub(crate) fn stops_apart<T>(
+        &self,
+        cx: &mut Cx,
+        f: impl FnOnce(&mut Cx) -> R<T>,
+    ) -> R<(T, V, V)> {
+        let n = cx.checks.len();
+        let ne = cx.err_at.len();
+        let raised = cx.raised;
+        let logged: Vec<(usize, usize)> =
+            cx.logs.iter().map(|l| (l.entries.len(), l.count)).collect();
+        let was = std::mem::replace(&mut cx.no_merge, true);
+        let r = f(cx);
+        cx.no_merge = was;
+        let added: Vec<(String, Kind)> = cx.checks.drain(n..).collect();
+        cx.err_at.truncate(ne);
+        cx.check_ix.retain(|_, (i, _, _)| *i < n);
+        cx.raised = raised;
+        for (l, (k, count)) in cx.logs.iter_mut().zip(logged) {
+            l.entries.truncate(k);
+            l.ix.retain(|_, j| *j < k);
+            l.count = count;
+        }
+        let v = r?;
+        let mut errs = Vec::new();
+        let mut ambigs = Vec::new();
+        for (code, kind) in added {
+            if kind.raises() {
+                errs.push(V::B(self.t(cx, "bool", format!("!({code})"))));
+            } else if matches!(kind, Kind::Overflow(_)) {
+                ambigs.push(V::B(self.t(cx, "bool", format!("!({code})"))));
+            } else {
+                self.push_check(cx, code, kind);
+            }
+        }
+        Ok((v, self.any(cx, errs)?, self.any(cx, ambigs)?))
+    }
+
+    /// Whether `a < b` in TLC's `compareTo` order (for two values already checked comparable
+    /// by `sort_stop`), or None where TLC's order between them is not known here
+    pub(crate) fn tlc_lt(&self, cx: &mut Cx, a: &V, b: &V) -> R<Option<V>> {
+        use V::C;
+        let tup = |v: &V| -> Option<Vec<V>> {
+            match v {
+                V::Tup(xs) => Some(xs.clone()),
+                C(CV::Tup(xs)) => Some(xs.iter().cloned().map(C).collect()),
+                _ => None,
+            }
+        };
+        match (a, b) {
+            (C(p), C(q)) => {
+                if p == q {
+                    return Ok(Some(C(CV::Bool(false))));
+                }
+                return Ok(self
+                    .order
+                    .cmp(p, q)
+                    .map(|o| C(CV::Bool(o == Ordering::Less))));
+            }
+            (V::I(_) | C(CV::Int(_)), V::I(_) | C(CV::Int(_))) => {
+                return Ok(Some(self.arith(cx, "<", a.clone(), b.clone())?));
+            }
+            (V::B(_) | C(CV::Bool(_)), V::B(_) | C(CV::Bool(_))) => {
+                // TLC BoolValue.compareTo: FALSE < TRUE
+                let na = self.not(cx, a.clone())?;
+                return Ok(Some(self.and(cx, na, b.clone())?));
+            }
+            (V::E(u, _), C(q)) => {
+                let mut less = Vec::new();
+                for m in &u.list {
+                    let Some(o) = self.order.cmp(m, q) else {
+                        return Ok(None);
+                    };
+                    if o == Ordering::Less {
+                        less.push(m.clone());
+                    }
+                }
+                return Ok(Some(self.holds(cx, a, &C(CV::listed(less)))?));
+            }
+            (C(p), V::E(u, _)) => {
+                let mut greater = Vec::new();
+                for m in &u.list {
+                    let Some(o) = self.order.cmp(p, m) else {
+                        return Ok(None);
+                    };
+                    if o == Ordering::Less {
+                        greater.push(m.clone());
+                    }
+                }
+                return Ok(Some(self.holds(cx, b, &C(CV::listed(greater)))?));
+            }
+            _ => {}
+        }
+        if let (Some(xs), Some(ys)) = (tup(a), tup(b)) {
+            if xs.len() != ys.len() {
+                return Ok(Some(C(CV::Bool(xs.len() < ys.len()))));
+            }
+            let (mut eq_prefix, mut lt_acc) = (C(CV::Bool(true)), C(CV::Bool(false)));
+            for (k, (x, y)) in xs.iter().zip(&ys).enumerate() {
+                let Some(lt_k) = self.tlc_lt(cx, x, y)? else {
+                    return Ok(None);
+                };
+                let hit = self.and(cx, eq_prefix.clone(), lt_k)?;
+                lt_acc = self.or(cx, lt_acc, hit)?;
+                if k + 1 < xs.len() {
+                    let eq_k = self.eq(cx, x, y)?;
+                    eq_prefix = self.and(cx, eq_prefix, eq_k)?;
+                    if matches!(eq_prefix, C(CV::Bool(false))) {
+                        break;
+                    }
+                }
+            }
+            return Ok(Some(lt_acc));
+        }
+        Ok(None)
     }
 
     /// Stages `f` with the TLC evaluation-error checks it raises taken out, returning when
@@ -11071,6 +11187,7 @@ impl<'a> Gen<'a> {
         key: &V,
         rest: &[V],
         e: &'a Ast,
+        rest_doms: &[IntDomain],
     ) -> R<V> {
         let (lw, ew, _) = Self::seq_parts(t);
         let Ty::Seq { elem, .. } = &**t else {
@@ -11114,7 +11231,7 @@ impl<'a> Gen<'a> {
         };
         let r = (|| {
             let old = self.seq_at(cx, t, c, key)?;
-            let new = self.except_at(cx, env, old, rest, e, IntDomain::Unknown)?;
+            let new = self.except_at(cx, env, old, rest, e, rest_doms)?;
             self.encode(cx, elem, &new)
         })();
         if pushed {
@@ -11969,6 +12086,7 @@ impl<'a> Gen<'a> {
     /// The EXCEPT at the path `keys` of one of several constants, such as a tuple and a
     /// record, or records of different fields, a variable holds by turns: each member's own,
     /// where it is the one held, and TLC's error where the one held is no function
+    #[allow(clippy::too_many_arguments)]
     fn enum_except(
         &self,
         cx: &mut Cx,
@@ -11977,6 +12095,7 @@ impl<'a> Gen<'a> {
         c: &str,
         keys: &[V],
         e: &'a Ast,
+        doms: &[IntDomain],
     ) -> R<V> {
         let mut acc: Option<V> = None;
         for (i, x) in u.list.iter().enumerate().rev() {
@@ -11986,7 +12105,7 @@ impl<'a> Gen<'a> {
                     self.check(cx, "false".into(), Kind::Error);
                     return Ok(None);
                 }
-                match self.except_at(cx, env, V::C(x.clone()), keys, e, IntDomain::Unknown) {
+                match self.except_at(cx, env, V::C(x.clone()), keys, e, doms) {
                     Ok(one) => Ok(Some(one)),
                     // TLC's own error on this member, such as `@ + 1` on a Boolean field, is
                     // raised where it is the one held, which may be nowhere the EXCEPT is
@@ -12015,14 +12134,16 @@ impl<'a> Gen<'a> {
     /// `[v EXCEPT !path = e]`. TLC evaluates every index of the path once, before it looks
     /// any key up, so an index's effects happen once and an error in a later index is raised
     /// even where an earlier key is absent and the value stays as it is
+    #[allow(clippy::too_many_arguments)]
     fn except(
         &self,
         cx: &mut Cx,
         env: &Env<'a>,
         v: V,
+        base: &'a Ast,
+        prev_ups: &'a [(Vec<PathEl>, Ast)],
         path: &'a [PathEl],
         e: &'a Ast,
-        dom: IntDomain,
     ) -> R<V> {
         let mut keys = Vec::with_capacity(path.len());
         for el in path {
@@ -12041,11 +12162,12 @@ impl<'a> Gen<'a> {
                 }
             });
         }
-        self.except_at(cx, env, v, &keys, e, dom)
+        let doms = self.except_doms(env, base, prev_ups, &keys);
+        self.except_at(cx, env, v, &keys, e, &doms)
     }
 
     /// The EXCEPT of `v` at the evaluated path `keys`, with `@` the old value at its end;
-    /// `dom` is how `v`'s domain was built, as far as the generator knows
+    /// `doms` lists how `v`'s domain was built at each level of `keys`, as far as known
     pub(super) fn except_at(
         &self,
         cx: &mut Cx,
@@ -12053,17 +12175,19 @@ impl<'a> Gen<'a> {
         v: V,
         keys: &[V],
         e: &'a Ast,
-        dom: IntDomain,
+        doms: &[IntDomain],
     ) -> R<V> {
         let Some((key, rest)) = keys.split_first() else {
             let env2 = bind(env, "@", Bind::Val(v));
             return self.ev(cx, &env2, e);
         };
+        let dom = doms.first().copied().unwrap_or(IntDomain::Unknown);
+        let rest_doms = doms.get(1..).unwrap_or(&[]);
         if let V::H(f) = &v {
             return self.h_except(cx, env, f, key, rest, e);
         }
         if let V::Seq(t, c) = &v {
-            return self.seq_except(cx, env, t, c, key, rest, e);
+            return self.seq_except(cx, env, t, c, key, rest, e, rest_doms);
         }
         // a variant record changes the field where it has it, and is unchanged where it
         // lacks it, as a function is for a key outside its domain
@@ -12088,7 +12212,7 @@ impl<'a> Gen<'a> {
                     let mut path = vec![V::C(name)];
                     path.extend_from_slice(rest);
                     // the names differ, so where this one is the key the value is as it was
-                    acc = self.except_where(cx, env, &hit, acc, &path, e)?;
+                    acc = self.except_where(cx, env, &hit, acc, &path, e, doms)?;
                 }
                 return Ok(acc);
             };
@@ -12107,7 +12231,7 @@ impl<'a> Gen<'a> {
             if matches!(has, V::C(CV::Bool(false))) {
                 return Ok(v);
             }
-            let new = self.except_where(cx, env, &has, old, rest, e)?;
+            let new = self.except_where(cx, env, &has, old, rest, e, rest_doms)?;
             let mut fs = fs.clone();
             fs[i].1 = new;
             return Ok(V::Var(u.clone(), c.clone(), fs));
@@ -12118,7 +12242,7 @@ impl<'a> Gen<'a> {
             vals,
         } = v
         {
-            return self.map_except(cx, env, ks, dom, vals, key, rest, e);
+            return self.map_except(cx, env, ks, dom, vals, key, rest, e, rest_doms);
         }
         let v = match v {
             V::E(..) => self.unpack_enum(cx, v, false)?,
@@ -12136,12 +12260,12 @@ impl<'a> Gen<'a> {
             // the members' own EXCEPTs, where they can be joined into one value; else the
             // record or function of the largest group of members sharing one domain
             let mut tried = cx.clone();
-            if let Ok(out) = self.enum_except(&mut tried, env, u, c, keys, e) {
+            if let Ok(out) = self.enum_except(&mut tried, env, u, c, keys, e, doms) {
                 *cx = tried;
                 return Ok(out);
             }
             match self.unpack_enum(cx, v.clone(), true)? {
-                V::E(..) => return self.enum_except(cx, env, u, c, keys, e),
+                V::E(..) => return self.enum_except(cx, env, u, c, keys, e, doms),
                 v => v,
             }
         } else {
@@ -12156,35 +12280,59 @@ impl<'a> Gen<'a> {
             }
             return Err(format!("EXCEPT on a non-function {v:?}"));
         };
-        // TLC looks a record up by strings alone, a tuple by integers alone, and a key of
-        // another function by comparing it with the domain's keys, values inside included,
-        // as `map_except` does
-        match &v {
-            V::Rec(_) | V::C(CV::Rec(_)) => self.key_stops(cx, key, |t| t != Top::Str)?,
-            // an empty one is taken as the function built empty, which TLC leaves as it is,
-            // as for sequences (`seq_except`), though one built on an empty interval still
-            // takes its key for an integer
-            V::Tup(_) | V::C(CV::Tup(_)) if g.is_empty() => {
-                if dom == IntDomain::Interval {
-                    self.key_stops(cx, key, |t| t != Top::Int)?;
-                }
+        // TLC looks a RecordValue up by strings alone, a TupleValue or interval-domain
+        // FcnRcdValue by integers alone (even when empty), and a listed-domain FcnRcdValue
+        // by comparing against its domain keys (so empty never stops, and untyped model
+        // values are unequal rather than errors)
+        let listed_check = |cx: &mut Cx| -> R<()> {
+            let (mut sure, mut unsure) = (V::C(CV::Bool(false)), V::C(CV::Bool(false)));
+            for (d, _) in &g {
+                let (s, u) = self.clash_with(cx, key, d)?;
+                sure = self.or(cx, sure, s)?;
+                unsure = self.or(cx, unsure, u)?;
             }
-            V::Tup(_) | V::C(CV::Tup(_)) => self.key_stops(cx, key, |t| t != Top::Int)?,
-            _ => {
-                self.interval_stops(cx, key, g.iter().map(|(d, _)| d), dom)?;
-                let (mut sure, mut unsure) = (V::C(CV::Bool(false)), V::C(CV::Bool(false)));
-                for (d, _) in &g {
-                    let (s, u) = self.clash_with(cx, key, d)?;
-                    sure = self.or(cx, sure, s)?;
-                    unsure = self.or(cx, unsure, u)?;
+            self.raise_sure(cx, (sure, unsure))
+        };
+        match dom {
+            IntDomain::Listed => listed_check(cx)?,
+            IntDomain::Interval => self.key_stops(cx, key, |t| t != Top::Int)?,
+            IntDomain::Record => self.key_stops(cx, key, |t| t != Top::Str)?,
+            IntDomain::Unknown => match &v {
+                V::Rec(_) | V::C(CV::Rec(_)) => {
+                    self.key_stops(cx, key, |t| t != Top::Str && t != Top::Model(None))?;
+                    self.key_check(
+                        cx,
+                        key,
+                        |t| t == Top::Model(None),
+                        overflow(Why::Value, "EXCEPT", "a key a record takes for a string"),
+                    )?;
                 }
-                self.raise_sure(cx, (sure, unsure))?;
-            }
+                // an empty one with unknown origin is taken as the function built empty,
+                // which TLC leaves as it is, as for sequences (`specs/regress/EmptyExcept.tla`)
+                V::Tup(_) | V::C(CV::Tup(_)) if g.is_empty() => {}
+                V::Tup(_) | V::C(CV::Tup(_)) => {
+                    self.key_stops(cx, key, |t| t != Top::Int && t != Top::Model(None))?;
+                    self.key_check(
+                        cx,
+                        key,
+                        |t| t == Top::Model(None),
+                        overflow(
+                            Why::Value,
+                            "EXCEPT",
+                            "a key a function built on an interval takes for an integer",
+                        ),
+                    )?;
+                }
+                _ => {
+                    self.interval_stops(cx, key, g.iter().map(|(d, _)| d), dom)?;
+                    listed_check(cx)?;
+                }
+            },
         }
         let mut out = Vec::new();
         for (d, old) in g {
             let hit = self.eq(cx, key, &V::C(d.clone()))?;
-            let new = self.except_where(cx, env, &hit, old, rest, e)?;
+            let new = self.except_where(cx, env, &hit, old, rest, e, rest_doms)?;
             out.push((d, new));
         }
         Ok(regraph(&v, out))
@@ -12194,6 +12342,7 @@ impl<'a> Gen<'a> {
     /// holds, and `old` elsewhere. TLC evaluates the replacement only where the key is
     /// present, so one that is TLC's own error, such as `@ + 1` on a Boolean, is raised only
     /// there
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn except_where(
         &self,
         cx: &mut Cx,
@@ -12202,14 +12351,15 @@ impl<'a> Gen<'a> {
         old: V,
         keys: &[V],
         e: &'a Ast,
+        doms: &[IntDomain],
     ) -> R<V> {
         match hit {
             V::C(CV::Bool(false)) => Ok(old),
-            V::C(CV::Bool(true)) => self.except_at(cx, env, old, keys, e, IntDomain::Unknown),
+            V::C(CV::Bool(true)) => self.except_at(cx, env, old, keys, e, doms),
             _ => {
                 let cs = bv(hit)?;
                 match Self::under(cx, &cs, true, |cx| {
-                    self.except_at(cx, env, old.clone(), keys, e, IntDomain::Unknown)
+                    self.except_at(cx, env, old.clone(), keys, e, doms)
                 }) {
                     Ok(upd) => self.select(cx, hit, upd, old),
                     Err(m) if m.starts_with(crate::cv::EVAL_ERROR) => {
@@ -12226,9 +12376,14 @@ impl<'a> Gen<'a> {
     /// Raises TLC's error where the EXCEPT key `key` is of a kind `stops` says TLC cannot
     /// look up, as a record takes strings alone and a tuple integers alone
     fn key_stops(&self, cx: &mut Cx, key: &V, stops: impl Fn(Top) -> bool) -> R<()> {
+        self.key_check(cx, key, stops, Kind::Error)
+    }
+
+    /// Raises `kind` where the EXCEPT key `key` is of a kind `stops` matches
+    fn key_check(&self, cx: &mut Cx, key: &V, stops: impl Fn(Top) -> bool, kind: Kind) -> R<()> {
         if let Some(t) = top(key) {
             if stops(t) {
-                self.check(cx, "false".into(), Kind::Error);
+                self.check(cx, "false".into(), kind);
             }
             return Ok(());
         }
@@ -12243,7 +12398,7 @@ impl<'a> Gen<'a> {
         }
         let ok = self.not(cx, hit)?;
         if !matches!(ok, V::C(CV::Bool(true))) {
-            self.check(cx, bv(&ok)?, Kind::Error);
+            self.check(cx, bv(&ok)?, kind);
         }
         Ok(())
     }
@@ -12807,10 +12962,8 @@ impl<'a> Gen<'a> {
             }
             Ast::Except(f, ups) => {
                 let mut v = self.ev(cx, env, f)?;
-                // EXCEPT keeps the domain, and how it was built
-                let dom = self.int_domain(env, f);
-                for (path, x) in ups {
-                    v = self.except(cx, env, v, path, x, dom)?;
+                for (i, (path, x)) in ups.iter().enumerate() {
+                    v = self.except(cx, env, v, f, &ups[..i], path, x)?;
                 }
                 v
             }
@@ -13130,36 +13283,172 @@ impl<'a> Gen<'a> {
         }
     }
 
-    /// How function expression `f`'s domain was built, seen through definitions without
-    /// parameters: a constructor over an interval `a..b`, which TLC keeps, or over a set it
-    /// lists
-    fn int_domain(&self, env: &Env<'a>, f: &'a Ast) -> IntDomain {
-        /// The most names followed
-        const MAX_NAMES: usize = 32;
-        let (mut f, mut env) = (f, env.clone());
-        for _ in 0..MAX_NAMES {
-            (f, env) = match f {
-                Ast::FuncCons(bounds, _) => {
-                    return match &bounds[..] {
-                        [b] if !b.tuple && b.names.len() == 1 => {
-                            match self.set_form(&env, &b.set) {
-                                Some(Ast::Bin("..", ..)) => IntDomain::Interval,
-                                Some(Ast::SetEnum(_)) => IntDomain::Listed,
-                                _ => IntDomain::Unknown,
+    /// How TLC represents the function-like value at each level of an EXCEPT path `keys`
+    /// starting from `f` (after any earlier updates `prev_ups` of the same EXCEPT), seen
+    /// through definitions without parameters
+    fn except_doms(
+        &self,
+        env: &Env<'a>,
+        f: &'a Ast,
+        prev_ups: &'a [(Vec<PathEl>, Ast)],
+        keys: &[V],
+    ) -> Vec<IntDomain> {
+        let mut out = Vec::with_capacity(keys.len());
+        let mut cur: Option<(&'a Ast, Env<'a>)> = Some((f, env.clone()));
+        let mut first_ups = if prev_ups.is_empty() {
+            None
+        } else {
+            Some((prev_ups, env.clone()))
+        };
+        for key in keys {
+            let Some((mut node, mut nenv)) = cur.take() else {
+                out.push(IntDomain::Unknown);
+                continue;
+            };
+            // first apply any prior updates of the current Ast::Except at this outer level
+            let mut ups_here = Vec::new();
+            if let Some(u) = first_ups.take() {
+                ups_here.push(u);
+            }
+            const MAX_NAMES: usize = 32;
+            for _ in 0..MAX_NAMES {
+                match node {
+                    Ast::Ident(n) => match self.nullary_body(&nenv, n) {
+                        Some((next, e2)) => {
+                            node = next;
+                            nenv = e2;
+                        }
+                        None => break,
+                    },
+                    Ast::Except(g, ups) => {
+                        if !ups.is_empty() {
+                            ups_here.push((ups, nenv.clone()));
+                        }
+                        node = g;
+                    }
+                    _ => break,
+                }
+            }
+            let (dom, base_next) = self.expr_dom_step(&nenv, node, key);
+            out.push(dom);
+            // check if a prior 1-step EXCEPT update replaced the value at `key`
+            let mut replaced: Option<Option<(&'a Ast, Env<'a>)>> = None;
+            'ups: for (ups, uenv) in &ups_here {
+                for (path, rhs) in ups.iter().rev() {
+                    if path.len() == 1 {
+                        match self.path_el_const(uenv, &path[0]) {
+                            Some(c) if matches!(key, V::C(k) if *k == c) => {
+                                replaced = Some(Some((rhs, uenv.clone())));
+                                break 'ups;
+                            }
+                            Some(_) if matches!(key, V::C(_)) => {}
+                            _ => {
+                                replaced = Some(None);
+                                break 'ups;
                             }
                         }
-                        _ => IntDomain::Unknown,
-                    };
+                    } else if path.len() > 1 {
+                        // a nested prior update only mutates deeper levels, unless key matches
+                        match self.path_el_const(uenv, &path[0]) {
+                            Some(c) if matches!(key, V::C(k) if *k != c) => {}
+                            _ => {
+                                replaced = Some(None);
+                                break 'ups;
+                            }
+                        }
+                    }
                 }
-                Ast::Except(g, _) => (&**g, env),
-                Ast::Ident(n) => match self.nullary_body(&env, n) {
-                    Some(next) => next,
-                    None => return IntDomain::Unknown,
-                },
-                _ => return IntDomain::Unknown,
+            }
+            cur = match replaced {
+                Some(r) => r,
+                None => base_next,
             };
         }
-        IntDomain::Unknown
+        out
+    }
+
+    /// Constant key of a single EXCEPT path element when trivially known from the AST
+    fn path_el_const(&self, env: &Env<'a>, el: &'a PathEl) -> Option<CV> {
+        match el {
+            PathEl::Field(f) => Some(CV::Str(f.clone())),
+            PathEl::Idx(args) if args.len() == 1 => match self.set_form(env, &args[0])? {
+                Ast::Num(i) => Some(CV::Int(*i)),
+                Ast::Str(s) => Some(CV::Str(s.clone())),
+                Ast::Bool(b) => Some(CV::Bool(*b)),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    /// One level's `IntDomain` for resolved AST node `f`, and the nested expression reached
+    /// at `key` when known
+    fn expr_dom_step(
+        &self,
+        env: &Env<'a>,
+        f: &'a Ast,
+        key: &V,
+    ) -> (IntDomain, Option<(&'a Ast, Env<'a>)>) {
+        match f {
+            Ast::FuncCons(bounds, body) => {
+                let dom = match &bounds[..] {
+                    [b] if !b.tuple && b.names.len() == 1 => match self.set_form(env, &b.set) {
+                        Some(Ast::Bin("..", ..)) => IntDomain::Interval,
+                        Some(
+                            Ast::SetEnum(_)
+                            | Ast::SetFilter(..)
+                            | Ast::SetMap(..)
+                            | Ast::Product(_)
+                            | Ast::FuncSet(..)
+                            | Ast::RecordSet(_)
+                            | Ast::Prefix("SUBSET" | "UNION", _)
+                            | Ast::Bin("\\cup" | "\\cap" | "\\", ..),
+                        ) => IntDomain::Listed,
+                        _ => IntDomain::Unknown,
+                    },
+                    _ => IntDomain::Listed,
+                };
+                // shadow the bound names so `nullary_body` does not resolve them as globals
+                let mut inner = env.clone();
+                for b in bounds {
+                    for n in &b.names {
+                        inner = bind(&inner, n, Bind::Val(V::C(CV::Bool(false))));
+                    }
+                }
+                (dom, Some((&**body, inner)))
+            }
+            Ast::Tuple(xs) => {
+                let next = match key {
+                    V::C(CV::Int(i)) if *i >= 1 && (*i as usize) <= xs.len() => {
+                        Some((&xs[(*i - 1) as usize], env.clone()))
+                    }
+                    _ => None,
+                };
+                (IntDomain::Interval, next)
+            }
+            Ast::Record(fs) => {
+                let next = match key {
+                    V::C(CV::Str(name)) => fs
+                        .iter()
+                        .find(|(n, _)| n == name)
+                        .map(|(_, rhs)| (rhs, env.clone())),
+                    _ => None,
+                };
+                (IntDomain::Record, next)
+            }
+            Ast::Bin(":>", _, rhs) => (IntDomain::Listed, Some((&**rhs, env.clone()))),
+            Ast::Bin("@@", ..) => (IntDomain::Listed, None),
+            Ast::Bin("\\o", ..) => (IntDomain::Interval, None),
+            Ast::Apply(n, _)
+                if matches!(
+                    n.strip_prefix(STANDARD).unwrap_or(n),
+                    "Tail" | "Append" | "SubSeq"
+                ) =>
+            {
+                (IntDomain::Interval, None)
+            }
+            _ => (IntDomain::Unknown, None),
+        }
     }
 
     /// Whether set expression `s` is an interval `a..b`, possibly named through definitions
@@ -13171,12 +13460,17 @@ impl<'a> Gen<'a> {
     /// The expression set `s` names through definitions without parameters (`nullary_body`),
     /// or `s` itself; None where a name is no such definition or the chain is too long
     fn set_form(&self, env: &Env<'a>, s: &'a Ast) -> Option<&'a Ast> {
+        self.set_form_env(env, s).map(|(a, _)| a)
+    }
+
+    /// `set_form` with the environment the resolved expression is evaluated in
+    fn set_form_env(&self, env: &Env<'a>, s: &'a Ast) -> Option<(&'a Ast, Env<'a>)> {
         /// The most names followed
         const MAX_NAMES: usize = 32;
         let (mut s, mut env) = (s, env.clone());
         for _ in 0..MAX_NAMES {
             let Ast::Ident(n) = s else {
-                return Some(s);
+                return Some((s, env));
             };
             (s, env) = self.nullary_body(&env, n)?;
         }
@@ -13602,13 +13896,12 @@ impl<'a> Gen<'a> {
                     // every element of x is in y
                     return self.all_inside(cx, x, |cx, e| mem_in(cx, env, e, y).map(Some));
                 }
-                // x \in SUBSET y is x \subseteq y, which needs no SUBSET of a runtime y
+                // x \in SUBSET y is a SubsetValue test, keeping non-set and sort checks
                 let yv = self.ev(cx, env, y)?;
                 if matches!(yv, V::C(_)) {
                     return Ok(None);
                 }
-                let r = self.set_op(cx, "\\", x.clone(), yv)?;
-                Ok(Some(self.eq(cx, &r, &V::C(CV::Set(vec![])))?))
+                Ok(Some(self.mem(cx, x, &V::X(Box::new(SetX::Subset(yv))))?))
             }
             Ast::SetFilter(b, pred) => {
                 let inside = mem_in(cx, env, x, &b.set)?;
@@ -13832,6 +14125,28 @@ impl<'a> Gen<'a> {
         if matches!(op, "\\in" | "\\notin")
             && let Some(r) = self.mem_syntax(cx, env, a, b)?
         {
+            return if op == "\\in" { Ok(r) } else { self.not(cx, r) };
+        }
+        // TLC keeps `SUBSET y` as a `SubsetValue` (not a listed set of sets), so test `a \in
+        // SUBSET y` directly as `Sym::Subset` / `SetX::Subset` instead of letting `CV::powerset`
+        // flatten a small powerset into `CV::Set`
+        if matches!(op, "\\in" | "\\notin")
+            && let Some((Ast::Prefix("SUBSET", y), senv)) = self.set_form_env(env, b)
+        {
+            let x = self.ev(cx, env, a)?;
+            let yv = self.ev(cx, &senv, y)?;
+            let sv = match yv {
+                C(yc) => C(CV::Sym(Box::new(Sym::Subset(yc)))),
+                v @ (V::Set(..) | V::Elems(_) | V::H(_) | V::Sparse(..) | V::X(_)) => {
+                    V::X(Box::new(SetX::Subset(v)))
+                }
+                v @ V::E(..) => {
+                    let s = self.enum_as_set(cx, v)?;
+                    V::X(Box::new(SetX::Subset(s)))
+                }
+                v => return Err(format!("SUBSET of {v:?}")),
+            };
+            let r = self.mem(cx, &x, &sv)?;
             return if op == "\\in" { Ok(r) } else { self.not(cx, r) };
         }
         // an integer in a constant interval is two comparisons, not a test against every

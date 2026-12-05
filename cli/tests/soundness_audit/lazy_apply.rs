@@ -196,3 +196,26 @@ fn a_key_too_wide_to_enumerate_is_applied_at_the_domain() {
         });
     }
 }
+
+/// A lazy application over a mixed-kind literal domain depends on TLC's search order
+/// (`{1, TRUE}` passes in TLC while `{TRUE, 1}` stops with exit 75), so the run stops cleanly
+/// as an encoding overflow (exit 76) on both orders rather than answer differently from TLC
+#[test]
+fn lazy_apply_mixed_domain_stops_safely() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\n";
+    let cases = [
+        ("LazyMixedDom", r"[i \in {1, TRUE} |-> i][1] = v"),
+        ("LazyMixedDomRev", r"[i \in {TRUE, 1} |-> i][1] = v"),
+    ];
+    for (name, inv) in cases {
+        let tla = format!(
+            "---- MODULE {name} ----\nEXTENDS Naturals\nVARIABLE v\nInit == v = 1\nNext == UNCHANGED v\nInv == {inv}\n====\n"
+        );
+        check_all_modes(dir.path(), name, &tla, cfg, |at, code, v| {
+            assert_eq!(code, Some(76), "{at}: {v}");
+            assert_eq!(v["result"], "error", "{at}: {v}");
+            assert_eq!(v["error"]["kind"], "encoding_overflow", "{at}: {v}");
+        });
+    }
+}

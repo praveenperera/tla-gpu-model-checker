@@ -208,29 +208,47 @@ impl CV {
         (b.len() < usize::BITS as usize && xs.len() == 1 << b.len()).then_some(b)
     }
 
-    /// The union of two constant sets, kept described when either is infinite
+    /// The union of two constant sets, kept described when either is infinite.
+    /// Order matches TLC's `OPCODE_cup`: a reducible set (`SetEnumValue` or `IntervalValue`,
+    /// held here as `CV::Set`) moves ahead of a non-reducible one, and otherwise left stays
+    /// before right, preserving first-occurrence order
     pub fn cup(a: CV, b: CV) -> R<CV> {
         if let (Ok(x), Ok(y)) = (a.elems(), b.elems()) {
             return Ok(CV::set(x.into_iter().chain(y).collect()));
         }
+        let ordered = match (a, b) {
+            (CV::Set(xs), b) if xs.is_empty() => match b {
+                CV::Set(_) | CV::Sym(_) => return Ok(b),
+                _ => return Err(format!("union of a non-set {b}")),
+            },
+            (a, CV::Set(ys)) if ys.is_empty() => match a {
+                CV::Set(_) | CV::Sym(_) => return Ok(a),
+                _ => return Err(format!("union of a non-set {a}")),
+            },
+            (a, b @ CV::Set(_)) if !matches!(a, CV::Set(_)) => [b, a],
+            (a, b) => [a, b],
+        };
         let mut parts = Vec::new();
-        for s in [a, b] {
+        for s in ordered {
             match s {
                 CV::Sym(sym) => match *sym {
                     Sym::Cup(xs) => parts.extend(xs),
                     sym => parts.push(CV::Sym(Box::new(sym))),
                 },
-                CV::Set(ref xs) if xs.is_empty() => {}
                 CV::Set(_) => parts.push(s),
                 _ => return Err(format!("union of a non-set {s}")),
             }
         }
-        parts.sort();
-        parts.dedup();
-        if parts.len() == 1 {
-            return Ok(parts.pop().unwrap());
+        let mut deduped = Vec::with_capacity(parts.len());
+        for p in parts {
+            if !deduped.contains(&p) {
+                deduped.push(p);
+            }
         }
-        Ok(CV::Sym(Box::new(Sym::Cup(parts))))
+        if deduped.len() == 1 {
+            return Ok(deduped.pop().unwrap());
+        }
+        Ok(CV::Sym(Box::new(Sym::Cup(deduped))))
     }
 
     pub fn rec(mut fs: Vec<(String, CV)>) -> CV {

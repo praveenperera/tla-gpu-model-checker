@@ -12,7 +12,7 @@
 
 use super::{
     Clash, Cx, Gen, IntDomain, Kind, TlcOrder, Top, V, Why, bv, clash, clash_error, cv_tlc_eq,
-    holds_map, overflow, top, top_cv,
+    holds_map, overflow, sort_stops, top, top_cv,
 };
 use crate::cv::{CV, EVAL_ERROR, R, Sym, eval_error, model_type};
 
@@ -258,6 +258,44 @@ fn all_in_set<'c>(
     Ok(Some(true))
 }
 
+/// TLC's `x \subseteq b` (and `x \in SUBSET b` for a set `x`) on two constants: TLC
+/// normalizes a listed `x` first, stopping on two incomparable elements whatever `b` holds,
+/// then tests each element in its normalized order up to the first outside `b`
+pub(crate) fn cv_subset_in(x: &CV, b: &CV, ord: &TlcOrder) -> R<Option<bool>> {
+    let xs = x.elems()?;
+    if matches!(x, CV::Set(_)) && sort_stops(&xs, ord) {
+        return Err(eval_error(format!(
+            "{x} \\subseteq {b}, whose left side TLC cannot sort"
+        )));
+    }
+    if let Some(sorted) = ord.sort(&xs) {
+        return all_in_set(&sorted, b, ord);
+    }
+    let m = Members::new(b);
+    let (mut first_err, mut ambig, mut out) = (None, false, false);
+    for e in &xs {
+        match m.test(e, ord) {
+            Ok(Some(true)) => {}
+            Ok(Some(false)) => out = true,
+            Ok(None) => ambig = true,
+            Err(msg) if msg.starts_with(EVAL_ERROR) => {
+                first_err.get_or_insert(msg);
+            }
+            Err(msg) => return Err(msg),
+        }
+    }
+    if !out
+        && !ambig
+        && let Some(msg) = first_err
+    {
+        return Err(msg);
+    }
+    if ambig || (first_err.is_some() && out) {
+        return Ok(None);
+    }
+    Ok(Some(!out))
+}
+
 /// `x` against a listed set's members `xs`, which TLC compares with `x` until one equals it
 fn listed_mem<'s>(
     x: &CV,
@@ -361,8 +399,7 @@ fn sym_mem(x: &CV, s: &CV, sym: &Sym, ord: &TlcOrder) -> R<Option<bool>> {
         }
         // TLC stops on anything but a set, a model value included
         Sym::Subset(b) => match x {
-            CV::Set(xs) => all_in_set(xs, b, ord),
-            CV::Sym(_) => all_in_set(&x.elems()?, b, ord),
+            CV::Set(_) | CV::Sym(_) => cv_subset_in(x, b, ord),
             _ => Err(eval_error(format!(
                 "Attempted to check if the non-enumerable value {x} is an element of {s}"
             ))),
@@ -649,55 +686,104 @@ impl<'a> Gen<'a> {
 
     /// TLC's errors testing that every value of `members` held (each with whether it is) is
     /// in `y`, as `\subseteq` and SUBSET test a set. TLC tests them in its order and stops at
-    /// the first outside, so a member that stops TLC is its error where no held member is
-    /// plainly outside, and where one is, whether TLC reaches the stop depends on that order
+    /// the first outside: where its order is known, follow it; otherwise a member that stops
+    /// TLC is its error where no held member is plainly outside, and where one is, whether
+    /// TLC reaches the stop depends on that order
     pub(crate) fn subset_stops(&self, cx: &mut Cx, members: &[(CV, V)], y: &V) -> R<()> {
         use V::C;
         if !self.raising() {
             return Ok(());
         }
-        let (mut stop, mut out) = (C(CV::Bool(false)), C(CV::Bool(false)));
-        let mut first = None;
         let prepared = match y {
             C(yc) => Some(Members::new(yc)),
             _ => None,
         };
-        for (e, held) in members {
-            if matches!(held, C(CV::Bool(false))) {
-                continue;
-            }
-            let (inside, err) = match &prepared {
+        let mut first = None;
+        let eval_one = |cx: &mut Cx, e: &CV, first: &mut Option<String>| -> R<(V, V, V)> {
+            match &prepared {
                 Some(m) => match m.test(e, &self.order) {
-                    Ok(Some(b)) => (C(CV::Bool(b)), C(CV::Bool(false))),
-                    Ok(None) => (C(CV::Bool(false)), C(CV::Bool(true))),
+                    Ok(Some(b)) => Ok((C(CV::Bool(b)), C(CV::Bool(false)), C(CV::Bool(false)))),
+                    Ok(None) => Ok((C(CV::Bool(false)), C(CV::Bool(false)), C(CV::Bool(true)))),
                     Err(m) if m.starts_with(EVAL_ERROR) => {
                         first.get_or_insert(m);
-                        (C(CV::Bool(false)), C(CV::Bool(true)))
+                        Ok((C(CV::Bool(false)), C(CV::Bool(true)), C(CV::Bool(false))))
                     }
-                    Err(m) => return Err(m),
+                    Err(m) => Err(m),
                 },
-                _ => {
+                None => {
                     let ev = C(e.clone());
-                    let (v, err) = self.errors_apart(cx, |cx| match self.mem(cx, &ev, y) {
-                        Ok(v) => Ok(Some(v)),
-                        Err(m) if m.starts_with(EVAL_ERROR) => Ok(None),
-                        Err(m) => Err(m),
-                    })?;
+                    let (v, err, ambig) =
+                        self.stops_apart(cx, |cx| match self.mem(cx, &ev, y) {
+                            Ok(v) => Ok(Some(v)),
+                            Err(m) if m.starts_with(EVAL_ERROR) => {
+                                first.get_or_insert(m);
+                                Ok(None)
+                            }
+                            Err(m) => Err(m),
+                        })?;
                     match v {
-                        Some(v) => (v, err),
-                        None => (C(CV::Bool(false)), C(CV::Bool(true))),
+                        Some(v) => Ok((v, err, ambig)),
+                        None => Ok((C(CV::Bool(false)), C(CV::Bool(true)), C(CV::Bool(false)))),
                     }
                 }
-            };
-            let here = self.and(cx, held.clone(), err.clone())?;
-            stop = self.or(cx, stop, here)?;
-            let ok = self.or(cx, inside, err)?;
-            let outside = self.not(cx, ok)?;
-            let outside = self.and(cx, held.clone(), outside)?;
-            out = self.or(cx, out, outside)?;
-        }
-        let none_out = self.not(cx, out.clone())?;
-        let raised = self.and(cx, stop.clone(), none_out)?;
+            }
+        };
+        let keys: Vec<&CV> = members.iter().map(|(e, _)| e).collect();
+        let (raised, odd) = if let Some(order) = self.order.members(&keys) {
+            let (mut reached, mut raised, mut odd) =
+                (C(CV::Bool(true)), C(CV::Bool(false)), C(CV::Bool(false)));
+            for i in order {
+                let (e, held) = &members[i];
+                if matches!(held, C(CV::Bool(false))) {
+                    continue;
+                }
+                let (inside, err, ambig) = eval_one(cx, e, &mut first)?;
+                let active = self.and(cx, reached.clone(), held.clone())?;
+                let hit_err = self.and(cx, active.clone(), err.clone())?;
+                raised = self.or(cx, raised, hit_err)?;
+                let hit_ambig = self.and(cx, active, ambig.clone())?;
+                odd = self.or(cx, odd, hit_ambig)?;
+                let stops = self.or(cx, err, ambig)?;
+                let ok = self.or(cx, inside, stops)?;
+                let outside = self.not(cx, ok)?;
+                let outside = self.and(cx, held.clone(), outside)?;
+                let cont = self.not(cx, outside)?;
+                reached = self.and(cx, reached, cont)?;
+                if matches!(reached, C(CV::Bool(false))) {
+                    break;
+                }
+            }
+            let no_err = self.not(cx, raised.clone())?;
+            let odd = self.and(cx, odd, no_err)?;
+            (raised, odd)
+        } else {
+            let (mut stop, mut ambig_any, mut out) =
+                (C(CV::Bool(false)), C(CV::Bool(false)), C(CV::Bool(false)));
+            for (e, held) in members {
+                if matches!(held, C(CV::Bool(false))) {
+                    continue;
+                }
+                let (inside, err, ambig) = eval_one(cx, e, &mut first)?;
+                let here = self.and(cx, held.clone(), err.clone())?;
+                stop = self.or(cx, stop, here)?;
+                let here_ambig = self.and(cx, held.clone(), ambig.clone())?;
+                ambig_any = self.or(cx, ambig_any, here_ambig)?;
+                let stops = self.or(cx, err, ambig)?;
+                let ok = self.or(cx, inside, stops)?;
+                let outside = self.not(cx, ok)?;
+                let outside = self.and(cx, held.clone(), outside)?;
+                out = self.or(cx, out, outside)?;
+            }
+            let none_out = self.not(cx, out.clone())?;
+            let no_ambig = self.not(cx, ambig_any.clone())?;
+            let clear = self.and(cx, none_out, no_ambig)?;
+            let raised = self.and(cx, stop.clone(), clear)?;
+            let order_odd = self.and(cx, stop, out)?;
+            let odd = self.or(cx, ambig_any, order_odd)?;
+            let no_err = self.not(cx, raised.clone())?;
+            let odd = self.and(cx, odd, no_err)?;
+            (raised, odd)
+        };
         match &raised {
             C(CV::Bool(true)) => {
                 return Err(first.unwrap_or_else(|| {
@@ -712,7 +798,6 @@ impl<'a> Gen<'a> {
                 self.check(cx, bv(&ok)?, Kind::Error);
             }
         }
-        let odd = self.and(cx, stop, out)?;
         if !matches!(odd, C(CV::Bool(false))) {
             let ok = self.not(cx, odd)?;
             self.check(
@@ -728,6 +813,130 @@ impl<'a> Gen<'a> {
         Ok(())
     }
 
+    /// `V::Elems(xs) \subseteq y` as TLC evaluates it after sorting `xs` (caller already
+    /// checked `sort_stop`): each element tested against `y`, and an element's error is
+    /// raised only where no element TLC sorts before it is plainly outside `y`
+    pub(crate) fn elems_subseteq(&self, cx: &mut Cx, xs: &[V], y: &V) -> R<V> {
+        use V::C;
+        if !self.raising() || xs.len() <= 1 {
+            let mut acc = C(CV::Bool(true));
+            for e in xs {
+                let inside = self.mem(cx, e, y)?;
+                acc = self.and(cx, acc, inside)?;
+            }
+            return Ok(acc);
+        }
+        let mut inside = Vec::with_capacity(xs.len());
+        let mut errs = Vec::with_capacity(xs.len());
+        let mut ambigs = Vec::with_capacity(xs.len());
+        let mut first = None;
+        for e in xs {
+            let (v, err, ambig) = self.stops_apart(cx, |cx| match self.mem(cx, e, y) {
+                Ok(v) => Ok(Some(v)),
+                Err(m) if m.starts_with(EVAL_ERROR) => {
+                    first.get_or_insert(m);
+                    Ok(None)
+                }
+                Err(m) => Err(m),
+            })?;
+            match v {
+                Some(v) => {
+                    inside.push(v);
+                    errs.push(err);
+                    ambigs.push(ambig);
+                }
+                None => {
+                    inside.push(C(CV::Bool(false)));
+                    errs.push(C(CV::Bool(true)));
+                    ambigs.push(C(CV::Bool(false)));
+                }
+            }
+        }
+        let mut acc = C(CV::Bool(true));
+        for v in &inside {
+            acc = self.and(cx, acc, v.clone())?;
+        }
+        let any_stop = errs
+            .iter()
+            .chain(&ambigs)
+            .any(|v| !matches!(v, C(CV::Bool(false))));
+        if !any_stop {
+            return Ok(acc);
+        }
+        let mut outside = Vec::with_capacity(xs.len());
+        for i in 0..xs.len() {
+            let stop = self.or(cx, errs[i].clone(), ambigs[i].clone())?;
+            let ok = self.or(cx, inside[i].clone(), stop)?;
+            outside.push(self.not(cx, ok)?);
+        }
+        let (mut raised, mut odd) = (C(CV::Bool(false)), C(CV::Bool(false)));
+        for i in 0..xs.len() {
+            let has_err = !matches!(errs[i], C(CV::Bool(false)));
+            let has_ambig = !matches!(ambigs[i], C(CV::Bool(false)));
+            if !has_err && !has_ambig {
+                continue;
+            }
+            let (mut sure_blocked, mut maybe_blocked) = (C(CV::Bool(false)), C(CV::Bool(false)));
+            for j in 0..xs.len() {
+                if i == j || matches!(outside[j], C(CV::Bool(false))) {
+                    continue;
+                }
+                match self.tlc_lt(cx, &xs[j], &xs[i])? {
+                    Some(lt) => {
+                        let b = self.and(cx, lt, outside[j].clone())?;
+                        sure_blocked = self.or(cx, sure_blocked, b)?;
+                    }
+                    None => {
+                        maybe_blocked = self.or(cx, maybe_blocked, outside[j].clone())?;
+                    }
+                }
+            }
+            let not_sure = self.not(cx, sure_blocked)?;
+            let not_maybe = self.not(cx, maybe_blocked.clone())?;
+            if has_err {
+                let clear = self.and(cx, not_sure.clone(), not_maybe)?;
+                let hit = self.and(cx, errs[i].clone(), clear)?;
+                raised = self.or(cx, raised, hit)?;
+                let amb = self.and(cx, not_sure.clone(), maybe_blocked)?;
+                let hit_odd = self.and(cx, errs[i].clone(), amb)?;
+                odd = self.or(cx, odd, hit_odd)?;
+            }
+            if has_ambig {
+                let hit_ambig = self.and(cx, ambigs[i].clone(), not_sure)?;
+                odd = self.or(cx, odd, hit_ambig)?;
+            }
+        }
+        match &raised {
+            C(CV::Bool(true)) => {
+                return Err(first.unwrap_or_else(|| {
+                    eval_error(format!(
+                        "TLC stops testing the members of a set against {y:?}"
+                    ))
+                }));
+            }
+            C(_) => {}
+            r => {
+                let ok = self.not(cx, r.clone())?;
+                self.check(cx, bv(&ok)?, Kind::Error);
+            }
+        }
+        let no_err = self.not(cx, raised)?;
+        let odd = self.and(cx, odd, no_err)?;
+        if !matches!(odd, C(CV::Bool(false))) {
+            let ok = self.not(cx, odd)?;
+            self.check(
+                cx,
+                bv(&ok)?,
+                overflow(
+                    Why::Value,
+                    "\\subseteq",
+                    "members TLC may test in either order",
+                ),
+            );
+        }
+        Ok(acc)
+    }
+
     /// TLC's stop looking up EXCEPT key `key`, where it is an untyped model value, in a
     /// function whose domain `dom` is a run of consecutive integers built as `how` says. TLC
     /// stops on such a key in a function built on an interval `a..b`, and finds it outside
@@ -741,7 +950,7 @@ impl<'a> Gen<'a> {
         how: IntDomain,
     ) -> R<()> {
         let kind = match how {
-            IntDomain::Listed => return Ok(()),
+            IntDomain::Listed | IntDomain::Record => return Ok(()),
             IntDomain::Interval => Kind::Error,
             IntDomain::Unknown => overflow(
                 Why::Value,

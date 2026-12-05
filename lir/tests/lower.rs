@@ -330,3 +330,35 @@ fn every_safety_model_round_trips_through_the_wire_format() {
     let e = warpspec_lir::wire::from_str(&text, &model("ewd998_n4")).unwrap_err();
     assert_eq!(e, "the lowered model is of other generated Rust");
 }
+
+/// The membership-guards fixture lowers cleanly to LIR, CUDA, and MSL, and the LIR
+/// interpreter matches TLC: initial state `v = 0` passes `invariants_hold` (`0`), while
+/// successor `v = 2` stops with `INV_EVAL_ERROR | 1` (`0x4000_0001`) because TLC sorts
+/// `<<1, 2>>` ahead of `<<2, 1>>`
+#[test]
+fn membership_guards_lower_to_cuda_and_msl_and_interp_matches_tlc() {
+    let src = std::fs::read_to_string(root().join("ptx/fixtures/membership_guards.rs"))
+        .expect("read membership_guards fixture");
+    let m = lower(&src).expect("membership_guards lowers to LIR");
+    let cuda = emit(&m, Dialect::Cuda).expect("membership_guards emits CUDA");
+    let msl = emit(&m, Dialect::Msl).expect("membership_guards emits MSL");
+    assert!(cuda.contains("invariants_hold"), "{cuda}");
+    assert!(msl.contains("invariants_hold"), "{msl}");
+
+    let it = warpspec_lir::interp::Interp::new(&m).expect("interpreter");
+    let eval_inv = |v: u64| -> u64 {
+        let mut args = [warpspec_lir::interp::Value::Array(vec![
+            warpspec_lir::interp::Value::Int(warpspec_lir::ir::Int::U64, i128::from(v)),
+        ])];
+        it.call("invariants_hold", &mut args, None)
+            .expect("invariants_hold")
+            .bits()
+            .expect("u32 code") as u64
+    };
+    assert_eq!(eval_inv(0), 0, "v = 0 passes Inv");
+    assert_eq!(
+        eval_inv(2),
+        (1u64 << 30) | 1,
+        "v = 2 raises TLC invariant evaluation error on Inv"
+    );
+}

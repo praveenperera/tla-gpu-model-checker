@@ -1587,6 +1587,7 @@ impl<'a> Gen<'a> {
         key: &V,
         rest: &[V],
         e: &'a Ast,
+        rest_doms: &[super::IntDomain],
     ) -> R<V> {
         // TLC looks the key up by comparing it with the domain's keys, and stops on one it
         // cannot compare with them; a key that may be of several kinds is taken apart by the
@@ -1652,7 +1653,7 @@ impl<'a> Gen<'a> {
             let hit = self.and(cx, hit, bit)?;
             let old = vals[i].clone();
             // TLC evaluates the replacement only where the key is in the domain
-            vals[i] = self.except_where(cx, env, &hit, old, rest, e)?;
+            vals[i] = self.except_where(cx, env, &hit, old, rest, e, rest_doms)?;
         }
         Ok(V::Map { keys, dom, vals })
     }
@@ -2087,16 +2088,16 @@ impl<'a> Gen<'a> {
                 }
                 acc
             }
-            // TLC tests the parts in the order the spec writes them, which a constant union
-            // does not keep, and stops at the first that holds the map
+            // TLC tests the parts in order up to the first that holds the map
             Sym::Cup(ss) => {
-                let parts = ss
-                    .iter()
-                    .map(|s| (s.clone(), V::C(CV::Bool(true))))
-                    .collect();
-                self.search_unordered(cx, false, parts, |cx, s, _| {
-                    self.mem(cx, x, &V::C(s.clone()))
-                })?
+                let mut acc = V::C(CV::Bool(false));
+                for s in ss {
+                    let reached = self.not(cx, acc.clone())?;
+                    let inside =
+                        self.test_reached(cx, &reached, |cx| self.mem(cx, x, &V::C(s.clone())))?;
+                    acc = self.or(cx, acc, inside)?;
+                }
+                acc
             }
             // and tests `b` only where `a` holds it
             Sym::Diff(a, b) => {

@@ -617,3 +617,236 @@ fn except_sees_domains_through_definitions() {
         )],
     );
 }
+
+/// TLC normalizes the left side of `\subseteq` and `SUBSET` before testing any element,
+/// stopping on incomparable elements (exit 75) even when an element is outside the right
+/// side, and tests elements in normalized order rather than literal order. A literal set of
+/// sets `{{}, {<<0, TRUE>>}}` is compared by set equality rather than as `SUBSET`
+#[test]
+fn subset_and_powerset_follow_tlc_order_and_sort() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    stops_everywhere(
+        dir.path(),
+        &[
+            (
+                "RuntimeSubsetOrder",
+                "",
+                "v = 1",
+                r"~({<<v, 1>>, <<0, 2>>} \subseteq {<<0, TRUE>>})",
+                "1",
+            ),
+            (
+                "RuntimeSubsetOrderRev",
+                "",
+                "v = 1",
+                r"~({<<0, 2>>, <<v, 1>>} \subseteq {<<0, TRUE>>})",
+                "1",
+            ),
+            (
+                "RuntimePowerOrder",
+                "",
+                "v = 1",
+                r"~({<<v, 1>>, <<0, 2>>} \in SUBSET {<<0, TRUE>>})",
+                "1",
+            ),
+            (
+                "ConstPowerOrder",
+                "",
+                "v = 1",
+                r"v = 1 /\ ~({<<1, 1>>, <<0, 2>>} \in SUBSET {<<0, TRUE>>})",
+                "1",
+            ),
+            (
+                "ConstPowerUnsorted",
+                "",
+                "v = 1",
+                r#"v = 1 /\ ~({100, "a"} \in SUBSET (0..15))"#,
+                "1",
+            ),
+            (
+                "RuntimePowerUnsorted",
+                "",
+                "v = 100",
+                r#"~({v, "a"} \in SUBSET (0..15))"#,
+                "100",
+            ),
+            (
+                "BitsetPowerUnsorted",
+                "",
+                r#"v \in {{100}, {100, "a"}}"#,
+                r"~(v \in SUBSET (0..15))",
+                r#"{100, "a"}"#,
+            ),
+        ],
+    );
+    passes_everywhere(
+        dir.path(),
+        &[
+            (
+                "RuntimeSubsetOrderBefore",
+                "",
+                "v = 0",
+                r"~({<<v, 1>>, <<1, 2>>} \subseteq {<<1, TRUE>>})",
+                (1, 2, 1),
+            ),
+            (
+                "RuntimePowerOrderBefore",
+                "",
+                "v = 0",
+                r"~({<<v, 1>>, <<1, 2>>} \in SUBSET {<<1, TRUE>>})",
+                (1, 2, 1),
+            ),
+            (
+                "LiteralSetOfSets",
+                "",
+                "v = 1",
+                r"~({<<v, 1>>, <<0, 2>>} \in {{}, {<<0, TRUE>>}})",
+                (1, 2, 1),
+            ),
+        ],
+    );
+}
+
+/// TLC represents `[i \in {1} |-> 2]`, `[i \in {1, 2} |-> 2]`, `[i \in {"a"} |-> 2]`, and
+/// `[i \in {} |-> 2]` as listed-domain `FcnRcdValue`s where an untyped model key `M` is
+/// simply outside the domain (exit 0), whereas tuples (including `<<>>`), records, and
+/// interval-domain functions (including nested empty intervals `1..0`) stop with exit 75
+#[test]
+fn except_listed_domains_and_nested_intervals() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    passes_everywhere(
+        dir.path(),
+        &[
+            (
+                "ExceptListedOne",
+                "F == [i \\in {1} |-> 2]",
+                "v = 1",
+                r"[F EXCEPT ![M] = 3] = F /\ v = 1",
+                (1, 2, 1),
+            ),
+            (
+                "ExceptListedMany",
+                "F == [i \\in {1, 2} |-> 2]",
+                "v = 1",
+                r"[F EXCEPT ![M] = 3] = F /\ v = 1",
+                (1, 2, 1),
+            ),
+            (
+                "ExceptListedStr",
+                r#"F == [i \in {"a"} |-> 2]"#,
+                "v = 1",
+                r"[F EXCEPT ![M] = 3] = F /\ v = 1",
+                (1, 2, 1),
+            ),
+            (
+                "ExceptNestedListed",
+                "F == [j \\in {0} |-> [i \\in {1, 2} |-> 2]]",
+                "v = 1",
+                r"[F EXCEPT ![0][M] = 3] = F /\ v = 1",
+                (1, 2, 1),
+            ),
+            (
+                "ExceptEmptySet",
+                "F == [i \\in {} |-> 2]",
+                "v = 1",
+                r"[F EXCEPT ![M] = 3] = F /\ v = 1",
+                (1, 2, 1),
+            ),
+        ],
+    );
+    stops_everywhere(
+        dir.path(),
+        &[
+            (
+                "ExceptNestedInterval",
+                "F == [j \\in {0} |-> [i \\in 1..0 |-> 2]]",
+                "v = 1",
+                r"[F EXCEPT ![0][M] = 3] = F /\ v = 1",
+                "1",
+            ),
+            (
+                "ExceptTwoStepInterval",
+                "F == [j \\in {0} |-> [i \\in {} |-> 2]]",
+                "v = 1",
+                r"[[F EXCEPT ![0] = [i \in 1..0 |-> 2]] EXCEPT ![0][M] = 3] = [F EXCEPT ![0] = [i \in 1..0 |-> 2]] /\ v = 1",
+                "1",
+            ),
+            (
+                "ExceptEmptyTuple",
+                "",
+                "v = 1",
+                r"[<<>> EXCEPT ![M] = 3] = <<>> /\ v = 1",
+                "1",
+            ),
+            (
+                "ExceptRecordModel",
+                "",
+                "v = 1",
+                r"[[a |-> 2] EXCEPT ![M] = 3] = [a |-> 2] /\ v = 1",
+                "1",
+            ),
+            (
+                "ExceptListedStrInt",
+                r#"F == [i \in {"a"} |-> 2]"#,
+                "v = 1",
+                r"[F EXCEPT ![1] = 3] = F /\ v = 1",
+                "1",
+            ),
+        ],
+    );
+}
+
+/// TLC's `OPCODE_cup` puts a reducible set (`{1}`) ahead of an infinite set (`STRING`), so
+/// `1 \in (STRING \cup {1})` passes (exit 0), while two non-reducible sets keep left-to-right
+/// order, so `1 \in (STRING \cup Nat)` stops on `STRING` (exit 75) and `1 \in (Nat \cup
+/// STRING)` passes (exit 0)
+#[test]
+fn union_with_infinite_set_preserves_tlc_order() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    stops_everywhere(
+        dir.path(),
+        &[
+            ("UnionInfA", "", "v = 1", r"v \in (STRING \cup Nat)", "1"),
+            (
+                "UnionNestedInf",
+                "",
+                "v = 1",
+                r"v \in (STRING \cup (Nat \cup {1}))",
+                "1",
+            ),
+        ],
+    );
+    passes_everywhere(
+        dir.path(),
+        &[
+            (
+                "UnionInfB",
+                "",
+                "v = 1",
+                r"v \in (Nat \cup STRING)",
+                (1, 2, 1),
+            ),
+            (
+                "UnionBad",
+                "",
+                "v = 1",
+                r"v \in (STRING \cup {1})",
+                (1, 2, 1),
+            ),
+            (
+                "UnionGood",
+                "",
+                "v = 1",
+                r"v \in ({1} \cup STRING)",
+                (1, 2, 1),
+            ),
+            (
+                "UnionNestedReducible",
+                "",
+                "v = 1",
+                r"v \in ((STRING \cup Nat) \cup {1})",
+                (1, 2, 1),
+            ),
+        ],
+    );
+}
