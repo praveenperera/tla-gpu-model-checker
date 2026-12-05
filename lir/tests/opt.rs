@@ -5,6 +5,7 @@
 //! dead code) gives the same results on every argument while the rewrite visibly happens
 
 use std::collections::{HashSet, VecDeque};
+use std::fmt::Write as _;
 use std::path::Path;
 
 use warpspec_lir::interp::{self, Interp, Value};
@@ -784,4 +785,79 @@ fn masked_tests_keep_the_meaning() {
         "{}",
         text("guarded")
     );
+}
+
+/// `probe` with `f0` the `&` of two Booleans and each `f{i}` the `&` of `f{i-1}` with itself,
+/// and `fields` likewise over two tests of one word, then a third: chains whose paths through
+/// their locals double at each one
+fn shared_chains(depth: usize) -> String {
+    let mut src = String::from(
+        r#"
+pub const W: usize = 1;
+pub const CHECK_DEADLOCK: bool = false;
+pub const INIT_GENERATED: u64 = 0;
+pub const INV_EVAL_ERROR: u32 = 1 << 30;
+pub const INV_OVERFLOW: u32 = 1 << 29;
+pub type State = [u64; W];
+pub trait Sink {
+    fn generated(&mut self);
+    fn emit(&mut self, s: &State);
+    fn overflow(&mut self);
+}
+pub fn successors<S: Sink>(s: &State, sink: &mut S) -> u32 {
+    0
+}
+pub fn invariants_hold(s: &State) -> u32 {
+    0
+}
+pub fn fingerprint(s: &State) -> u64 {
+    s[0]
+}
+"#,
+    );
+    for (name, params, first, last) in [
+        ("probe", "a: bool, b: bool", "a & b", ""),
+        (
+            "fields",
+            "s: &State",
+            "(((s[0] >> 4) & 3) == 1) & (((s[0] >> 8) & 3) == 2)",
+            " & (((s[0] >> 12) & 1) == 1)",
+        ),
+    ] {
+        writeln!(src, "pub fn {name}({params}) -> bool {{\n    let f0: bool = {first};").unwrap();
+        for x in 1..=depth {
+            writeln!(src, "    let f{x}: bool = f{} & f{};", x - 1, x - 1).unwrap();
+        }
+        writeln!(src, "    f{depth}{last}\n}}").unwrap();
+    }
+    src
+}
+
+#[test]
+fn shared_chains_optimize_in_linear_time() {
+    let m = warpspec_lir::lower(&shared_chains(26)).expect("the chains lower");
+    let started = std::time::Instant::now();
+    let o = optimize(&m);
+    let took = started.elapsed();
+    // 2^26 paths through the locals: flattening each path took minutes and gigabytes
+    assert!(took < std::time::Duration::from_secs(1), "optimizing took {took:?}");
+    let (a, b) = (Interp::new(&m).unwrap(), Interp::new(&o).unwrap());
+    for (x, y) in [(true, true), (true, false), (false, true), (false, false)] {
+        let args = || vec![Value::Bool(x), Value::Bool(y)];
+        let want = a.call("probe", &mut args(), None);
+        assert_eq!(want, Ok(Value::Bool(x && y)), "probe({x}, {y})");
+        assert_eq!(b.call("probe", &mut args(), None), want, "probe({x}, {y})");
+    }
+    let mut held = 0;
+    for w in 0..1u64 << 13 {
+        let want = a.call("fields", &mut vec![state(&[w])], None);
+        let holds = (w >> 4) & 3 == 1 && (w >> 8) & 3 == 2 && (w >> 12) & 1 == 1;
+        assert_eq!(want, Ok(Value::Bool(holds)), "fields({w:#x})");
+        assert_eq!(b.call("fields", &mut vec![state(&[w])], None), want, "fields({w:#x})");
+        held += usize::from(holds);
+    }
+    assert_eq!(held, 256);
+    // the three tests of the word still join into one through the shared locals
+    let f = format!("{:?}", o.func("fields").expect("fields").body);
+    assert_eq!(f.matches("Shr").count(), 0, "{f}");
 }

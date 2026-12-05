@@ -29,6 +29,11 @@ use crate::ir::{BinOp, Block, Expr, ExprKind, Func, Int, Pass, Stmt, Ty, UnOp};
 /// without bound
 const MAX_DEPTH: u32 = 32;
 
+/// The most operands, and locals flattened, a chain is followed through, so a chain whose
+/// locals share subchains cannot make the pass slower than the code it reads; a longer chain
+/// is left as it is
+const MAX_LEAVES: usize = 256;
+
 /// A word a test reads, and the key that orders and compares it
 #[derive(Clone)]
 struct Word {
@@ -303,7 +308,9 @@ impl Cx {
     /// its operands can, so that evaluating all of them is unseen too
     fn chain(&self, op: BinOp, e: &Expr) -> Option<Expr> {
         let mut leaves = Vec::new();
-        self.leaves(op, e, 0, &mut leaves);
+        if !self.leaves(op, e, 0, &mut Vec::new(), &mut leaves) {
+            return None;
+        }
         if matches!(op, BinOp::And | BinOp::Or) && !leaves.iter().all(super::droppable) {
             return None;
         }
@@ -345,13 +352,25 @@ impl Cx {
     }
 
     /// The operands of the chain of `op` at `e`, in order, through the locals that hold such
-    /// chains of tests and locals only, which read the same values where `e` is
-    fn leaves(&self, op: BinOp, e: &Expr, depth: u32, out: &mut Vec<Expr>) {
+    /// chains of tests and locals only, which read the same values where `e` is. `seen` holds
+    /// the locals already flattened into `out`: their operands are there, and as each is pure
+    /// and `op` is idempotent on Booleans, a second copy adds nothing, so a chain whose locals
+    /// share subchains costs its distinct operands, not its paths. False when the chain has
+    /// more than [`MAX_LEAVES`] operands or flattened locals
+    fn leaves(
+        &self,
+        op: BinOp,
+        e: &Expr,
+        depth: u32,
+        seen: &mut Vec<u32>,
+        out: &mut Vec<Expr>,
+    ) -> bool {
         match &e.kind {
             ExprKind::Binary(o, a, b) if *o == op && e.ty == Ty::Bool => {
-                self.leaves(op, a, depth, out);
-                self.leaves(op, b, depth, out);
+                return self.leaves(op, a, depth, seen, out)
+                    && self.leaves(op, b, depth, seen, out);
             }
+            ExprKind::Local(l) if seen.contains(&l.0) => return true,
             ExprKind::Local(l) if depth < MAX_DEPTH => {
                 if let Some(
                     def @ Expr {
@@ -361,8 +380,11 @@ impl Cx {
                 ) = self.defs.get(&l.0)
                     && *o == op
                 {
+                    let mark = seen.len();
                     let mut inner = Vec::new();
-                    self.leaves(op, def, depth + 1, &mut inner);
+                    if !self.leaves(op, def, depth + 1, seen, &mut inner) {
+                        return false;
+                    }
                     // a stable local holds where `e` is what it held where the chain read it
                     let copyable = |x: &Expr| match x.kind {
                         ExprKind::Local(m) => {
@@ -372,14 +394,18 @@ impl Cx {
                         _ => self.as_test(x).is_some(),
                     };
                     if inner.iter().all(copyable) {
+                        seen.push(l.0);
                         out.extend(inner);
-                        return;
+                        return out.len() <= MAX_LEAVES && seen.len() <= MAX_LEAVES;
                     }
+                    // the local stays whole, so the operands under it are not in `out`
+                    seen.truncate(mark);
                 }
-                out.push(e.clone());
             }
-            _ => out.push(e.clone()),
+            _ => {}
         }
+        out.push(e.clone());
+        out.len() <= MAX_LEAVES
     }
 
     /// `a == b` (`eq`) or `a != b` as a masked test

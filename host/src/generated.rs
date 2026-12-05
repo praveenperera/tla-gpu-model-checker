@@ -595,6 +595,22 @@ pub(crate) const RUNTIME_OPERATORS: &str = "the model calls TLC's TLCGet, TLCSet
 /// Why a search that checks out of TLC's order refuses a model that writes registers
 pub(crate) const WRITES_REGISTERS: &str = "the model writes TLC's registers with TLCSet, so each successor's CONSTRAINT and invariants must be checked as Next generates it";
 
+/// Why an auto-sized search on one worker stops at its budget for a model that prints
+const PRINTS_IN_ORDER: &str = "the model prints with Print or PrintT on one worker, so each successor's CONSTRAINT and invariants must be checked as Next generates it for its prints and first failure to be TLC's";
+
+/// Why a search on `threads` workers must check each successor as Next generates it, in TLC's
+/// order, so it cannot move to the compact set and spill, which check a chunk's successors
+/// once its states are expanded: a model that writes registers, or one that prints on one
+/// worker, whose prints and first failure are then TLC's. With more workers TLC's own prints
+/// and first failure follow no fixed order
+fn in_order<P: Spec>(threads: usize) -> Option<&'static str> {
+    match P::meta().runtime? {
+        r if r.one_worker => Some(WRITES_REGISTERS),
+        _ if threads == 1 => Some(PRINTS_IN_ORDER),
+        _ => None,
+    }
+}
+
 /// Readies the checker's runtime (`crate::rt`) for a model that calls it, before its search:
 /// replays what the ASSUMEs set and Init printed and set, printing nothing again when the
 /// search resumes from a checkpoint, and gives the workers the search runs on, one when the model writes TLC's
@@ -1733,6 +1749,9 @@ struct Room {
     /// Bytes of the level being expanded and of the next level so far, which stay in memory
     frontier: u64,
     st_bytes: u64,
+    /// Why the search keeps TLC's order ([`in_order`]), so a successor that finds no room
+    /// within the budget stops it rather than wait to be checked after later states
+    order: Option<&'static str>,
 }
 
 /// What a sink does with a successor its table has no room for
@@ -1745,9 +1764,9 @@ enum OnFull {
     Wait,
     /// Doubles the table here, within `room`'s budget, so its CONSTRAINT and invariants run as
     /// Next generates it, as TLC runs them: for a model with runtime operators (whose prints
-    /// and registers follow that order) alone on its worker. Past the budget, a model that
-    /// writes registers stops, and one that only prints waits as [`OnFull::Wait`] does
-    Grow { room: Room, writes_registers: bool },
+    /// and registers follow that order) alone on its worker. Past the budget, a search that
+    /// keeps TLC's order (`room.order`) stops, and any other waits as [`OnFull::Wait`] does
+    Grow(Room),
 }
 
 struct CpuSink<'a, P: Spec> {
@@ -1785,7 +1804,7 @@ impl<'a, P: Spec> CpuSink<'a, P> {
             // checked at the level's end, after every later state's prints and TLCSets, where TLC
             // checks it as Next generates it; a model that writes registers runs on one worker,
             // and one that only prints does with --threads 1, so its sink grows the table instead
-            (Some(room), Some(rt)) if solo => OnFull::Grow { room, writes_registers: rt.one_worker },
+            (Some(room), Some(_)) if solo => OnFull::Grow(room),
             (Some(_), _) => OnFull::Wait,
         };
         let probes = if matches!(on_full, OnFull::Stop) { MAX_PROBE } else { AUTO_PROBES };
@@ -1814,11 +1833,11 @@ impl<'a, P: Spec> CpuSink<'a, P> {
                     self.next.push(*s);
                 }
                 _ => match self.on_full {
-                    OnFull::Grow { room, writes_registers } => match self.grow(room) {
+                    OnFull::Grow(room) => match self.grow(room) {
                         Ok(()) => continue,
-                        // the search moves to the compact set and the spill tier at the level's
-                        // end, which run no register writes in TLC's order but print in theirs
-                        Err(_) if !writes_registers => {
+                        // the successor waits, and the search may move to the compact set and the
+                        // spill tier at the level's end, as its order is no promise
+                        Err(_) if room.order.is_none() => {
                             self.on_full = OnFull::Wait;
                             self.pending.push(*s);
                         }
@@ -2392,8 +2411,8 @@ pub(crate) fn cpu_bfs_of<P: Spec>(inline: bool, threads: usize, sizing: &Sizing,
                         bail!("{why} the {} memory budget at depth {} with {held} states, and a run under the cfg's VIEW cannot move to the compact set and spill; raise --auto-ram, or set a fixed table with --slots", human_bytes(a.ram), tot.depth);
                     }
 
-                    if writes_registers::<P>() {
-                        bail!("checker error: {why} the {} memory budget at depth {} with {held} states; {WRITES_REGISTERS}, which the compact set and spilling do not, so the search stops here", human_bytes(a.ram), tot.depth);
+                    if let Some(order) = in_order::<P>(threads) {
+                        bail!("checker error: {why} the {} memory budget at depth {} with {held} states; {order}, which the compact set and spilling do not, so the search stops here", human_bytes(a.ram), tot.depth);
                     }
                     eprintln!("{why} the {} memory budget at depth {} with {held} states; moving to the compact set and spilling to {}", human_bytes(a.ram), tot.depth, a.dir.display());
                     let at = chunks.get(from).copied().unwrap_or((cur.len(), 0));
@@ -2414,7 +2433,7 @@ pub(crate) fn cpu_bfs_of<P: Spec>(inline: bool, threads: usize, sizing: &Sizing,
                     let cap = table.0.len() as u64;
                     eprintln!("fingerprint table grown to {} slots ({}) at depth {} with {held} states", pow2(cap), human_bytes(cap * 8), tot.depth);
                     // the states that found no room go in now, as if their inserts had waited
-                    let room = Room { ram: a.ram, frontier: (width + part.added) * st_bytes, st_bytes };
+                    let room = Room { ram: a.ram, frontier: (width + part.added) * st_bytes, st_bytes, order: in_order::<P>(threads) };
                     let mut sink = CpuSink::<P>::new(&table, Some(room), true);
                     for s in std::mem::take(&mut part.pending) {
                         sink.admit(&s);
@@ -2432,7 +2451,7 @@ pub(crate) fn cpu_bfs_of<P: Spec>(inline: bool, threads: usize, sizing: &Sizing,
             }
 
             let level = Level { segs: &cur, chunks: &chunks };
-            let room = auto.map(|a| Room { ram: a.ram, frontier: (width + part.added + part.pending.len() as u64) * st_bytes, st_bytes });
+            let room = auto.map(|a| Room { ram: a.ram, frontier: (width + part.added + part.pending.len() as u64) * st_bytes, st_bytes, order: in_order::<P>(threads) });
             let (sinks, at) = if seed {
                 // Init's states go in on one thread, in the order Init lists them, so under a
                 // SYMMETRY the member of an orbit the search keeps is the one TLC keeps, the first
@@ -2456,8 +2475,8 @@ pub(crate) fn cpu_bfs_of<P: Spec>(inline: bool, threads: usize, sizing: &Sizing,
                 no_room = no_room.or(s.no_room);
                 part.take(s);
             }
-            if let (Some(why), Some(a)) = (no_room, auto) {
-                bail!("checker error: {why} the {} memory budget at depth {} with {} states; {WRITES_REGISTERS}, which the compact set and spilling do not, so the search stops here", human_bytes(a.ram), tot.depth, tot.distinct + part.added);
+            if let (Some(why), Some(a), Some(order)) = (no_room, auto, in_order::<P>(threads)) {
+                bail!("checker error: {why} the {} memory budget at depth {} with {} states; {order}, which the compact set and spilling do not, so the search stops here", human_bytes(a.ram), tot.depth, tot.distinct + part.added);
             }
             // a sink that grew the table mid-level ran alone, so its table holds every key
             if let Some(t) = grown {
