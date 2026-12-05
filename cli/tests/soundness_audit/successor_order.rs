@@ -3,7 +3,9 @@
 //! once walked the whole domain for each branch in turn, where TLC tries every branch at a
 //! member before the next member, and an `ENABLED` over `SUBSET` searched the subsets in
 //! numeric order, where TLC searches the smallest first; a body that forks now unrolls, and a
-//! witness search over a powerset unrolls in TLC's order
+//! witness search over a powerset unrolls in TLC's order. An action-level `\A` over a runtime
+//! domain walked its members in value order, where TLC takes the first, then the rest last
+//! first; it now forks on the first member wherever two members may each fork
 
 use serde_json::{Value, json};
 
@@ -122,4 +124,88 @@ fn a_powerset_witness_search_tries_smaller_subsets_first() {
         assert_eq!(code, Some(0), "{backend}: {v}");
         assert_eq!(counts(&v), (2, 3, 2), "{backend}: {v}");
     }
+}
+
+/// The `(x, y)` of each state of the safety trace in `v`
+fn xy_trace(v: &Value) -> Vec<(Value, Value)> {
+    v["trace"]
+        .as_array()
+        .unwrap_or_else(|| panic!("a trace: {v}"))
+        .iter()
+        .map(|s| (s["vars"]["x"].clone(), s["vars"]["y"].clone()))
+        .collect()
+}
+
+/// TLC walks `\A i \in 1..n` over a runtime `n` as member 1, then the rest last first (3, 2),
+/// so member 3's `y'` forks outside member 2's `x'` and `(x, y) = (1, 0)` comes before
+/// `(0, 1)`. BadSum fails at `(1, 0)` (results/tlc/regress/view_forall_order_trace-w1.log);
+/// under the VIEW, `(1, 0)` stands for the view `<<1, 1>>`, so its stutter violates P: 8
+/// states generated, 4 distinct, depth 2 (results/tlc/regress/view_forall_order-w1.log).
+/// TLC gives both under `-fp 0` and `-fp 34`. Value order kept `(0, 1)` there and passed P
+#[test]
+fn a_runtime_forall_forks_in_tlcs_member_order() {
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let spill = dir.path().join("spill");
+    let spill = spill.to_str().expect("a UTF-8 path");
+    let modes: &[&[&str]] = &[
+        &[],
+        &["--compact", "16"],
+        &["--compact", "16", "--spill", spill, "--spill-ram", "256"],
+    ];
+    for backend in BACKENDS {
+        for &mode in modes {
+            let at = format!("ViewForallOrderTrace {backend} {mode:?}");
+            let (code, v) = check_with("ViewForallOrder", "ViewForallOrderTrace", backend, mode);
+            assert_eq!(code, Some(12), "{at}: {v}");
+            assert_eq!(v["violation"]["property"], "BadSum", "{at}: {v}");
+            assert_eq!(
+                xy_trace(&v),
+                [(json!(0), json!(0)), (json!(1), json!(0))],
+                "{at}: {v}"
+            );
+        }
+    }
+    // only rustc checks a VIEW, and liveness spills its graph rather than the search
+    let modes: &[&[&str]] = &[&[], &["--spill", spill, "--spill-ram", "256"]];
+    for &mode in modes {
+        let at = format!("ViewForallOrder rustc {mode:?}");
+        let (code, v) = check_with("ViewForallOrder", "ViewForallOrder", "rustc", mode);
+        assert_eq!(code, Some(13), "{at}: {v}");
+        assert_eq!(v["violation"]["property"], "P", "{at}: {v}");
+        assert_eq!(counts(&v), (4, 8, 2), "{at}: {v}");
+        let lasso = &v["lasso_trace"];
+        let states: Vec<(Value, Value, Value)> = ["stem", "cycle"]
+            .iter()
+            .flat_map(|k| {
+                lasso[k]
+                    .as_array()
+                    .unwrap_or_else(|| panic!("a lasso trace: {v}"))
+                    .clone()
+            })
+            .map(|s| {
+                (
+                    s["action"].clone(),
+                    s["vars"]["x"].clone(),
+                    s["vars"]["y"].clone(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            states,
+            [
+                (json!("Initial predicate"), json!(0), json!(0)),
+                (json!("Step"), json!(1), json!(0)),
+            ],
+            "{at}: {v}"
+        );
+        assert_eq!(lasso["back_to"]["action"], "Stuttering", "{at}: {v}");
+    }
+    let (code, v) = check("ViewForallOrder", "ViewForallOrder", "jit");
+    assert_eq!(code, Some(1), "{v}");
+    assert!(
+        v["error"]["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("VIEW")),
+        "{v}"
+    );
 }

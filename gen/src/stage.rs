@@ -25,9 +25,11 @@ mod map;
 mod rec;
 mod words;
 use map::holds_map;
+use temp::Temp;
 mod fold;
 mod rtfun;
 mod sparse;
+pub mod temp;
 pub use sparse::SparseHelpers;
 pub use words::Word;
 pub use words::{
@@ -231,8 +233,8 @@ impl Kind {
 /// binding
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Stmt {
-    /// Bound identifier (`v0`, `v1`, ...)
-    pub name: String,
+    /// The temp it binds
+    pub name: Temp,
     /// Rust type annotation
     pub ty: String,
     /// Right-hand expression, without a trailing semicolon
@@ -243,7 +245,7 @@ pub struct Stmt {
 
 impl Stmt {
     /// A pure staging temp binding eligible for reuse in an emitted block
-    pub fn pure(name: String, ty: String, expr: String) -> Self {
+    pub fn pure(name: Temp, ty: String, expr: String) -> Self {
         Self {
             name,
             ty,
@@ -253,7 +255,7 @@ impl Stmt {
     }
 
     /// A one-shot temp binding (runtime effect, witness/recursive loop) kept as emitted
-    pub fn impure(name: String, ty: String, expr: String) -> Self {
+    pub fn impure(name: Temp, ty: String, expr: String) -> Self {
         Self {
             name,
             ty,
@@ -264,7 +266,7 @@ impl Stmt {
 
     /// Approximate rendered byte length for code-size heuristics
     pub fn rendered_len(&self) -> usize {
-        self.name.len() + self.ty.len() + self.expr.len() + 9
+        self.name.to_string().len() + self.ty.len() + self.expr.len() + 9
     }
 
     /// Renders `stmts` separated by spaces for inline block bodies
@@ -2774,9 +2776,8 @@ impl<'a> Gen<'a> {
         }
         let n = self.tmp.get();
         self.tmp.set(n + 1);
-        let name = format!("v{n}");
-        cx.stmts
-            .push(Stmt::pure(name.clone(), ty.to_string(), expr));
+        let name = Temp(n).to_string();
+        cx.stmts.push(Stmt::pure(Temp(n), ty.to_string(), expr));
         cx.cse.insert(key, name.clone());
         name
     }
@@ -14004,7 +14005,7 @@ impl<'a> Gen<'a> {
             return Ok(set);
         };
         if (ahi - alo + 1).saturating_mul(bhi - blo + 1) <= MAX_SPLIT as i64
-            && ws.iter().all(|(c, may)| c.starts_with('v') || *may == 0)
+            && ws.iter().all(|(c, may)| temp::is_temp(c) || *may == 0)
         {
             let mut space = Vec::new();
             for lo in alo..=ahi {

@@ -6,6 +6,7 @@
 //! and `fingerprint`. Constants are baked in, so `Params` is empty, and Init is a table
 
 use crate::cv::{CV, Sym, Univ};
+use crate::stage::temp::{self, Temp};
 use crate::stage::{Kind, SparseHelpers, Stmt, V};
 use crate::text;
 use crate::ty::{Lay, Pos, Ty};
@@ -14,41 +15,23 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt::Write;
 use std::rc::Rc;
 
-/// Temp references (`v` followed by ASCII digits) appearing in `s`
-fn temps(s: &str) -> Vec<String> {
-    let b = s.as_bytes();
-    let mut out = Vec::new();
-    let mut i = 0;
-    while i < b.len() {
-        if b[i] == b'v' && (i == 0 || !(b[i - 1].is_ascii_alphanumeric() || b[i - 1] == b'_')) {
-            let mut j = i + 1;
-            while j < b.len() && b[j].is_ascii_digit() {
-                j += 1;
-            }
-            if j > i + 1 && (j == b.len() || !(b[j].is_ascii_alphanumeric() || b[j] == b'_')) {
-                out.push(s[i..j].to_string());
-            }
-            i = j;
-        } else {
-            i += 1;
-        }
-    }
-    out
-}
-
-/// The statements of `stmts` that `roots` depend on, in order
+/// The statements of `stmts` that `roots` depend on, in order: those whose temps the roots
+/// read, and those the read statements' own expressions read, by the temps staged into them
 pub fn needed(stmts: &[Stmt], roots: &[&str]) -> Vec<Stmt> {
-    let mut def: HashMap<&str, usize> = HashMap::new();
+    let mut def: HashMap<Temp, usize> = HashMap::new();
     for (i, s) in stmts.iter().enumerate() {
-        def.entry(s.name.as_str()).or_insert(i);
+        def.entry(s.name).or_insert(i);
     }
     let mut want: HashSet<usize> = HashSet::new();
-    let mut stack: Vec<String> = roots.iter().flat_map(|r| temps(r)).collect();
+    let mut stack: Vec<Temp> = roots
+        .iter()
+        .flat_map(|r| temp::refs(r).map(|(_, t)| t))
+        .collect();
     while let Some(t) = stack.pop() {
-        if let Some(&i) = def.get(t.as_str())
+        if let Some(&i) = def.get(&t)
             && want.insert(i)
         {
-            stack.extend(temps(&stmts[i].expr));
+            stack.extend(temp::refs(&stmts[i].expr).map(|(_, t)| t));
         }
     }
     let mut idx: Vec<usize> = want.into_iter().collect();
@@ -68,16 +51,16 @@ const ENABLED_LETS: usize = 512;
 #[derive(Clone, Default)]
 pub struct Block {
     /// each dropped temp, and the temp that holds its value
-    ren: HashMap<String, String>,
-    defined: HashSet<String>,
+    ren: HashMap<Temp, Temp>,
+    defined: HashSet<Temp>,
     /// each `(type, value)` written, and its temp
-    values: HashMap<(String, String), String>,
+    values: HashMap<(String, String), Temp>,
 }
 
 impl Block {
     /// `stmt` with the dropped temps it reads renamed, or None where it is not written
     pub fn push(&mut self, stmt: &Stmt) -> Option<String> {
-        if !self.defined.insert(stmt.name.clone()) {
+        if !self.defined.insert(stmt.name) {
             return None;
         }
         let expr = self.rename(&stmt.expr);
@@ -87,13 +70,13 @@ impl Block {
         }
         let key = (stmt.ty.clone(), expr);
         match self.values.get(&key) {
-            Some(t) => {
-                self.ren.insert(stmt.name.clone(), t.clone());
+            Some(&t) => {
+                self.ren.insert(stmt.name, t);
                 None
             }
             None => {
                 let rendered = format!("let {}: {} = {};", stmt.name, key.0, key.1);
-                self.values.insert(key, stmt.name.clone());
+                self.values.insert(key, stmt.name);
                 Some(rendered)
             }
         }
@@ -104,40 +87,16 @@ impl Block {
         if self.ren.is_empty() {
             return code.to_string();
         }
-        let b = code.as_bytes();
-        let mut out = String::with_capacity(code.len());
-        let mut i = 0;
-        while i < b.len() {
-            let starts =
-                b[i] == b'v' && (i == 0 || !(b[i - 1].is_ascii_alphanumeric() || b[i - 1] == b'_'));
-            if starts {
-                let mut j = i + 1;
-                while j < b.len() && b[j].is_ascii_digit() {
-                    j += 1;
-                }
-                if j > i + 1 && (j == b.len() || !(b[j].is_ascii_alphanumeric() || b[j] == b'_')) {
-                    out.push_str(
-                        self.ren
-                            .get(&code[i..j])
-                            .map_or(&code[i..j], String::as_str),
-                    );
-                    i = j;
-                    continue;
-                }
-            }
-            let c = code[i..].chars().next().unwrap();
-            out.push(c);
-            i += c.len_utf8();
-        }
-        out
+        temp::rename(code, |t| self.ren.get(&t).copied())
     }
 }
 
 /// Whether `root`, through the statements it depends on, reads temp `t`
 pub fn reads(stmts: &[Stmt], root: &str, t: &str) -> bool {
-    root.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
-        .any(|w| w == t)
-        || needed(stmts, &[root]).iter().any(|s| s.name == t)
+    let Some(t) = Temp::of(t) else {
+        return false;
+    };
+    temp::refs(root).any(|(_, r)| r == t) || needed(stmts, &[root]).iter().any(|s| s.name == t)
 }
 
 fn conj(xs: &[String]) -> String {
@@ -777,7 +736,8 @@ pub fn init_runs(states: &[Vec<u64>]) -> Vec<(&[u64], Vec<u64>, u64)> {
 /// The generated Rust file of model `m`, which defines the helpers on wide sequences its
 /// staging and this emission call
 pub fn file(m: &Model, r: &Report) -> String {
-    crate::stage::emitting_word_helpers(&m.word_helpers, || file_in(m, r))
+    let staged = crate::stage::emitting_word_helpers(&m.word_helpers, || file_in(m, r));
+    temp::spell(&staged)
 }
 
 fn file_in(m: &Model, r: &Report) -> String {
@@ -1206,14 +1166,14 @@ pub fn invariants_hold(s: &State, p: &Params) -> u32 {
     }
     // with the runtime's effects, each invariant's code runs only once those before it hold,
     // as TLC stops at the first that fails
-    let mut emitted: HashSet<String> = HashSet::new();
+    let mut emitted: HashSet<Temp> = HashSet::new();
     // a failed check leaves the invariant's value meaningless, so it is reported first
     for (k, i) in inv.each.iter().enumerate() {
         if let Some(r) = &m.rt {
             let mut roots = roots_of(i);
             roots.extend(r.invariants[k].iter().map(String::as_str));
             for s in needed(&inv.stmts, &roots) {
-                if emitted.insert(s.name.clone()) {
+                if emitted.insert(s.name) {
                     writeln!(o, "    {s}").unwrap();
                 }
             }
@@ -2863,42 +2823,60 @@ pub mod trace {
 mod tests {
     use super::{Block, needed, reads};
     use crate::stage::Stmt;
+    use crate::stage::temp::{Temp, spell};
+    use crate::text;
 
     #[test]
     fn block_reuses_pure_stmts_and_keeps_impure_ones() {
+        let t: Vec<Temp> = (0..6).map(Temp).collect();
+        // a spec string that spells the names of dropped temps
+        let lit = text::str_lit("v1 v3");
         let mut block = Block::default();
-        let a = Stmt::pure("v0".into(), "i64".into(), "s[0] as i64".into());
-        let b = Stmt::pure("v1".into(), "i64".into(), "s[0] as i64".into());
-        let c = Stmt::pure("v2".into(), "i64".into(), "v1.wrapping_add(1)".into());
-        let d = Stmt::impure("v3".into(), "u64".into(), "rt::pr_begin(true, 1u64)".into());
-        let e = Stmt::impure("v4".into(), "u64".into(), "rt::pr_begin(true, 1u64)".into());
+        let a = Stmt::pure(t[0], "i64".into(), "s[0] as i64".into());
+        let b = Stmt::pure(t[1], "i64".into(), "s[0] as i64".into());
+        let c = Stmt::pure(t[2], "i64".into(), format!("{}.wrapping_add(1)", t[1]));
+        let d = Stmt::impure(t[3], "u64".into(), "rt::pr_begin(true, 1u64)".into());
+        let e = Stmt::impure(t[4], "u64".into(), "rt::pr_begin(true, 1u64)".into());
+        let f = Stmt::impure(t[5], "u64".into(), format!("rt::put({lit}, {})", t[2]));
+        let pushed = |b: &mut Block, s: &Stmt| b.push(s).map(|x| spell(&x));
 
         assert_eq!(
-            block.push(&a).as_deref(),
+            pushed(&mut block, &a).as_deref(),
             Some("let v0: i64 = s[0] as i64;")
         );
         // repeated pure expression aliases v1 onto v0
-        assert_eq!(block.push(&b), None);
+        assert_eq!(pushed(&mut block, &b), None);
         assert_eq!(
-            block.push(&c).as_deref(),
+            pushed(&mut block, &c).as_deref(),
             Some("let v2: i64 = v0.wrapping_add(1);")
         );
         // identical impure statements are never deduplicated
         assert_eq!(
-            block.push(&d).as_deref(),
+            pushed(&mut block, &d).as_deref(),
             Some("let v3: u64 = rt::pr_begin(true, 1u64);")
         );
         assert_eq!(
-            block.push(&e).as_deref(),
+            pushed(&mut block, &e).as_deref(),
             Some("let v4: u64 = rt::pr_begin(true, 1u64);")
         );
-        assert_eq!(block.rename("v1 + v2 + v4"), "v0 + v2 + v4");
+        // the literal's text is no temp, so it stays as it is
+        assert_eq!(
+            pushed(&mut block, &f).as_deref(),
+            Some(r#"let v5: u64 = rt::put("v1 v3", v2);"#)
+        );
+        let root = format!("{} + {} + {} + {lit}", t[1], t[2], t[4]);
+        assert_eq!(spell(&block.rename(&root)), r#"v0 + v2 + v4 + "v1 v3""#);
 
-        let stmts = vec![a, b, c, d, e];
-        let keep = needed(&stmts, &["v2"]);
-        let names: Vec<&str> = keep.iter().map(|s| s.name.as_str()).collect();
-        assert_eq!(names, vec!["v1", "v2"]);
-        assert!(reads(&stmts, "v2", "v1"));
-        assert!(!reads(&stmts, "v2", "v0"));
+        let stmts = vec![a, b, c, d, e, f];
+        let keep = needed(&stmts, &[&t[2].to_string()]);
+        let names: Vec<Temp> = keep.iter().map(|s| s.name).collect();
+        assert_eq!(names, [t[1], t[2]]);
+        // the literal in v5 reads neither v1 nor v3
+        let keep = needed(&stmts, &[&t[5].to_string()]);
+        let names: Vec<Temp> = keep.iter().map(|s| s.name).collect();
+        assert_eq!(names, [t[1], t[2], t[5]]);
+        assert!(reads(&stmts, &t[2].to_string(), &t[1].to_string()));
+        assert!(!reads(&stmts, &t[2].to_string(), &t[0].to_string()));
+        assert!(!reads(&stmts, &lit, &t[1].to_string()));
     }
 }

@@ -3,8 +3,10 @@
 //! a tableau node first reached at a view TLC has explored it expands from the successor that
 //! reached it. The check once evaluated every atom on each successor, raising an error TLC
 //! never raises, and expanded such a node from the view's state, reporting a violation TLC
-//! does not; it now evaluates the tableau's atoms alone there and refuses the late node. Only
-//! the rustc runner checks a VIEW; the JIT refuses it
+//! does not; it now evaluates the tableau's atoms alone there and refuses the late node. A
+//! lasso replayed from a view's other state could fail to close, leaving a violation with no
+//! counterexample; it now keeps to steps that reach the states the views stand for. Only the
+//! rustc runner checks a VIEW; the JIT refuses it
 
 use serde_json::Value;
 
@@ -131,4 +133,53 @@ fn same_view_edges_with_differing_action_atoms_are_refused() {
             }
         }
     }
+}
+
+/// TLC enters the cycle of views 1 and 2 through x = 2, the state view 2 stands for, and
+/// prints `0 -> 2 -> 1`, back to state 2 by AtoB's step to x = 3: 5 states generated, 3
+/// distinct, depth 2, under `-fp 0` and `-fp 34` (results/tlc/regress/view_lasso-w1.log). A
+/// lasso entered at view 1 replays its step to x = 3, which cannot close the cycle, so the
+/// check once reported the violation with no counterexample
+#[test]
+fn a_view_lasso_replays_through_the_states_its_views_stand_for() {
+    let dir = tempfile::tempdir().expect("a temp dir");
+    for mode in modes(dir.path()) {
+        let mode: Vec<&str> = mode.iter().map(String::as_str).collect();
+        let (code, v) = check("ViewLasso", "ViewLasso", "rustc", &mode);
+        let at = format!("{mode:?}");
+        assert_eq!(code, Some(13), "{at}: {v}");
+        assert_eq!(v["violation"]["property"], "P", "{at}: {v}");
+        assert_eq!(counts(&v), (3, 5, 2), "{at}: {v}");
+        let lasso = &v["lasso_trace"];
+        let states: Vec<(Value, Value)> = ["stem", "cycle"]
+            .iter()
+            .flat_map(|k| {
+                lasso[k]
+                    .as_array()
+                    .unwrap_or_else(|| panic!("a lasso trace: {at}: {v}"))
+                    .clone()
+            })
+            .map(|s| (s["action"].clone(), s["vars"]["x"].clone()))
+            .collect();
+        assert_eq!(
+            states,
+            [
+                (Value::from("Initial predicate"), Value::from(0)),
+                (Value::from("ToB"), Value::from(2)),
+                (Value::from("BtoA"), Value::from(1)),
+            ],
+            "{at}: {v}"
+        );
+        assert_eq!(lasso["stem"].as_array().map(Vec::len), Some(1), "{at}: {v}");
+        assert_eq!(lasso["back_to"]["state"], 2, "{at}: {v}");
+        assert_eq!(lasso["back_to"]["action"], "AtoB", "{at}: {v}");
+    }
+    let (code, v) = check("ViewLasso", "ViewLasso", "jit", &[]);
+    assert_eq!(code, Some(1), "{v}");
+    assert!(
+        v["error"]["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("VIEW")),
+        "{v}"
+    );
 }

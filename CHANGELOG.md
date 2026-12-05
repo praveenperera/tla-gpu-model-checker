@@ -51,6 +51,7 @@
 - Comparing sets of functions or records, and the keys of `@@`, raises TLC's error where TLC does.
 - Prints and file writes in constant definitions and `ASSUME`s happen exactly once under the default backend, and an `ASSUME` that calls a Java operator warpspec cannot compute stops as unsupported (exit 1) instead of failing as false.
 - Spec text that spells a generated helper's name no longer breaks the build, and deeply nested expressions no longer overflow the JIT's stack.
+- An action's `\A` over a set known only while checking walks its members in TLC's order, the first and then the rest last first, so the first trace, and the state a `VIEW` keeps, match TLC's.
 
 ## [0.2.1] - 2026-12-03
 

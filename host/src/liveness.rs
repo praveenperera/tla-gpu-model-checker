@@ -81,7 +81,8 @@ struct Expansion<St> {
     ebits: Vec<u64>,
     /// each successor's own state atom bits, when the graph keeps them (`EdgeSink::dw`)
     dbits: Vec<u64>,
-    /// each successor's own words' hash ([`state_fp`]), when the graph keeps its atoms
+    /// each successor's own words' hash ([`state_fp`]), when the graph keeps them
+    /// (`EdgeSink::hashes`)
     chash: Vec<u64>,
     gen_all: u64,
     gen_in: u64,
@@ -206,6 +207,9 @@ struct EdgeSink<'a, P: Spec> {
     /// Words of state atom bits kept per successor: under VIEW with a tableau, whose nodes TLC
     /// tests on each successor, which need not be the state its view stands for; else 0
     dw: usize,
+    /// Whether each successor's words' hash is kept: under VIEW with temporal checks, so a
+    /// lasso can keep to steps that reach the states their views stand for
+    hashes: bool,
 }
 
 impl<P: Spec> EdgeSink<'_, P> {
@@ -237,6 +241,8 @@ impl<P: Spec> EdgeSink<'_, P> {
             if e != 0 && self.out.succ_err == 0 {
                 self.out.succ_err = e;
             }
+        }
+        if self.hashes {
             self.out.chash.push(state_fp(t.as_ref()));
         }
         if real && self.out.action.is_none() {
@@ -722,6 +728,9 @@ fn explore<P: Spec>(
     // edge keeps that state's atoms
     let dw = if P::meta().view && checks != Checks::Safety && P::meta().live.tableau.is_some_and(|t| !t.is_empty()) { sw } else { 0 };
     let dbw = if dw > 0 { sbw } else { 0 };
+    // under VIEW a lasso's trace is replayed from the states each view stands for, so the
+    // graph keeps which state each step reached
+    let hashes = P::meta().view && checks != Checks::Safety;
     let mut g = Rec::new(P::W, sbw, ebw, dbw);
     let mut index = Index::new();
     if mem.spilling() {
@@ -851,6 +860,7 @@ fn explore<P: Spec>(
                             out,
                             ew,
                             dw,
+                            hashes,
                         };
                         // the stuttering step, which every behavior may take
                         sink.push(&s, false);
@@ -936,11 +946,12 @@ fn explore<P: Spec>(
                     } else {
                         // TLC keeps an edge per successor, the stutter after the generated ones.
                         // Under VIEW several edges to one view can lead to different states of
-                        // it, with different step or tableau atoms (or another concrete state of
-                        // the view, tracked by `chash` when `dw > 0`), which `product::check`
-                        // checks for order-dependent ambiguity or late tableau expansion. An edge
-                        // repeating an earlier one's atoms and concrete target hash adds nothing
-                        let bits = |e: usize| (&p.ebits[e * ew..(e + 1) * ew], &p.dbits[e * dw..(e + 1) * dw], p.chash.get(e).copied().unwrap_or(0));
+                        // it, with different step or tableau atoms (or, where a tableau reads the
+                        // state reached, `dw > 0`, another concrete state of the view), which
+                        // `product::check` checks for order-dependent ambiguity or late tableau
+                        // expansion. An edge repeating an earlier one's atoms, and concrete
+                        // target where the tableau reads it, adds nothing
+                        let bits = |e: usize| (&p.ebits[e * ew..(e + 1) * ew], &p.dbits[e * dw..(e + 1) * dw], if dw > 0 { p.chash[e] } else { 0 });
                         run.sort_by_key(|&(id, e)| (id, e == first));
                         let (mut kept, mut group) = (0, 0);
                         for i in 0..run.len() {
@@ -960,6 +971,8 @@ fn explore<P: Spec>(
                         pack(&p.ebits[e * ew..(e + 1) * ew], ebw, &mut g.eb);
                         if dw > 0 {
                             pack(&p.dbits[e * dw..(e + 1) * dw], dbw, &mut g.db);
+                        }
+                        if hashes {
                             g.ch.push(p.chash[e]);
                         }
                     }
@@ -1089,13 +1102,24 @@ fn explore<P: Spec>(
             // rebuilt as a behavior for its trace, which has the same steps. That can fail where
             // TLC's does not, as TLC's ignores an ACTION_CONSTRAINT that is not symmetric, and
             // the violation stands without its trace
-            let (lasso, trace) = match nodes {
+            let (mut lasso, trace) = match nodes {
                 Nodes::Orbits if text.is_some() => match lasso.behavior::<P>() {
                     Ok(b) => (b, Ok(())),
                     Err(e) => (lasso, Err(e)),
                 },
                 Nodes::Orbits | Nodes::Fingerprints | Nodes::States => (lasso, Ok(())),
             };
+            // the counterexample as TLC prints it, rendered before the report counts its steps.
+            // Under VIEW the shortest lasso's replay can step to a view's other state, whose own
+            // steps cannot close it; the lasso through the states the views stand for replays
+            let mut rendered = text.is_some().then(|| trace.and_then(|()| render_lasso::<P>(c.0, &lasso)));
+            if let (Some(Err(_)), Some((stem, cycle))) = (&rendered, r.kept) {
+                let kept = Lasso::new(at(stem), at(cycle))?;
+                if let Ok(r) = render_lasso::<P>(c.0, &kept) {
+                    lasso = kept;
+                    rendered = Some(Ok(r));
+                }
+            }
             let v = Violation {
                 status: "liveness_violated",
                 kind: "temporal",
@@ -1111,13 +1135,17 @@ fn explore<P: Spec>(
                 mem,
             );
             out["check"] = json!(k);
-            if let Some(text) = text {
+            if let (Some(text), Some(rendered)) = (text, rendered) {
                 // the counterexample goes to stderr as TLC prints it and into the JSON
-                match trace.and_then(|()| render_lasso::<P>(c.0, &lasso)) {
+                match rendered {
                     Ok(r) => {
                         *text = Some(r.text);
                         out["counterexample"] = r.json;
                     }
+                    // under VIEW the lasso is one of views, which no replay from the states the
+                    // views stand for followed to its end, so the run stops rather than report
+                    // the violation without the counterexample TLC prints
+                    Err(e) if P::meta().view => bail!("liveness under the cfg's VIEW: {} is violated, but no behavior through the states the views stand for replays the counterexample: {e}", c.0),
                     Err(e) => eprintln!("no counterexample trace: {e}"),
                 }
             }

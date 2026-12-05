@@ -18,8 +18,9 @@ use crate::generated::LiveCheck;
 /// `dst[off[s]..off[s + 1]]`, with `ebw` bytes of step atom bits per edge in `eb` and `sbw`
 /// bytes of state atom bits per state in `sb`. Under a VIEW a state stands for every state of
 /// its view, and `dbw` bytes per edge in `db` hold the atoms of the state the edge's step
-/// reached, when a tableau reads one of the `tableau` atoms, and `ch` the hash of that state's
-/// words, which tells it from the state of `w` words in `states` its view stands for
+/// reached, when a tableau reads one of the `tableau` atoms. Under a VIEW with temporal checks
+/// `ch` holds, per edge, the hash of the words of the state its step reached, which tells it
+/// from the state of `w` words in `states` its view stands for
 pub(super) struct Graph<'a> {
     pub off: &'a [u64],
     pub dst: &'a [u32],
@@ -490,6 +491,9 @@ pub(super) struct Outcome {
     pub nodes: usize,
     /// The graph states of a counterexample's stem and cycle
     pub lasso: Option<(Vec<u32>, Vec<u32>)>,
+    /// Under a VIEW, a counterexample whose steps reach the states their views stand for, but
+    /// for the one closing its cycle, where `lasso`'s steps do not replay as a behavior
+    pub kept: Option<(Vec<u32>, Vec<u32>)>,
 }
 
 /// The components' search: Pearce's index per node, its root bit, each node's label and the
@@ -821,7 +825,7 @@ pub(super) fn check(g: &Graph, c: &LiveCheck, fair: &[(bool, u32, u32)], graph_r
     check_view_edges(&p, fair).map_err(|e| eyre!("{e} while checking {property} (--skip-liveness checks safety only)"))?;
     let m = p.len();
     if m == 0 {
-        return Ok(Outcome { nodes: 0, lasso: None });
+        return Ok(Outcome { nodes: 0, lasso: None, kept: None });
     }
 
     let rules = Rules {
@@ -869,38 +873,112 @@ pub(super) fn check(g: &Graph, c: &LiveCheck, fair: &[(bool, u32, u32)], graph_r
     }
     drop(work);
     if !scc.found_any {
-        return Ok(Outcome { nodes: m, lasso: None });
+        return Ok(Outcome { nodes: m, lasso: None, kept: None });
     }
 
-    // the stem: fewest behavior steps from an initial pair into any of the components
     let Scc { label, mut rindex, root, found, .. } = scc;
     drop(root);
-    let (parent, start) = {
-        let inits = p.inits();
-        zero_one(&p, &inits, &found[..], mem)?
-    };
-    let start = start.expect("an initial pair reaches every node of the product");
-    let mut stem = path_back(&parent, start);
-    drop((parent, found));
-    // the cycle starts at `start`
-    stem.pop();
-    let stem = stem.iter().map(|&v| p.st[v as usize]).collect();
+    let inits = p.inits();
 
-    // the component's nodes in order, each with its place among them in `rindex`
+    // the stem: fewest behavior steps from an initial pair into any of the components
+    let (parent, start) = zero_one(&p, &inits, &found[..], Hops::Any, mem, |_| Ok(Entry::Take))?;
+    let start = start.expect("an initial pair reaches every node of the product");
+    let stem = stem_to(&p, &parent, start);
+    drop(parent);
     let cl = label[start as usize];
+    let comp = component(&label, &mut rindex, cl, mem)?;
+    let k = Comp { label: &label[..], cl, nodes: &comp[..], local: &rindex[..] };
+    let cycle = lasso(&p, &k, &rules, start, Hops::Any, mem)?.ok_or_else(|| eyre!("checker error: no lasso through a fair accepting component"))?;
+    drop(comp);
+
+    // under a VIEW a trace is replayed from the states the views stand for, and a step to a
+    // view's other state goes on with that state's own steps, which the graph does not hold,
+    // so where that lasso's replay fails, the first entry a few tries find to a lasso whose
+    // steps all reach the states their views stand for, but for the one closing its cycle
+    let mut kept = None;
+    if g.view && !g.ch.is_empty() {
+        let mut tries = 0;
+        let mut found_cycle = None;
+        let mut comp: Option<(u32, Arr<u32>)> = None;
+        let (parent, start) = zero_one(&p, &inits, &found[..], Hops::Kept { closing: None }, mem, |v| {
+            tries += 1;
+            if tries > KEPT_ENTRIES {
+                return Ok(Entry::GiveUp);
+            }
+            let cl = label[v as usize];
+            if comp.as_ref().is_none_or(|(c, _)| *c != cl) {
+                comp = None;
+                comp = Some((cl, component(&label, &mut rindex, cl, mem)?));
+            }
+            let nodes = &comp.as_ref().expect("the entry's component was just listed").1;
+            let k = Comp { label: &label[..], cl, nodes: &nodes[..], local: &rindex[..] };
+            found_cycle = lasso(&p, &k, &rules, v, Hops::Kept { closing: None }, mem)?;
+            Ok(if found_cycle.is_some() { Entry::Take } else { Entry::Skip })
+        })?;
+        if let (Some(start), Some(cycle)) = (start, found_cycle) {
+            kept = Some((stem_to(&p, &parent, start), cycle));
+        }
+    }
+    Ok(Outcome { nodes: m, lasso: Some((stem, cycle)), kept })
+}
+
+/// The most entries to a fair accepting component tried for a lasso along steps that reach
+/// the states their views stand for, as each try walks the component
+const KEPT_ENTRIES: usize = 64;
+
+/// The graph states of the stem to `start`, from the initial pair the search recorded in
+/// `parent` started at, `start` itself left to the cycle
+fn stem_to(p: &Product, parent: &[u32], start: u32) -> Vec<u32> {
+    let mut stem = path_back(parent, start);
+    stem.pop();
+    stem.iter().map(|&v| p.st[v as usize]).collect()
+}
+
+/// Component `cl`'s nodes in order, each with its place among them set in `rindex`
+fn component(label: &[u32], rindex: &mut [u32], cl: u32, mem: &Mem) -> Result<Arr<u32>> {
     let size = label.iter().filter(|&&l| l == cl).count();
     let mut comp = mem.zeroed::<u32>(size)?;
     let mut i = 0;
-    for v in 0..m {
-        if label[v] == cl {
+    for (v, &l) in label.iter().enumerate() {
+        if l == cl {
             comp[i] = v as u32;
             rindex[v] = i as u32;
             i += 1;
         }
     }
-    let k = Comp { label: &label[..], cl, nodes: &comp[..], local: &rindex[..] };
-    let cycle = lasso(&p, &k, &rules, start, mem)?;
-    Ok(Outcome { nodes: m, lasso: Some((stem, cycle)) })
+    Ok(comp)
+}
+
+/// Which product edges a lasso's search takes
+#[derive(Clone, Copy)]
+enum Hops {
+    /// Every edge
+    Any,
+    /// Under a VIEW, only steps that reach the state their target view stands for, whose
+    /// successors are the graph's, and any step into `closing`, which closes the cycle by view
+    /// as TLC's `Back to state` does
+    Kept { closing: Option<u32> },
+}
+
+impl Hops {
+    /// Whether the search takes edge `e` to node `w`, of graph state `t`
+    #[inline]
+    fn admits(self, p: &Product, e: usize, w: u32, t: u32) -> bool {
+        match self {
+            Hops::Any => true,
+            Hops::Kept { closing } => closing == Some(w) || p.g.reaches_own(e, t),
+        }
+    }
+}
+
+/// What a search for the stem does at a node of a fair accepting component
+enum Entry {
+    /// Enters the cycle there
+    Take,
+    /// Looks further
+    Skip,
+    /// Stops with no entry
+    GiveUp,
 }
 
 /// A component: its label, its nodes in order and each node's place among them
@@ -930,10 +1008,11 @@ fn cost(s: u32, t: u32) -> u32 {
     u32::from(s != t)
 }
 
-/// Breadth-first search from `sources` through product edges, counting behavior steps
-/// (`cost`), until a node of a fair accepting component (`found`) is settled: each node's
-/// predecessor plus 1 (0 for none) and that node. Nodes are settled in order of distance
-fn zero_one(p: &Product, sources: &[u32], found: &[u64], mem: &Mem) -> Result<(Arr<u32>, Option<u32>)> {
+/// Breadth-first search from `sources` through the product edges `hops` admits, counting
+/// behavior steps (`cost`), until `entry` takes a settled node of a fair accepting component
+/// (`found`): each node's predecessor plus 1 (0 for none) and that node. Nodes are settled in
+/// order of distance
+fn zero_one(p: &Product, sources: &[u32], found: &[u64], hops: Hops, mem: &Mem, mut entry: impl FnMut(u32) -> Result<Entry>) -> Result<(Arr<u32>, Option<u32>)> {
     let m = p.len();
     // distances plus 1, 0 for not yet reached
     let (mut dist, mut parent, mut settled) = (mem.zeroed::<u32>(m)?, mem.zeroed::<u32>(m)?, mem.zeroed::<u64>(m.div_ceil(64))?);
@@ -949,13 +1028,20 @@ fn zero_one(p: &Product, sources: &[u32], found: &[u64], mem: &Mem) -> Result<(A
         }
         set_bit(&mut settled, v as usize);
         if bit(found, v as usize) {
-            return Ok((parent, Some(v)));
+            match entry(v)? {
+                Entry::Take => return Ok((parent, Some(v))),
+                Entry::Skip => {}
+                Entry::GiveUp => return Ok((parent, None)),
+            }
         }
 
         let sv = p.st[v as usize];
         let dv = dist[v as usize];
         let mut push = Ok(());
-        p.each(v, |w, _, t| {
+        p.each(v, |w, e, t| {
+            if !hops.admits(p, e, w, t) {
+                return;
+            }
             let c = cost(sv, t);
             let d = dv + c;
             if push.is_ok() && (dist[w as usize] == 0 || d < dist[w as usize]) {
@@ -990,8 +1076,14 @@ fn path_back(parent: &[u32], v: u32) -> Vec<u32> {
 /// through a node of every acceptance set and a witness of every fairness constraint, its last
 /// state stepping back to its first. Each hop is a shortest one, and the last need is the one
 /// that makes the way out to it and back to `start` shortest, so a cycle with at most one need
-/// is a shortest such cycle through `start`
-fn lasso(p: &Product, k: &Comp, rules: &Rules, start: u32, mem: &Mem) -> Result<Vec<u32>> {
+/// is a shortest such cycle through `start`. Under `Hops::Kept` every step but the closing one
+/// reaches the state its view stands for, and there may be no such cycle
+fn lasso(p: &Product, k: &Comp, rules: &Rules, start: u32, hops: Hops, mem: &Mem) -> Result<Option<Vec<u32>>> {
+    // the step back to `start` closes the cycle, which may reach another state of its view
+    let closing = match hops {
+        Hops::Any => Hops::Any,
+        Hops::Kept { .. } => Hops::Kept { closing: Some(start) },
+    };
     let accs: Vec<Box<dyn Fn(u32) -> bool + '_>> = rules.accept.iter().map(|acc| Box::new(move |v: u32| acc[p.q[v as usize] as usize]) as Box<dyn Fn(u32) -> bool>).collect();
     let mut node_preds: Vec<Box<dyn Fn(u32) -> bool + '_>> = Vec::new();
     let mut edge_preds: Vec<Box<dyn Fn(usize) -> bool + '_>> = Vec::new();
@@ -1030,37 +1122,46 @@ fn lasso(p: &Product, k: &Comp, rules: &Rules, start: u32, mem: &Mem) -> Result<
 
     // walk to each need in turn, then back to the start, inside the component; the last
     // need is chosen with the way back in view, so the cycle closes as short as it can
-    let back = steps_to(p, k, start, mem)?;
+    let back = steps_to(p, k, start, closing, mem)?;
     let mut walk = vec![start];
     for (i, need) in needs.iter().enumerate() {
-        let closing = (i + 1 == needs.len()).then_some(&back[..]);
+        let last = (i + 1 == needs.len()).then_some(&back[..]);
         let from = *walk.last().expect("the walk starts at start");
-        walk.extend(seek(p, k, from, need, closing, mem)?);
+        let Some(path) = seek(p, k, from, need, last, hops, mem)? else {
+            return Ok(None);
+        };
+        walk.extend(path);
     }
 
     if walk.len() == 1 {
         // any internal edge, then back
-        walk.extend(seek(p, k, start, &Need::Edge(&|_| true), Some(&back[..]), mem)?);
+        let Some(path) = seek(p, k, start, &Need::Edge(&|_| true), Some(&back[..]), hops, mem)? else {
+            return Ok(None);
+        };
+        walk.extend(path);
     }
 
     let from = *walk.last().expect("a nonempty walk");
-    walk.extend(seek(p, k, from, &Need::Node(&|v| v == start), None, mem)?);
+    let Some(path) = seek(p, k, from, &Need::Node(&|v| v == start), None, closing, mem)? else {
+        return Ok(None);
+    };
+    walk.extend(path);
     // the walk ends where it began, which the cycle's last step returns to
     walk.pop();
-    Ok(walk.iter().map(|&v| p.st[v as usize]).collect())
+    Ok(Some(walk.iter().map(|&v| p.st[v as usize]).collect()))
 }
 
 /// Behavior steps plus 1 from each node of component `k`, by its place, to `to`, through the
-/// component's edges
-fn steps_to(p: &Product, k: &Comp, to: u32, mem: &Mem) -> Result<Arr<u32>> {
+/// component's edges `hops` admits, 0 where none leads there
+fn steps_to(p: &Product, k: &Comp, to: u32, hops: Hops, mem: &Mem) -> Result<Arr<u32>> {
     let len = k.nodes.len();
     // the component's edges reversed, by target; a step's cost depends only on its ends.
     // `off[w]` counts up to the end of w's sources, then back down to their start as they are
     // filled, so `off[w + 1]` is their end
     let mut off = mem.zeroed::<u64>(len + 1)?;
     for &v in k.nodes {
-        p.each(v, |w, _, _| {
-            if k.inside(w) {
+        p.each(v, |w, e, t| {
+            if k.inside(w) && hops.admits(p, e, w, t) {
                 off[k.at(w)] += 1;
             }
         });
@@ -1075,8 +1176,8 @@ fn steps_to(p: &Product, k: &Comp, to: u32, mem: &Mem) -> Result<Arr<u32>> {
     }
     let mut src = mem.zeroed::<u32>(off[len] as usize)?;
     for &v in k.nodes {
-        p.each(v, |w, _, _| {
-            if k.inside(w) {
+        p.each(v, |w, e, t| {
+            if k.inside(w) && hops.admits(p, e, w, t) {
                 let at = k.at(w);
                 off[at] -= 1;
                 src[off[at] as usize] = v;
@@ -1116,9 +1217,10 @@ fn steps_to(p: &Product, k: &Comp, to: u32, mem: &Mem) -> Result<Arr<u32>> {
 
 /// From `from` inside component `k`, the fewest behavior steps to a node meeting `need` or
 /// across an edge meeting it; with `back`, the steps plus 1 from each node to where the cycle
-/// closes (`steps_to`), the end that makes the way there and back shortest. Returns the nodes
-/// stepped to, in order
-fn seek(p: &Product, k: &Comp, from: u32, need: &Need, back: Option<&[u32]>, mem: &Mem) -> Result<Vec<u32>> {
+/// closes (`steps_to`), the end that makes the way there and back shortest. Takes only the
+/// edges `hops` admits. Returns the nodes stepped to, in order, or None where no such edges
+/// lead to the need
+fn seek(p: &Product, k: &Comp, from: u32, need: &Need, back: Option<&[u32]>, hops: Hops, mem: &Mem) -> Result<Option<Vec<u32>>> {
     let rest = |v: u32| back.map_or(0, |b| b[k.at(v)].wrapping_sub(1));
     let len = k.nodes.len();
     // distances and predecessors plus 1 by place, 0 for none
@@ -1153,7 +1255,7 @@ fn seek(p: &Product, k: &Comp, from: u32, need: &Need, back: Option<&[u32]>, mem
         let sv = p.st[v as usize];
         let mut push = Ok(());
         p.each(v, |w, e, t| {
-            if !k.inside(w) || push.is_err() {
+            if !k.inside(w) || push.is_err() || !hops.admits(p, e, w, t) {
                 return;
             }
 
@@ -1177,12 +1279,19 @@ fn seek(p: &Product, k: &Comp, from: u32, need: &Need, back: Option<&[u32]>, mem
         push?;
     }
 
-    let (_, v, past) = best.expect("a strongly connected component reaches every need it was found to meet");
+    let Some((_, v, past)) = best else {
+        // a strongly connected component reaches every need it was found to meet, but not
+        // always along the steps `Hops::Kept` admits
+        return match hops {
+            Hops::Any => Err(eyre!("checker error: a fair accepting component misses a need it was found to meet")),
+            Hops::Kept { .. } => Ok(None),
+        };
+    };
     let mut path = path_back_with(&parent, v, |v| k.at(v));
     // the path starts at `from`, where the walk already is
     path.remove(0);
     path.extend(past);
-    Ok(path)
+    Ok(Some(path))
 }
 
 #[cfg(test)]

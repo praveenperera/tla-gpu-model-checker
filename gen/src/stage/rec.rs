@@ -850,7 +850,8 @@ impl<'a> Gen<'a> {
             };
             let n = self.fresh_n();
             let (fl, it) = (format!("rf{n}"), format!("ri{n}"));
-            let res = format!("v{}", self.fresh_n());
+            let res_temp = crate::stage::temp::Temp(self.fresh_n());
+            let res = res_temp.to_string();
             // only the first check that fails sets its bit, so an Assert TLC meets before
             // an error is the one reported, whichever kind comes first in the flag word
             let mut flags = String::new();
@@ -887,7 +888,7 @@ impl<'a> Gen<'a> {
                 format!("if {reach} {looped} else {{ [0u64; {}] }}", w + 1)
             };
             cx.stmts.push(crate::stage::Stmt::impure(
-                res.clone(),
+                res_temp,
                 format!("[u64; {}]", w + 1),
                 rhs,
             ));

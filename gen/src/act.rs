@@ -1450,12 +1450,14 @@ impl<'a> Gen<'a> {
 
     /// An action-level \\A over the instances `combos`. TLC walks the first instance, then
     /// pushes the rest onto its list of conjuncts to come, which takes them last first
-    /// (Tool.java getNextStates and enabled, OPCODE_bf), which decides which instance's
-    /// error TLC reaches. Where the domain is known only at run time, so is its first
-    /// member: a search for a witness forks on it, or, when the instances are plain tests,
-    /// tests them in that order without forking. Where no instance raises an error the order
-    /// cannot matter, and successor enumeration keeps value order there, as a fork per first
-    /// member would multiply its slots
+    /// (Tool.java getInitStates, getNextStates and enabled, OPCODE_bf). That order decides
+    /// which instance's error TLC reaches and, where instances fork, the order of the
+    /// successors, so the state a VIEW keeps and the first trace TLC reports. Where the
+    /// domain is known only at run time, so is its first member: the walk forks on it, or, in
+    /// a search for a witness whose instances are plain tests, tests them in that order
+    /// without forking. Value order is kept only where no instance raises an error and, for
+    /// successors, at most one instance may fork, as a fork per first member multiplies the
+    /// slots
     fn enumerate_forall(
         &self,
         env: &Env<'a>,
@@ -1464,24 +1466,17 @@ impl<'a> Gen<'a> {
         b0: Cx,
     ) -> R<Vec<Cx>> {
         let runtime = combos.iter().any(|(_, g, _)| !matches!(g, V::C(_)));
-        if combos.len() < 2 || (runtime && !b0.witness) {
+        if combos.len() < 2 {
             return self.enumerate_all(body, combos, b0);
         }
         if !runtime {
             combos[1..].reverse();
             return self.enumerate_all(body, combos, b0);
         }
-        if self.is_primeless(body, env) && !self.action_forks(body, env) {
+        if b0.witness && self.is_primeless(body, env) && !self.action_forks(body, env) {
             return Ok(self.forall_tests(body, &combos, b0)?.into_iter().collect());
         }
-        // whether an instance raises an error, as far as its own guards tell
-        let raises = combos.iter().any(|(e2, _, _)| {
-            self.enumerate(body, e2, b0.clone()).map_or(true, |brs| {
-                brs.iter()
-                    .any(|b| b.failed.is_some() || b.err_at != b0.err_at)
-            })
-        });
-        if !raises {
+        if !self.forall_order_matters(body, &combos, &b0) {
             return self.enumerate_all(body, combos, b0);
         }
         let mut out = Vec::new();
@@ -1506,10 +1501,51 @@ impl<'a> Gen<'a> {
             )];
             order.extend(combos[f + 1..].iter().rev().cloned());
             out.extend(self.enumerate_all(body, order, b)?);
+            self.within_cap(&out)?;
         }
         // an empty domain makes the \\A true
         out.extend(self.guard(b0, none_before)?);
         Ok(out)
+    }
+
+    /// Whether the order TLC walks the instances `combos` of an \\A in can change what it
+    /// finds, as far as each instance's own branches on `b0` tell: one raises an error, or,
+    /// outside a search for a witness, two may each take more than one successor, so their
+    /// nesting orders the successors. An instance that cannot be walked alone counts as both
+    fn forall_order_matters(
+        &self,
+        body: &'a Ast,
+        combos: &[(Env<'a>, V, Vec<String>)],
+        b0: &Cx,
+    ) -> bool {
+        // the probes only look at the branches, so whatever they note is dropped
+        let snap = self.snap_enum();
+        let mut forking = 0;
+        let mut matters = false;
+        for (e2, _, _) in combos {
+            let Ok(brs) = self.enumerate(body, e2, b0.clone()) else {
+                matters = true;
+                break;
+            };
+            if brs
+                .iter()
+                .any(|b| b.failed.is_some() || b.err_at != b0.err_at)
+            {
+                matters = true;
+                break;
+            }
+            let live = brs.iter().filter(|b| !b.dead).count();
+            let looped = brs.iter().any(|b| b.family.len() > b0.family.len());
+            if !b0.witness && (live > 1 || looped) {
+                forking += 1;
+                if forking > 1 {
+                    matters = true;
+                    break;
+                }
+            }
+        }
+        self.restore_enum(&snap);
+        matters
     }
 
     /// A search's \\A over the instances `combos`, of a domain known only at run time, whose

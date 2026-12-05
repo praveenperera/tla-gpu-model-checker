@@ -845,7 +845,7 @@ impl Gen<'_> {
     ) -> R<V> {
         let n = self.tmp.get();
         self.tmp.set(n + 1);
-        let elem = format!("v{n}");
+        let elem = crate::stage::temp::Temp(n).to_string();
         let mut sub = cx.clone();
         sub.stmts = Vec::new();
         sub.checks = Vec::new();

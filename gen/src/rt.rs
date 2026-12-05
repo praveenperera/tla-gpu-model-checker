@@ -643,13 +643,10 @@ impl<'a> Gen<'a> {
     pub(crate) fn fresh(&self, cx: &mut Cx, ty: &str, expr: String) -> String {
         let n = self.tmp.get();
         self.tmp.set(n + 1);
-        let name = format!("v{n}");
-        cx.stmts.push(crate::stage::Stmt::impure(
-            name.clone(),
-            ty.to_string(),
-            expr,
-        ));
-        name
+        let name = crate::stage::temp::Temp(n);
+        cx.stmts
+            .push(crate::stage::Stmt::impure(name, ty.to_string(), expr));
+        name.to_string()
     }
 
     /// Appends `s` to the print, printed where `on` holds
