@@ -989,3 +989,72 @@ fn a_cold_default_check_runs_tier_0_first() {
     assert_eq!(v["cpu_backend"], "interp", "{v}");
     assert_eq!(v["stats"]["distinct"], 1000, "{v}");
 }
+
+/// Infinite `\subseteq` left operands (`Nat`, `Int`) and non-enumerable `Seq({})` operations
+/// (enumeration, `Cardinality`, equality against `{<<>>}`) that TLC exits 75 on must never
+/// report exit-0 success across forced `interp`, cold `auto`, or promoted fallback
+#[test]
+fn non_enumerable_subseteq_and_seq_empty_never_report_false_success() {
+    for name in [
+        "NatSubsetInt",
+        "NatSubsetNat",
+        "IntSubsetInt",
+        "SeqEmptyInit",
+        "SeqEmptyCard",
+        "SeqEmptyEq",
+    ] {
+        let s = format!("interp/tests/specs/{name}.tla");
+
+        // forced interp refuses with exit 1
+        let out = tier0(&[
+            "check",
+            &s,
+            "--cpu",
+            "--cpu-backend",
+            "interp",
+            "--no-cache",
+            "--json",
+        ])
+        .output()
+        .expect("run warpspec interp");
+        let v = json(&out);
+        assert_eq!(out.status.code(), Some(1), "{name} interp: {v}");
+        assert_eq!(v["result"], "stopped", "{name} interp: {v}");
+        assert_eq!(v["error"]["kind"], "generation", "{name} interp: {v}");
+
+        // cold auto declines tier 0, tries compiled, refuses with exit 1
+        let out = tier0(&[
+            "check",
+            &s,
+            "--cpu",
+            "--cpu-backend",
+            "auto",
+            "--no-cache",
+            "--json",
+        ])
+        .output()
+        .expect("run warpspec auto cold");
+        let v = json(&out);
+        assert_eq!(out.status.code(), Some(1), "{name} auto cold: {v}");
+        assert_eq!(v["result"], "stopped", "{name} auto cold: {v}");
+        assert_eq!(outcome(&v), "refused", "{name} auto cold: {v}");
+
+        // promoted fallback refuses with exit 1
+        let out = tier0(&[
+            "check",
+            &s,
+            "--cpu",
+            "--cpu-backend",
+            "auto",
+            "--no-cache",
+            "--json",
+        ])
+        .env("WARPSPEC_TIER0_MAX_STATES", "0")
+        .output()
+        .expect("run warpspec auto promoted");
+        let v = json(&out);
+        assert_eq!(out.status.code(), Some(1), "{name} auto promoted: {v}");
+        assert_eq!(v["result"], "stopped", "{name} auto promoted: {v}");
+        assert_eq!(outcome(&v), "refused", "{name} auto promoted: {v}");
+    }
+}

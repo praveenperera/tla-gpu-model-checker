@@ -439,9 +439,9 @@ impl Value {
                     s.write_tla(out);
                     out.push(')');
                 }
-                // an infinite set prints as written, since listing it fails and its failure
+                // an unlisted set prints as written, since listing it fails and its failure
                 // prints the set
-                l if is_infinite(l) => l.write_unlisted(out),
+                l if is_unlisted(l) => l.write_unlisted(out),
                 l => match materialize(l) {
                     Ok(v) => v.write_tla(out),
                     Err(_) => l.write_unlisted(out),
@@ -849,19 +849,19 @@ pub fn eq(a: &Value, b: &Value) -> R<bool> {
 
 /// Equality of two sets, one of them lazy
 fn lazy_eq(a: &Value, b: &Value) -> R<bool> {
-    let infinite = |v: &Value| match v {
-        Value::Lazy(l) => is_infinite(l),
+    let unlisted = |v: &Value| match v {
+        Value::Lazy(l) => is_unlisted(l),
         _ => false,
     };
     match (a, b) {
-        (Value::Lazy(x), Value::Lazy(y)) if infinite(a) || infinite(b) => match (&**x, &**y) {
+        (Value::Lazy(x), Value::Lazy(y)) if unlisted(a) || unlisted(b) => match (&**x, &**y) {
             (Lazy::Nat, Lazy::Nat) | (Lazy::Int, Lazy::Int) | (Lazy::Strings, Lazy::Strings) => {
                 Ok(true)
             }
             (Lazy::Seq(s), Lazy::Seq(t)) => eq(s, t),
             _ => Err(unlisted_eq(a, b)),
         },
-        _ if infinite(a) || infinite(b) => Err(unlisted_eq(a, b)),
+        _ if unlisted(a) || unlisted(b) => Err(unlisted_eq(a, b)),
         _ => {
             let (x, y) = (a.members()?, b.members()?);
             eq(&Value::Set(x), &Value::Set(y))
@@ -869,28 +869,29 @@ fn lazy_eq(a: &Value, b: &Value) -> R<bool> {
     }
 }
 
-/// Comparing sets one of which is infinite or a difference or union TLC lists to compare: TLC
-/// compares `Nat`, `Int`, `STRING` and `Seq(S)` only with one another, and fails to list the
-/// rest (`Nat = {}`, `(Nat \ Nat) # {}` and `[{1} -> Nat] = {}` are TLC's errors), with
-/// messages that depend on how TLC built each set
+/// Comparing sets one of which is non-enumerable or a difference or union TLC lists to compare:
+/// TLC compares `Nat`, `Int`, `STRING` and `Seq(S)` only with one another, and fails to list
+/// the rest (`Nat = {}`, `Seq({}) = {<<>>}`, `(Nat \ Nat) # {}` and `[{1} -> Nat] = {}` are
+/// TLC's errors), with messages that depend on how TLC built each set
 fn unlisted_eq(a: &Value, b: &Value) -> Fault {
     Fault::unsupported(format!(
         "comparing the set {a} with {b}, which TLC fails to compare or list"
     ))
 }
 
-/// Whether a lazy set is infinite; a product, record set or `Seq` over an empty set is
-/// finite however large its other sides
-pub fn is_infinite(l: &Lazy) -> bool {
-    let inf = |v: &Value| matches!(v, Value::Lazy(l) if is_infinite(l));
+/// Whether TLC keeps `l` non-enumerable: infinite sets, `Seq(S)` (which TLC never enumerates
+/// even when `S` is empty), and set unions or differences built over them
+pub fn is_unlisted(l: &Lazy) -> bool {
+    let unlisted = |v: &Value| matches!(v, Value::Lazy(l) if is_unlisted(l));
     match l {
-        Lazy::Nat | Lazy::Int | Lazy::Strings => true,
-        Lazy::Seq(s) => !is_empty(s),
+        Lazy::Nat | Lazy::Int | Lazy::Strings | Lazy::Seq(_) => true,
         Lazy::Interval(..) => false,
-        Lazy::Subset(s) => inf(s),
-        Lazy::FunSet(d, r) => (inf(d) && !is_empty(r)) || (inf(r) && !is_empty(d)),
-        Lazy::RecSet(fs) => fs.iter().any(|(_, s)| inf(s)) && !fs.iter().any(|(_, s)| is_empty(s)),
-        Lazy::Product(ss) => ss.iter().any(inf) && !ss.iter().any(is_empty),
+        Lazy::Subset(s) => unlisted(s),
+        Lazy::FunSet(d, r) => (unlisted(d) && !is_empty(r)) || (unlisted(r) && !is_empty(d)),
+        Lazy::RecSet(fs) => {
+            fs.iter().any(|(_, s)| unlisted(s)) && !fs.iter().any(|(_, s)| is_empty(s))
+        }
+        Lazy::Product(ss) => ss.iter().any(unlisted) && !ss.iter().any(is_empty),
         Lazy::Cup(..) | Lazy::Diff(..) => true,
     }
 }
@@ -1110,11 +1111,9 @@ pub fn lazy_len(l: &Lazy) -> R<Option<u64>> {
     };
     Ok(match l {
         Lazy::Interval(a, b) => Some(if b < a { 0 } else { (b - a + 1) as u64 }),
-        Lazy::Nat | Lazy::Int | Lazy::Strings | Lazy::Cup(..) | Lazy::Diff(..) => None,
-        Lazy::Seq(s) => match len(s)? {
-            Some(0) => Some(1),
-            _ => None,
-        },
+        Lazy::Nat | Lazy::Int | Lazy::Strings | Lazy::Seq(_) | Lazy::Cup(..) | Lazy::Diff(..) => {
+            None
+        }
         Lazy::Subset(s) => match len(s)? {
             Some(n) if n < 63 => Some(1u64 << n),
             _ => None,
@@ -1218,13 +1217,12 @@ pub fn materialize(l: &Lazy) -> R<Value> {
             let mut s = String::new();
             l.write_unlisted(&mut s);
             return Err(Fault::unsupported(format!(
-                "listing the infinite or very large set {s}"
+                "listing the non-enumerable or very large set {s}"
             )));
         }
     }
     match l {
         Lazy::Interval(a, b) => Ok(Value::set_sorted((*a..=*b).map(Value::Int).collect())),
-        Lazy::Seq(_) => Ok(Value::set_sorted(vec![Value::empty_seq()])),
         Lazy::Subset(s) => {
             let base = s.members()?;
             let n = 1u64 << base.len();
@@ -1318,8 +1316,8 @@ pub fn materialize(l: &Lazy) -> R<Value> {
                 }
             }
         }
-        Lazy::Nat | Lazy::Int | Lazy::Strings | Lazy::Cup(..) | Lazy::Diff(..) => {
-            unreachable!("lazy_len counts no infinite set")
+        Lazy::Nat | Lazy::Int | Lazy::Strings | Lazy::Seq(_) | Lazy::Cup(..) | Lazy::Diff(..) => {
+            unreachable!("lazy_len counts no unlisted set")
         }
     }
 }
@@ -1475,8 +1473,7 @@ pub fn subseteq(a: &Value, b: &Value) -> R<bool> {
         match (&**x, &**y) {
             (Lazy::Interval(p, q), Lazy::Interval(r, s)) => return Ok(q < p || (r <= p && q <= s)),
             (Lazy::Interval(p, q), Lazy::Nat) => return Ok(q < p || *p >= 0),
-            (Lazy::Interval(..) | Lazy::Nat, Lazy::Int) => return Ok(true),
-            (Lazy::Nat, Lazy::Nat) | (Lazy::Int, Lazy::Int) => return Ok(true),
+            (Lazy::Interval(..), Lazy::Int) => return Ok(true),
             _ => {}
         }
     }

@@ -5,7 +5,7 @@ use std::rc::Rc;
 use crate::error::{Fault, R};
 use crate::eval::{Binding, Closure, Ctx, Effects, Env, Machine, lookup};
 use crate::ir::{Bi, Expr};
-use crate::value::{self, Lazy, Value, is_infinite, lazy_len};
+use crate::value::{self, Lazy, Value, is_unlisted, lazy_len};
 
 /// TLC's integers are 32-bit, and leaving that range is its error
 fn int(n: i64, what: &str) -> R<Value> {
@@ -167,8 +167,8 @@ impl<'p> Machine<'p> {
             Bi::Boolean => Ok(Value::set_sorted(vec![Value::FALSE, Value::TRUE])),
             Bi::Union => {
                 let (a, b) = (ev(0)?, ev(1)?);
-                let infinite = |v: &Value| matches!(v, Value::Lazy(l) if is_infinite(l));
-                if (infinite(&a) && b.is_set()) || (infinite(&b) && a.is_set()) {
+                let unlisted = |v: &Value| matches!(v, Value::Lazy(l) if is_unlisted(l));
+                if (unlisted(&a) && b.is_set()) || (unlisted(&b) && a.is_set()) {
                     return Ok(Value::Lazy(Rc::new(Lazy::Cup(a, b))));
                 }
                 let mut xs = a.members()?.to_vec();
@@ -178,7 +178,7 @@ impl<'p> Machine<'p> {
             Bi::Intersect => {
                 let (a, b) = (ev(0)?, ev(1)?);
                 let (small, other) = match (&a, &b) {
-                    (Value::Lazy(l), _) if is_infinite(l) => (b.clone(), a.clone()),
+                    (Value::Lazy(l), _) if is_unlisted(l) => (b.clone(), a.clone()),
                     _ => (a.clone(), b.clone()),
                 };
                 let mut out = Vec::new();
@@ -194,7 +194,7 @@ impl<'p> Machine<'p> {
                 if !b.is_set() {
                     return Err(Fault::eval(format!("Attempted to use {b} as a set")));
                 }
-                if matches!(&a, Value::Lazy(l) if is_infinite(l)) {
+                if matches!(&a, Value::Lazy(l) if is_unlisted(l)) {
                     return Ok(Value::Lazy(Rc::new(Lazy::Diff(a, b))));
                 }
                 let mut out = Vec::new();
@@ -332,8 +332,8 @@ impl<'p> Machine<'p> {
                 Value::Set(xs) => count(xs.len() as u64, "Cardinality"),
                 Value::Lazy(l) => match lazy_len(&l)? {
                     Some(n) => count(n, "Cardinality"),
-                    None if is_infinite(&l) => Err(Fault::eval(format!(
-                        "Attempted to compute the cardinality of the infinite set {}",
+                    None if is_unlisted(&l) => Err(Fault::unsupported(format!(
+                        "computing Cardinality of the non-enumerable set {}",
                         Value::Lazy(l.clone())
                     ))),
                     None => Err(Fault::eval(

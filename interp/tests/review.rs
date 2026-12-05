@@ -856,3 +856,31 @@ fn a_cyclic_definition_under_unchanged_is_refused() {
         run("RecursiveUnchanged")
     );
 }
+
+#[test]
+fn non_enumerable_subseteq_left_operands_are_refused() {
+    // TLC exits 75 ("Attempted to evaluate an expression of form S \subseteq T, but S was not
+    // enumerable") on `Nat \subseteq Int`, `Nat \subseteq Nat`, and `Int \subseteq Int`;
+    // the interpreter refuses rather than answering TRUE
+    for name in ["NatSubsetInt", "NatSubsetNat", "IntSubsetInt"] {
+        let got = run(name);
+        assert!(
+            matches!(got, Err(Stop::Unsupported(_))),
+            "{name}: expected Unsupported, got {got:?}"
+        );
+    }
+}
+
+#[test]
+fn seq_empty_stays_non_enumerable_while_keeping_membership_and_finiteness() {
+    // TLC exits 75 on enumerating `Seq({})`, `Cardinality(Seq({}))`, and `Seq({}) = {<<>>}`,
+    // while accepting `\in`, `IsFiniteSet`, `Seq(S) = Seq(T)`, and finite interval `\subseteq`
+    for name in ["SeqEmptyInit", "SeqEmptyCard", "SeqEmptyEq"] {
+        let got = run(name);
+        assert!(
+            matches!(got, Err(Stop::Unsupported(_))),
+            "{name}: expected Unsupported, got {got:?}"
+        );
+    }
+    assert_eq!(passed("SeqEmptyCompat"), (1, 2, 1));
+}
