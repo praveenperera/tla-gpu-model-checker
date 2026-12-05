@@ -920,11 +920,18 @@ fn run_cli<M: Registry>(cli: Cli) -> Result<u8> {
                 if let (Some(o), Some(f)) = (out.as_object_mut(), stop.fault) {
                     o.insert("violation".into(), f.violation());
                 }
-                // a breadth-first search reports no summary, so its counts as the failing
-                // level started stand in for TLC's totals at the stop
+                // a breadth-first search reports no summary: its totals at the failure a scan
+                // in TLC's order settled, or else its counts as the failing level started,
+                // stand in for TLC's totals at the stop
                 if stop.summary.is_none()
-                    && let (Some(o), Some(at)) = (out.as_object_mut(), progress::last_level())
+                    && let (Some(o), Some(mut at)) = (out.as_object_mut(), progress::last_level())
                 {
+                    if let Some(c) = stop.at {
+                        at["depth"] = c.depth.into();
+                        at["generated"] = c.generated.into();
+                        at["distinct"] = c.distinct.into();
+                        at["queue"] = c.queue.into();
+                    }
                     o.insert("stopped_bfs".into(), at);
                 }
                 if out.as_object().is_some_and(|o| !o.is_empty()) {

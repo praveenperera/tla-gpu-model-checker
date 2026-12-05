@@ -10,7 +10,7 @@ use warpspec_lir::gpu::Blocker;
 
 use crate::eligibility;
 use crate::outcome::{EvalError, IntError, OverflowAt, Stop, StopKind, Verdict, generator_failure};
-use warpspec_trace::gen_meta::GenMeta;
+use warpspec_trace::gen_meta::{GenMeta, InitCut};
 
 /// How the generator encodes an integer whose type and constraints leave a side open
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -164,6 +164,10 @@ pub struct Generated {
     /// every state or over the orbits; None for a model without both
     #[serde(default)]
     pub under_symmetry: Option<crate::symmetry_liveness::UnderSymmetry>,
+    /// What the model leaves out of Init after the first initial state that fails an
+    /// invariant, which a `--continue` search or a simulation cannot do without
+    #[serde(default)]
+    pub init_cut: InitCut,
     /// The overflow sites the model's failed checks name, which say what value left the
     /// encoding when a run stops on an overflow
     #[serde(default)]
@@ -427,6 +431,7 @@ fn run(
         effects: said.effects.clone(),
         actions: meta.actions,
         under_symmetry: meta.symmetry_liveness,
+        init_cut: meta.init_cut,
         sites: meta.sites,
         seconds,
         io_record: record.filter(|r| r.is_file()).map(Path::to_path_buf),

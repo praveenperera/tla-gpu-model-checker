@@ -111,6 +111,12 @@ fn lower_text(src: &str, keep_pruned: bool) -> R<Module> {
         one_worker: m.consts.contains_key("RT_ONE_WORKER") && m.int_const("RT_ONE_WORKER")? != 0,
         init_error: m.init_error.clone(),
         init_constraint_error: m.init_constraint_error.clone(),
+        // a model with none, or from an older generator, leaves the constant out
+        init_property_first: if m.consts.contains_key("INIT_PROPERTY_FIRST") {
+            u32_of("INIT_PROPERTY_FIRST")?
+        } else {
+            0
+        },
     };
     // the atoms only the liveness pass reads: outside the subset, they are left out with the
     // reason, so the safety search still lowers

@@ -1,0 +1,115 @@
+//! The counts a search that stops on an invariant reports are the ones TLC's search had when
+//! it stopped. A level checked in TLC's order once stopped with the counts of the level before
+//! it, or with the whole level's, so the closing totals said more or fewer states than TLC's
+
+use std::path::Path;
+use std::process::Command;
+
+use serde_json::Value;
+
+use crate::harness::{cache_dir, generator, json, run, stdout};
+use crate::support::{BACKENDS, arg, write_spec};
+
+/// A makes x = 1, which fails InvA, before B makes x = 2, which fails InvB, checked first,
+/// and C raises an Assert
+const SPEC: &str = "---- MODULE MixedOrder ----
+EXTENDS Integers, TLC
+VARIABLE x
+Init == x = 0
+A == x = 0 /\\ x' = 1
+B == x = 0 /\\ x' = 2
+C == x = 0 /\\ Assert(FALSE, \"later\") /\\ x' = 3
+Next == A \\/ B \\/ C
+InvB == x # 2
+InvA == x # 1
+====
+";
+
+const CFG: &str = "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\nINVARIANTS InvB InvA\n";
+
+/// `warpspec tlc` on `backend` in `dir`, as TLC is run there
+fn tlc(dir: &Path, backend: &str) -> (Option<i32>, String) {
+    let out = Command::new(env!("CARGO_BIN_EXE_warpspec"))
+        .args(["tlc", "-config", "MixedOrder.cfg", "MixedOrder"])
+        .env("WARPSPEC_GEN", generator())
+        .env("WARPSPEC_CACHE_DIR", cache_dir())
+        .env("WARPSPEC_NO_GPU", "1")
+        .env("WARPSPEC_CPU_BACKEND", backend)
+        .current_dir(dir)
+        .output()
+        .expect("run warpspec tlc");
+    (out.status.code(), stdout(&out))
+}
+
+/// TLC 2.19 generates x = 1 from A first, reports InvA with trace x = 0, 1 (exit 12), and
+/// closes with "2 states generated, 2 distinct states found, 0 states left on queue" at
+/// depth 2: the stop is counted where it happened, not at the level's end or start
+#[test]
+fn a_violation_reports_the_counts_where_the_search_stopped() {
+    let modes: [&[&str]; 3] = [
+        &[],
+        &["--compact", "16"],
+        &[
+            "--compact",
+            "16",
+            "--slots",
+            "64",
+            "--spill-ram",
+            "0",
+            "--spill",
+            "SPILL",
+        ],
+    ];
+    for b in BACKENDS {
+        for mode in modes {
+            let at = format!("{b} {mode:?}");
+            let dir = tempfile::tempdir().expect("a temp dir");
+            let (p, c) = write_spec(dir.path(), "MixedOrder", SPEC, CFG);
+            let spill = dir.path().join("spill");
+            let mut args = vec![
+                "check",
+                arg(&p),
+                arg(&c),
+                "--cpu",
+                "--cpu-backend",
+                b,
+                "--json",
+            ];
+            for a in mode {
+                args.push(if *a == "SPILL" { arg(&spill) } else { a });
+            }
+            let out = run(&args);
+            let v = json(&out);
+            assert_eq!(out.status.code(), Some(12), "{at}: {v}");
+            assert_eq!(v["violation"]["property"], "InvA", "{at}: {v}");
+            let xs: Vec<i64> = v["trace"]
+                .as_array()
+                .expect("a trace")
+                .iter()
+                .map(|s| s["vars"]["x"].as_i64().expect("x"))
+                .collect();
+            assert_eq!(xs, [0, 1], "{at}: {v}");
+            assert_eq!(v["trace"][1]["action"], "A", "{at}: {v}");
+            let stop = &v["runner"]["stopped_bfs"];
+            let totals: Vec<Value> = ["generated", "distinct", "queue", "depth"]
+                .iter()
+                .map(|k| stop[*k].clone())
+                .collect();
+            assert_eq!(totals, [2, 2, 0, 2].map(Value::from), "{at}: {v}");
+        }
+
+        let dir = tempfile::tempdir().expect("a temp dir");
+        write_spec(dir.path(), "MixedOrder", SPEC, CFG);
+        let (code, out) = tlc(dir.path(), b);
+        assert_eq!(code, Some(12), "{b}: {out}");
+        assert!(out.contains("Invariant InvA is violated"), "{b}: {out}");
+        assert!(
+            out.contains("2 states generated, 2 distinct states found, 0 states left on queue."),
+            "{b}: {out}"
+        );
+        assert!(
+            out.contains("The depth of the complete state graph search is 2."),
+            "{b}: {out}"
+        );
+    }
+}

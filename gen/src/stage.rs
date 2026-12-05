@@ -636,9 +636,15 @@ pub struct Gen<'a> {
     /// (`startup_defs`), in module order: a use reads the value computed then, so an
     /// invariant, constraint or action never inlines one and prints again for each state
     pub startup: Vec<String>,
-    /// The shaped values (preserving record field order) captured for `startup` definitions
-    /// when evaluated once at startup, reused by `ALIAS` without re-evaluating their bodies
-    pub(crate) startup_shapes: RefCell<HashMap<String, crate::alias::Shaped>>,
+    /// What the startup pass did with each `startup` definition it evaluated: one it cached
+    /// keeps its value and record field order, which `ALIAS` reuses without evaluating its
+    /// body again; one it could not cache is computed at each use, as TLC does. A definition
+    /// the pass has not reached is absent
+    pub(crate) startup_done: RefCell<HashMap<String, crate::alias::StartupDef>>,
+    /// Values a caller already computed for particular nodes (`Gen::with_known`), each
+    /// returned once by the next `ev` of its node instead of evaluating it again, so an
+    /// expression that prints or writes a file runs once when its parent is evaluated after it
+    pub(crate) known: RefCell<Vec<(usize, V)>>,
     /// `--tlc-ints`: an integer overflow TLC raises in an action is its error wherever it is
     /// reached, so one no guard precedes is checked as the model runs instead of stopping
     /// generation
@@ -11843,6 +11849,9 @@ impl<'a> Gen<'a> {
     // ---- the evaluator ------------------------------------------------------------
 
     pub fn ev(&self, cx: &mut Cx, env: &Env<'a>, e: &'a Ast) -> R<V> {
+        if let Some(v) = self.take_known(e) {
+            return Ok(v);
+        }
         // what `e` stages reads its value, but where `passing` says otherwise
         let at = STORED.with(|s| s.replace(false));
         let up = HERE.with(|h| h.replace(at));
@@ -11850,6 +11859,38 @@ impl<'a> Gen<'a> {
         HERE.with(|h| h.set(up));
         STORED.with(|s| s.set(at));
         r
+    }
+
+    /// The value [`Gen::with_known`] holds for node `e`, taken so a second evaluation of
+    /// the node evaluates it
+    fn take_known(&self, e: &'a Ast) -> Option<V> {
+        let mut known = self.known.borrow_mut();
+        if known.is_empty() {
+            return None;
+        }
+        let addr = e as *const Ast as usize;
+        let at = known.iter().position(|(a, _)| *a == addr)?;
+        Some(known.remove(at).1)
+    }
+
+    /// Runs `f`, in which the first evaluation of each node of `values` gives the value
+    /// paired with it rather than evaluating the node: a caller that evaluated a condition or
+    /// an argument and then evaluates the expression around it in the same scope reuses the
+    /// value, and so runs the node's prints, file writes and checks once. Calls do not nest:
+    /// `f` evaluates, and evaluation never shapes
+    pub(crate) fn with_known<T>(&self, values: Vec<(&'a Ast, V)>, f: impl FnOnce() -> T) -> T {
+        let held = std::mem::replace(
+            &mut *self.known.borrow_mut(),
+            values
+                .into_iter()
+                .map(|(e, v)| (e as *const Ast as usize, v))
+                .collect(),
+        );
+        debug_assert!(held.is_empty(), "with_known nests");
+        let out = f();
+        // a node `f` never reached keeps no value past it
+        self.known.borrow_mut().clear();
+        out
     }
 
     #[inline(always)]

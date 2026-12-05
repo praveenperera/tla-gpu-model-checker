@@ -22,7 +22,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use color_eyre::eyre::{Result, WrapErr, bail, eyre};
 use serde_json::{Map, Value, json};
 
-use crate::generated::{Failed, Fault, GenSink, InvFailure, OverflowAction, Spec};
+use crate::generated::{Failed, Fault, GenSink, InvFailure, OverflowAction, Spec, StopCounts};
 
 /// The kind of a compound TLA+ value, as a model's `trace::Kind`
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -324,6 +324,8 @@ struct Collect<St> {
     kids: Vec<St>,
     overflowed: bool,
     pruned: Vec<u32>,
+    /// The successors generated since it was made, as TLC counts them generated
+    generated: u64,
 }
 
 impl<St> Collect<St> {
@@ -332,6 +334,7 @@ impl<St> Collect<St> {
             kids: Vec::new(),
             overflowed: false,
             pruned: Vec::new(),
+            generated: 0,
         }
     }
 
@@ -343,7 +346,9 @@ impl<St> Collect<St> {
 }
 
 impl<St: Copy> GenSink<St> for Collect<St> {
-    fn generated(&mut self) {}
+    fn generated(&mut self) {
+        self.generated += 1;
+    }
 
     fn emit(&mut self, s: &St) {
         self.kids.push(*s);
@@ -367,6 +372,8 @@ struct ChunkOut<St> {
     dead: Option<usize>,
     over: Option<usize>,
     pruned: Vec<(u32, usize)>,
+    /// The successors the chunk's states generated, as TLC counts them generated
+    generated: u64,
 }
 
 /// States of one level are expanded in chunks of this many
@@ -412,7 +419,9 @@ fn expand<P: Spec>(
                             dead: None,
                             over: None,
                             pruned: Vec::new(),
+                            generated: 0,
                         };
+                        let before = sink.generated;
                         for (i, (s, _)) in level.iter().enumerate().skip(c * CHUNK).take(CHUNK) {
                             sink.clear();
                             if P::successors(s, false, &mut sink) == 0
@@ -441,6 +450,7 @@ fn expand<P: Spec>(
                             }
                         }
 
+                        out.generated = sink.generated - before;
                         held.fetch_add(out.kids.len(), Ordering::Relaxed);
                         mine.push((c, out));
                     }
@@ -486,6 +496,8 @@ enum End {
 /// The sink of `expand_in_order`: each successor not seen before, with its invariants checked
 /// as Next generates it
 struct InOrder<'a, P: Spec> {
+    /// The successors generated so far, as TLC counts them generated
+    generated: u64,
     seen: &'a FpSet,
     here: FpSet,
     kids: Vec<(P::St, u64, u32, usize)>,
@@ -497,7 +509,9 @@ struct InOrder<'a, P: Spec> {
 }
 
 impl<P: Spec> GenSink<P::St> for InOrder<'_, P> {
-    fn generated(&mut self) {}
+    fn generated(&mut self) {
+        self.generated += 1;
+    }
 
     fn emit(&mut self, t: &P::St) {
         if self.kids.len() > self.cap {
@@ -525,8 +539,8 @@ impl<P: Spec> GenSink<P::St> for InOrder<'_, P> {
 /// of the level was expanded with. `want` holds the invariant codes a pruned successor may
 /// fail with, as for `expand`
 fn expand_in_order<P: Spec>(level: &[(P::St, usize)], seen: &FpSet, cap: usize, scan: bool, want: &[u32], regs: &mut Vec<BTreeMap<i64, i64>>) -> Expanded<P::St> {
-    let mut sink = InOrder::<P> { seen, here: FpSet::default(), kids: Vec::new(), parent: 0, overflowed: false, cap, pruned: Vec::new() };
-    let mut out = ChunkOut { kids: Vec::new(), dead: None, over: None, pruned: Vec::new() };
+    let mut sink = InOrder::<P> { generated: 0, seen, here: FpSet::default(), kids: Vec::new(), parent: 0, overflowed: false, cap, pruned: Vec::new() };
+    let mut out = ChunkOut { kids: Vec::new(), dead: None, over: None, pruned: Vec::new(), generated: 0 };
     for (i, (s, _)) in level.iter().enumerate() {
         if sink.kids.len() > cap && !scan {
             break;
@@ -554,6 +568,7 @@ fn expand_in_order<P: Spec>(level: &[(P::St, usize)], seen: &FpSet, cap: usize, 
 
     let full = sink.kids.len() > cap;
     out.kids = sink.kids;
+    out.generated = sink.generated;
     Expanded { chunks: vec![out], full }
 }
 
@@ -846,8 +861,9 @@ pub fn init_first<P: Spec>(checks: PrunedChecks) -> Option<(u32, InvariantEnd)> 
 /// build its successors
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LevelFirst {
-    /// A new successor that fails an invariant with `code` at `end`
-    Invariant { code: u32, end: InvariantEnd },
+    /// A new successor that fails an invariant with `code` at `end`, with the search's
+    /// totals where TLC stops on it
+    Invariant { code: u32, end: InvariantEnd, at: StopCounts },
     /// An error TLC raises too, such as a false Assert, which every layout raises
     Error,
     /// A value outside the state encoding, which a wider layout may hold and TLC carries on
@@ -866,9 +882,14 @@ enum Met {
     Other,
 }
 
-/// Records the first failure a state's successors meet, in the order `successors` builds them
+/// Records the first failure a state's successors meet, in the order `successors` builds them,
+/// and what TLC counts up to it
 struct FirstMet<'a, P: Spec> {
     met: Option<Met>,
+    /// The successors generated before the first failure and with it, as TLC counts them
+    generated: u64,
+    /// The new successors kept before the first failure, and the failing one where kept
+    new: u64,
     checks: PrunedChecks,
     /// The states of the levels before, whose invariants TLC does not check again
     seen: &'a FpSet,
@@ -885,11 +906,19 @@ impl<P: Spec> FirstMet<'_, P> {
 }
 
 impl<P: Spec> GenSink<P::St> for FirstMet<'_, P> {
-    fn generated(&mut self) {}
+    // TLC counts each successor as it generates it, so nothing after its stop counts
+    fn generated(&mut self) {
+        if self.met.is_none() {
+            self.generated += 1;
+        }
+    }
 
     fn emit(&mut self, t: &P::St) {
         let fp = P::fingerprint(t);
         let new = !self.seen.contains(&fp) && self.here.insert(fp);
+        if new && self.met.is_none() {
+            self.new += 1;
+        }
         if new {
             let code = P::invariants_hold(t);
             if code != 0 {
@@ -925,12 +954,16 @@ pub fn level_first<P: Spec>(threads: usize, checks: PrunedChecks) -> Option<Leve
     crate::rt::set_level(0);
     let mut level: Vec<(P::St, usize)> = P::init().iter().filter(|s| seen.insert(P::fingerprint(s))).map(|s| (*s, usize::MAX)).collect();
     let mut d = 0u64;
+    // the states generated before the level being expanded, Init's as TLC counts them included
+    let mut generated = P::meta().init_generated;
     while !level.is_empty() {
         crate::rt::set_level(d + 1);
         let mut regs = Vec::new();
         let expanded = if in_order { expand_in_order::<P>(&level, &seen, usize::MAX, true, &[], &mut regs) } else { expand::<P>(&level, &seen, threads, usize::MAX, true, &[]) };
         if expanded.chunks.iter().any(|o| o.over.is_some()) {
             let mut here = FpSet::default();
+            // the new states the level's successors found before the one the search stops on
+            let mut found = 0u64;
             for (i, (s, _)) in level.iter().enumerate() {
                 // each state's slots read the registers the search expanded it with
                 let restore = || {
@@ -940,20 +973,33 @@ pub fn level_first<P: Spec>(threads: usize, checks: PrunedChecks) -> Option<Leve
                     crate::rt::expand_begin();
                 };
                 restore();
-                let mut first = FirstMet::<P> { met: None, checks, seen: &seen, here: &mut here, spec: std::marker::PhantomData };
+                let mut first = FirstMet::<P> { met: None, generated: 0, new: 0, checks, seen: &seen, here: &mut here, spec: std::marker::PhantomData };
                 P::successors(s, false, &mut first);
+                generated = generated.saturating_add(first.generated);
+                found += first.new;
+                // TLC's totals where it stops on a successor of the level's state `i`: the
+                // states found so far, the failing one if kept, and on its queue the level's
+                // states after `i` and the new ones before the failing one
+                let at = |failing_kept: bool| StopCounts {
+                    depth: d + 2,
+                    generated,
+                    distinct: seen.len() as u64 + found,
+                    queue: (level.len() - i - 1) as u64 + found - u64::from(failing_kept),
+                };
                 match first.met {
                     None => {}
                     Some(Met::KeptInvariant { code, fp }) => {
                         return Some(LevelFirst::Invariant {
                             code,
                             end: InvariantEnd::Kept { depth: d as usize + 1, fp },
+                            at: at(true),
                         });
                     }
                     Some(Met::PrunedInvariant { code }) => {
                         return Some(LevelFirst::Invariant {
                             code,
                             end: InvariantEnd::Pruned { parent_depth: d as usize, parent: i },
+                            at: at(false),
                         });
                     }
                     Some(Met::Other) => return Some(LevelFirst::Unsettled),
@@ -971,6 +1017,7 @@ pub fn level_first<P: Spec>(threads: usize, checks: PrunedChecks) -> Option<Leve
         }
         let mut next = Vec::new();
         for o in expanded.chunks {
+            generated = generated.saturating_add(o.generated);
             for (t, fp, _, parent) in o.kids {
                 if seen.insert(fp) {
                     next.push((t, parent));
@@ -2235,6 +2282,7 @@ pub(crate) mod tests {
             symmetry: false,
             init_generated: 1,
             init_error: None,
+            init_property_first: None,
             view: false,
             invariant_names: &["A", "B"],
             inv_eval_error: 1 << 31,
@@ -2278,8 +2326,11 @@ pub(crate) mod tests {
                     return 0;
                 }
                 // First -> x=1 (fails B, code 2), Second -> x=2 (fails A, code 1), Crash -> Assert
+                sink.generated();
                 sink.emit(&[1]);
+                sink.generated();
                 sink.emit(&[2]);
+                sink.generated();
                 sink.overflow();
                 2
             }
@@ -2350,6 +2401,9 @@ pub(crate) mod tests {
                     depth: 1,
                     fp: MultiInv::fingerprint(&[1]),
                 },
+                // TLC's totals at x = 1: Init's state and x = 1 generated and found, the one
+                // initial state expanded and x = 1 never queued
+                at: StopCounts { depth: 2, generated: 2, distinct: 2, queue: 0 },
             })
         );
 
@@ -2363,6 +2417,7 @@ pub(crate) mod tests {
                 fault: None,
                 summary: None,
                 initial: false,
+                at: None,
             };
             let err = traced::<MultiInv>(
                 Err(color_eyre::Report::new(initial_stop)),
@@ -2374,6 +2429,7 @@ pub(crate) mod tests {
             let stop = err.downcast::<Stopped>().expect("a Stopped report");
             assert_eq!(stop.cause, Cause::Invariant { code: 2, failure: InvFailure::Violated("B") });
             assert_eq!(stop.other & crate::ERR_ENCODING, 0);
+            assert_eq!(stop.at, Some(StopCounts { depth: 2, generated: 2, distinct: 2, queue: 0 }));
             if no_trace {
                 assert!(stop.trace.is_none());
             } else {

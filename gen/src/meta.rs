@@ -10,7 +10,9 @@ use std::sync::Mutex;
 
 use color_eyre::Result;
 use color_eyre::eyre::eyre;
-use warpspec_trace::gen_meta::{Effect, GenFailure, GenMeta, Site, Summary, UnderSymmetry};
+use warpspec_trace::gen_meta::{
+    Effect, GenFailure, GenMeta, InitCut, Site, Summary, UnderSymmetry,
+};
 
 /// The record so far, and where it goes; None for a run without `--meta-out`
 static META: Mutex<Option<(PathBuf, GenMeta)>> = Mutex::new(None);
@@ -22,9 +24,24 @@ fn with(f: impl FnOnce(&mut GenMeta)) {
     }
 }
 
+/// Writes the record to a file beside `path` and renames it over `path`, so a reader never
+/// sees half a record, and a file `path` already names, another link to it included, keeps
+/// its contents rather than being truncated in place
 fn write(path: &Path, meta: &GenMeta) -> Result<()> {
     let text = serde_json::to_string(meta)?;
-    std::fs::write(path, text).map_err(|e| eyre!("--meta-out {}: {e}", path.display()))
+    let err = |e: std::io::Error| eyre!("--meta-out {}: {e}", path.display());
+    let name = path
+        .file_name()
+        .ok_or_else(|| eyre!("--meta-out {} names no file", path.display()))?;
+    let mut tmp_name = std::ffi::OsString::from(".");
+    tmp_name.push(name);
+    tmp_name.push(format!(".{}.tmp", std::process::id()));
+    let tmp = path.with_file_name(tmp_name);
+    std::fs::write(&tmp, text).map_err(err)?;
+    std::fs::rename(&tmp, path).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp);
+        err(e)
+    })
 }
 
 /// Starts the record at `path`, writing the contract it is read under
@@ -85,6 +102,11 @@ pub fn sites(sites: Vec<Site>) {
 /// Next's actions in TLC's coverage order
 pub fn actions(actions: &[String]) {
     with(|m| m.actions = actions.to_vec());
+}
+
+/// What the model leaves out of Init after the first initial state that fails an invariant
+pub fn init_cut(cut: InitCut) {
+    with(|m| m.init_cut = cut);
 }
 
 /// The temporal checks under the cfg's SYMMETRY

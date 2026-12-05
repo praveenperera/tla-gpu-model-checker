@@ -201,6 +201,10 @@ pub struct SpecMeta {
     /// Where TLC stops computing the initial states after the last of `init()`, once those are
     /// checked (`init_error`)
     pub init_error: Option<InitStop>,
+    /// Which list holds the first initial state whose PROPERTY conjunct fails, where that
+    /// comes before every invariant failure among Init's states: a search that checks the
+    /// PROPERTIES reports it before any invariant, as TLC checks each initial state in turn
+    pub init_property_first: Option<InitClass>,
     /// Whether the cfg's VIEW fingerprints the states, so one fingerprint can stand for several
     pub view: bool,
     /// The cfg's invariants, in the order `invariants_hold` checks them
@@ -460,6 +464,22 @@ pub struct Stopped {
     /// Whether an initial state raised the invariant's evaluation error, which TLC reports as
     /// an error computing the initial states (exit 75) rather than evaluating the invariant
     pub initial: bool,
+    /// A breadth-first search's totals at the failure TLC stops on, where a scan in TLC's
+    /// order settled it; None leaves the counts the failing level started with
+    pub at: Option<StopCounts>,
+}
+
+/// A breadth-first search's totals where TLC stops on a failure in a level, as it prints them
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StopCounts {
+    /// The failing state's depth, counting the initial states as 1
+    pub depth: u64,
+    /// Every state generated up to the failing one and with it
+    pub generated: u64,
+    /// The distinct states found, the failing one included where the CONSTRAINT keeps it
+    pub distinct: u64,
+    /// The states found but not yet expanded, the failing one left out
+    pub queue: u64,
 }
 
 impl std::fmt::Display for Stopped {
@@ -505,7 +525,7 @@ pub(crate) fn check<P: Spec>(err: u64, inv: u32) -> Result<()> {
     match Cause::of::<P>(err, inv)? {
         Some(cause) => {
             let beside = if matches!(cause, Cause::Invariant { .. }) { err & ERR_ENCODING } else { 0 };
-            Err(Report::new(Stopped { cause, other: (err & !SPEC_ERRORS) | beside, trace: None, fault: None, summary: None, initial: false }))
+            Err(Report::new(Stopped { cause, other: (err & !SPEC_ERRORS) | beside, trace: None, fault: None, summary: None, initial: false, at: None }))
         }
         None => check_err(err),
     }
@@ -537,6 +557,35 @@ pub enum InitStop {
     /// reports it (starting [`INIT_EVAL_ERROR`]); unlike `Eval`, TLC's `-dfid` and `-simulate`
     /// check earlier initial states before stopping on it
     Constraint(&'static str),
+}
+
+/// Which of a model's lists holds an initial state: `init()`, the states the CONSTRAINT keeps,
+/// or `init_pruned`, the ones it prunes that fail a check
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InitClass {
+    Kept,
+    Pruned,
+}
+
+impl InitClass {
+    /// What a generated module's `INIT_PROPERTY_FIRST` says: 1 `init()`, 2 `init_pruned`, and
+    /// 0, which a model without the constant has, neither
+    pub const fn of(code: u32) -> Option<Self> {
+        match code {
+            1 => Some(Self::Kept),
+            2 => Some(Self::Pruned),
+            _ => None,
+        }
+    }
+
+    /// The code [`InitClass::of`] reads back
+    pub const fn code(class: Option<Self>) -> u32 {
+        match class {
+            None => 0,
+            Some(Self::Kept) => 1,
+            Some(Self::Pruned) => 2,
+        }
+    }
 }
 
 impl InitStop {
@@ -685,10 +734,11 @@ pub(crate) fn traced<P: Spec>(
     // first of the two TLC meets in the level is its verdict
     if trace_target.is_none() && matches!(stop.cause, Cause::Invariant { .. }) && stop.other & ERR_ENCODING != 0 {
         match exploring_again::<P, _>(threads, |threads| trace::level_first::<P>(threads, checks)) {
-            Some(trace::LevelFirst::Invariant { code, end }) => {
+            Some(trace::LevelFirst::Invariant { code, end, at }) => {
                 stop.cause = Cause::Invariant { code, failure: InvFailure::parse::<P>(code)? };
                 stop.other &= !ERR_ENCODING;
                 stop.initial = false;
+                stop.at = Some(at);
                 trace_target = Some(trace::Target::InvariantAt { code, end });
             }
             Some(trace::LevelFirst::Error) => {
@@ -776,6 +826,24 @@ macro_rules! init_stop_of {
             #[allow(unused_imports)]
             use $name::*;
             $crate::generated::InitStop::of($name::INIT_ERROR, INIT_EVAL_ERROR, INIT_CONSTRAINT_ERROR)
+        }
+    }};
+}
+
+/// Where generated module `$name`'s first initial PROPERTY failure is
+/// ([`SpecMeta::init_property_first`]): a model with none, or from an older generator, has no
+/// `INIT_PROPERTY_FIRST`. A glob import in the inner block shadows the outer default only when
+/// the module has the constant
+#[doc(hidden)]
+#[macro_export]
+macro_rules! init_property_first_of {
+    ($name:ident) => {{
+        #[allow(dead_code)]
+        const INIT_PROPERTY_FIRST: u32 = 0;
+        {
+            #[allow(unused_imports)]
+            use $name::*;
+            $crate::generated::InitClass::of(INIT_PROPERTY_FIRST)
         }
     }};
 }
@@ -883,6 +951,7 @@ macro_rules! models {
                         symmetry: $crate::symmetry_of!($name),
                         init_generated: $name::INIT_GENERATED,
                         init_error: $crate::init_stop_of!($name),
+                        init_property_first: $crate::init_property_first_of!($name),
                         view: $name::VIEW,
                         invariant_names: $name::INVARIANT_NAMES,
                         inv_eval_error: $name::INV_EVAL_ERROR,

@@ -250,3 +250,42 @@ fn a_startup_clock_definition_evaluates_before_assumes() {
         assert_eq!(v["violation"]["property"], "Post", "{b}: {v}");
     }
 }
+
+/// A record field ALIAS's shape check finds missing evaluated its operand once to look and
+/// again for the value, so an Assert in a startup definition wrote the file twice. TLC 2.19
+/// appends one row, so `Post` reads 1 row and is false (exit 10)
+#[test]
+fn a_startup_assert_writes_once() {
+    let tla = "---- MODULE DoubleWrite ----\nEXTENDS Integers, TLC, CSV\nVARIABLE x\nSetup == [ok |-> Assert(CSVWrite(\"%1$s\", <<1>>, \"events.csv\"), \"unexpected\"), a |-> 0]\nInit == x = Setup.a\nNext == UNCHANGED x\nPost == TLCGet(\"distinct\") = 1 /\\ CSVRecords(\"events.csv\") # 1\n====\n";
+    let cfg = "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\nPOSTCONDITION Post\n";
+    for b in BACKENDS {
+        for extra in [&[][..], &["--no-trace"][..]] {
+            let dir = tempdir().unwrap();
+            write_spec(dir.path(), "DoubleWrite", tla, cfg);
+            let (code, v) = check_in(dir.path(), "DoubleWrite", b, extra);
+            assert_eq!(code, Some(10), "{b} {extra:?}: {v}");
+            assert_eq!(
+                v["violation"]["kind"], "postcondition",
+                "{b} {extra:?}: {v}"
+            );
+            assert_eq!(v["violation"]["property"], "Post", "{b} {extra:?}: {v}");
+            assert_eq!(rows(dir.path(), "events.csv"), 1, "{b} {extra:?}");
+        }
+    }
+}
+
+/// The same twice-evaluated operand printed a startup PrintT twice; TLC 2.19 prints
+/// "started" once and finds no error in its 1 state
+#[test]
+fn a_startup_assert_prints_once() {
+    let tla = "---- MODULE DoublePrint ----\nEXTENDS Integers, TLC\nVARIABLE x\nSetup == [b |-> Assert(PrintT(\"started\"), \"unexpected\"), a |-> 0]\nInit == x = Setup.a\nNext == UNCHANGED x\n====\n";
+    let cfg = "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n";
+    for b in BACKENDS {
+        let dir = tempdir().unwrap();
+        write_spec(dir.path(), "DoublePrint", tla, cfg);
+        let (code, v) = check_in(dir.path(), "DoublePrint", b, &[]);
+        assert_eq!(code, Some(0), "{b}: {v}");
+        assert_eq!(v["prints"], serde_json::json!(["\"started\""]), "{b}: {v}");
+        assert_eq!(counts(&v).0, 1, "{b}: {v}");
+    }
+}

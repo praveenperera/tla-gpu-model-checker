@@ -9,7 +9,7 @@ use crate::cv::{CV, Sym, Univ};
 use crate::stage::{Kind, SparseHelpers, V};
 use crate::text;
 use crate::ty::{Lay, Pos, Ty};
-use crate::{InitFail, InitStop, Model, Pruned, Report, Slot};
+use crate::{InitClass, InitFail, InitStop, Model, Pruned, Report, Slot};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt::Write;
 use std::rc::Rc;
@@ -845,12 +845,15 @@ pub const FAULT_ASSERT: u32 = 3;
         Some(InitStop::Eval(why)) => why.as_str(),
         Some(InitStop::View | InitStop::Constraint(_)) | None => "",
     };
-    let init_constraint = match &m.init_error {
-        Some(InitStop::Constraint(why)) => why.as_str(),
-        Some(InitStop::View | InitStop::Eval(_)) | None => "",
-    };
-    writeln!(o, "/// TLC's error the branch of Init after the last of `INIT` raises, once `INIT` is checked, or\n/// empty where none does\npub const INIT_EVAL_ERROR: &str = {init_eval:?};").unwrap();
-    writeln!(o, "/// TLC's error evaluating a CONSTRAINT on the initial state after the last of `INIT`, once\n/// `INIT` is checked, or empty where none does\npub const INIT_CONSTRAINT_ERROR: &str = {init_constraint:?};").unwrap();
+    // the error quotes the spec's values, which reach the code only as a literal `text` writes
+    let init_eval = text::str_lit(init_eval);
+    writeln!(o, "/// TLC's error the branch of Init after the last of `INIT` raises, once `INIT` is checked, or\n/// empty where none does\npub const INIT_EVAL_ERROR: &str = {init_eval};").unwrap();
+    // left out where none is raised, which the runner reads as empty, so an unchanged model's
+    // code, and so the identity its checkpoints carry, is what it was before the constant
+    if let Some(InitStop::Constraint(why)) = &m.init_error {
+        let why = text::str_lit(why);
+        writeln!(o, "/// TLC's error evaluating a CONSTRAINT on the initial state after the last of `INIT`, once\n/// `INIT` is checked\npub const INIT_CONSTRAINT_ERROR: &str = {why};").unwrap();
+    }
     writeln!(o, "/// Whether the cfg's VIEW fingerprints the states, so one fingerprint can stand for several\npub const VIEW: bool = {};\n", m.view.is_some()).unwrap();
     let init_pruned: Vec<String> = m
         .init_pruned
@@ -864,6 +867,14 @@ pub const FAULT_ASSERT: u32 = 3;
             }
         })
         .collect();
+    // left out where none does, so an unchanged model hashes as it did before the constant
+    if let Some(class) = m.init_property_first {
+        let n = match class {
+            InitClass::Kept => 1,
+            InitClass::Pruned => 2,
+        };
+        writeln!(o, "/// Which list holds the first initial state whose PROPERTY conjunct fails, where that comes\n/// before every invariant failure among them: 1 `INIT`, 2 `INIT_PRUNED`\npub const INIT_PROPERTY_FIRST: u32 = {n};").unwrap();
+    }
     writeln!(o, "/// Init's states the CONSTRAINT prunes that fail a check TLC still makes on them, one\n/// code each: an `invariants_hold` code, or `PRUNED_PROPERTY` | 1 + an index into `live::INIT`\npub const INIT_PRUNED: &[u32] = &[{}];\n", init_pruned.join(", ")).unwrap();
     // the test gpu::oxide_pruned_checks makes: a `pruned_<k>` function or a pruned initial state
     let pruned_checks = m.slots.iter().any(|s| s.pruned.is_some()) || !m.init_pruned.is_empty();

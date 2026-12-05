@@ -52,6 +52,8 @@
 - Spec text that spells a generated helper's name no longer breaks the build, and deeply nested expressions no longer overflow the JIT's stack.
 - A string in a spec can no longer change a check's verdict by mimicking the generator's output, a sequence bound past 2^16 no longer wraps the layout into a false pass, and a local `Bags` or CommunityModules copy that changes an operator TLC runs as Java is refused.
 - POSTCONDITION, ALIAS and `--explain-error` read files as the check found them, a `CONSTRAINT` error on an initial state stops as TLC does, `--build-only` skips the constants' prints and writes, a failed `Assert` or another error beside a violation in the same level gives TLC's verdict instead of an encoding overflow, and a table too large for memory stops with an error instead of aborting.
+- Initial states are checked in Init's order, as TLC checks them: a state the `CONSTRAINT` prunes, an initial-state `PROPERTY` and a `CONSTRAINT`'s prints and errors on later states no longer change which violation is reported, and the closing counts of a search that stops on an invariant are the ones TLC reports. `--continue` and `--simulate` stop as unsupported where Init's order would make them differ from TLC. A record field or `Assert` in a constant definition no longer prints or writes twice.
+- `tla-gpu-gen --meta-out` refuses a hard link to the spec, the cfg or the model, and replaces the record rather than writing through a link.
 
 ## [0.2.1] - 2026-12-03
 

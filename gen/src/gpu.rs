@@ -152,6 +152,20 @@ pub(crate) fn init_raises(model: &Model) -> Option<Blocker> {
     )
 }
 
+/// The blocker for a GPU target when more than one initial state may fail an invariant in an
+/// order the generator could not settle: TLC stops at the first in Init order, while the GPU
+/// searches rank the initial states' failures by invariant; none otherwise
+pub(crate) fn init_seeds(model: &Model) -> Option<Blocker> {
+    model.init_unsettled_seeds.then(|| {
+        Blocker::new(
+            Kind::UnsupportedConstruct,
+            "more than one initial state may fail an invariant, and TLC reports the first in Init's order, which the GPU search, ranking them by invariant, does not keep",
+            "the CPU runner checks the initial states in Init's order, as TLC does",
+        )
+        .about(SubjectKind::Operator, "Init")
+    })
+}
+
 /// The blocker for a GPU target when an action of Next or a PROPERTY's `[][A]_v` conjunct can
 /// fail an Assert: the kernels report it as an encoding overflow or another error, while TLC
 /// exits 14 for it, which the CPU runner tells apart; none when nothing asserts

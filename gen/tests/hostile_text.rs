@@ -209,4 +209,78 @@ fn a_meta_record_never_overwrites_an_input_or_the_model() {
             );
         }
     }
+    // a hard link to an input names the same file by another path: its inode gives it away,
+    // and the input is left as it was
+    #[cfg(unix)]
+    for (input, owner) in [("Grid.cfg", "CFG"), ("Grid.tla", "SPEC")] {
+        for (name, text) in files {
+            std::fs::write(dir.join(name), text).unwrap();
+        }
+        let link = dir.join("record.json");
+        let _ = std::fs::remove_file(&link);
+        std::fs::hard_link(dir.join(input), &link).unwrap();
+        let out = Command::new(env!("CARGO_BIN_EXE_tla-gpu-gen"))
+            .args([
+                "--meta-out",
+                "record.json",
+                "Grid.tla",
+                "Grid.cfg",
+                "model.rs",
+            ])
+            .current_dir(&dir)
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(1), "{input}: {stderr}");
+        assert!(
+            stderr.contains(&format!(
+                "--meta-out record.json is the same file as {owner}"
+            )),
+            "{input}: {stderr}"
+        );
+        for (name, text) in files {
+            assert_eq!(
+                std::fs::read_to_string(dir.join(name)).unwrap(),
+                text,
+                "the link to {input} changed {name}"
+            );
+        }
+        std::fs::remove_file(&link).unwrap();
+    }
+
+    // a record written over a file another path links to replaces this path's entry, so the
+    // other link keeps its contents rather than being truncated in place
+    #[cfg(unix)]
+    {
+        for (name, text) in files {
+            std::fs::write(dir.join(name), text).unwrap();
+        }
+        let (kept, record) = (dir.join("kept.txt"), dir.join("record.json"));
+        let _ = std::fs::remove_file(&record);
+        std::fs::write(&kept, "another file's contents\n").unwrap();
+        std::fs::hard_link(&kept, &record).unwrap();
+        let out = Command::new(env!("CARGO_BIN_EXE_tla-gpu-gen"))
+            .args([
+                "--meta-out",
+                "record.json",
+                "Grid.tla",
+                "Grid.cfg",
+                "model.rs",
+            ])
+            .current_dir(&dir)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(
+            std::fs::read_to_string(&kept).unwrap(),
+            "another file's contents\n"
+        );
+        let record: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&record).unwrap()).unwrap();
+        assert_eq!(record["finished"], true);
+    }
 }

@@ -49,7 +49,7 @@ use warpspec_modules::Standard;
 use warpspec_syntax::lower::{Assume, Ast, Def, Module};
 use warpspec_syntax::resolved::Level;
 use warpspec_syntax::{Library, SearchDir, check_file};
-use warpspec_trace::gen_meta::{GenFailure, Site as MetaSite, Summary};
+use warpspec_trace::gen_meta::{GenFailure, InitCut, Site as MetaSite, Summary};
 
 #[derive(Clone, clap::Parser)]
 #[command(version)]
@@ -1583,8 +1583,11 @@ fn check_assumes<'a>(g: &Gen<'a>, modules: &'a [Module]) -> Result<()> {
 fn startup_pass(g: &Gen) {
     g.builtins.set_startup(true);
     alias::eval_startup(g);
+    // a definition the shaped pass evaluated is computed once here, as TLC computes it once
     for n in &g.startup {
-        let _ = g.ev(&mut Cx::default(), &None, &Ast::Ident(n.clone()));
+        if !g.startup_done.borrow().contains_key(n) {
+            let _ = g.ev(&mut Cx::default(), &None, &Ast::Ident(n.clone()));
+        }
     }
     g.builtins.set_startup(false);
 }
@@ -1932,6 +1935,230 @@ pub enum InitFail {
     Property { at: usize, error: bool },
 }
 
+/// Which of the model's lists holds an initial state: `INIT`, the states the CONSTRAINT
+/// keeps, or `INIT_PRUNED`, the ones it prunes that fail a check
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InitClass {
+    Kept,
+    Pruned,
+}
+
+/// What TLC's checks of one initial state find, in its order: the invariants, then the
+/// PROPERTIES' initial-state conjuncts
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum InitChecked {
+    Holds,
+    Fails(InitFail),
+    /// A check the generator cannot settle on the state, which the run makes instead
+    Undecided,
+}
+
+/// One initial state's checks to settle. `start` is where a state the CONSTRAINT prunes,
+/// which only the generator checks, leaves what the checks print and set; a kept state's
+/// checks run again in the model, so the generator keeps none of their effects
+struct InitCheck<'g, 'a, 's> {
+    g: &'g Gen<'a>,
+    assigns: &'g BTreeMap<String, V>,
+    invariants: &'g [(String, &'a Ast, Env<'a>)],
+    live: &'g liveness::Live<'a>,
+    start: Option<&'s mut Vec<rt::Start>>,
+}
+
+/// TLC's checks of one initial state, in its order. A state the CONSTRAINT prunes must be
+/// settled, so a check the generator cannot evaluate to a constant stops the generation; on
+/// a kept state it is [`InitChecked::Undecided`], as is one that reads or sets TLC's
+/// registers, which the run reads as it checks the state, or one whose evaluation would
+/// print, read or write a file through TLC's Java a second time
+fn init_checks(c: InitCheck<'_, '_, '_>) -> Result<InitChecked> {
+    let InitCheck {
+        g,
+        assigns,
+        invariants,
+        live,
+        start,
+    } = c;
+    let kept = start.is_none();
+    let effects = std::cell::RefCell::new(Vec::new());
+    let mut acts = HashMap::new();
+    // whether the check fails on the state: Some(true) where evaluating it raises TLC's
+    // error, which a value that is no Boolean is too; None in the outer Option where the
+    // generator cannot tell on a kept state
+    let fails = |what: &str, env: &Env<'_>, p: &Ast| -> Result<Option<Option<bool>>> {
+        let mut cx = Cx {
+            init: true,
+            when: rt::When::InitState,
+            assigns: assigns.clone(),
+            ..Default::default()
+        };
+        let held = if kept {
+            let (held, used) = g.rt.probe(|| g.ev(&mut cx, env, p));
+            if used {
+                return Ok(None);
+            }
+            held
+        } else {
+            let held = g.ev(&mut cx, env, p);
+            effects.borrow_mut().append(&mut cx.effects.take_start());
+            held
+        };
+        // the state's values are constants, so a check that is simply false, such as a
+        // failed Assert's, is one TLC raises evaluating it
+        let raised = cx.checks.iter().any(|(c, k)| c == "false" && k.raises());
+        Ok(Some(match held {
+            _ if raised => Some(true),
+            Ok(V::C(CV::Bool(x))) if cx.checks.is_empty() => (!x).then_some(false),
+            Ok(V::C(_)) if cx.checks.is_empty() => Some(true),
+            Err(m) if m.starts_with(EVAL_ERROR) => Some(true),
+            _ if kept => return Ok(None),
+            Ok(v) => bail!(
+                "{what} on an initial state the CONSTRAINT prunes, which TLC checks, is not a constant boolean: {v:?}"
+            ),
+            Err(m) => {
+                bail!("{what} on an initial state the CONSTRAINT prunes, which TLC checks: {m}")
+            }
+        }))
+    };
+    // a kept state's check that calls TLC's Java would run it here and again in the model
+    let mut java = |p: &Ast| {
+        let mut names = BTreeSet::new();
+        idents(p, &mut names);
+        names.iter().any(|n| reach(n, g, &mut acts).0)
+    };
+    let mut fail = None;
+    for (i, (n, p, env)) in invariants.iter().enumerate() {
+        if kept && java(p) {
+            return Ok(InitChecked::Undecided);
+        }
+        match fails(&format!("invariant {n}"), env, p)? {
+            None => return Ok(InitChecked::Undecided),
+            Some(Some(error)) => {
+                fail = Some(InitFail::Invariant { at: i, error });
+                break;
+            }
+            Some(None) => {}
+        }
+    }
+    if fail.is_none() {
+        for (k, (n, a)) in live.inits.iter().enumerate() {
+            let at = &live.state[*a];
+            if kept && java(at.ast) {
+                return Ok(InitChecked::Undecided);
+            }
+            match fails(&format!("PROPERTY {n}"), &at.env, at.ast)? {
+                None => return Ok(InitChecked::Undecided),
+                Some(Some(error)) => {
+                    fail = Some(InitFail::Property { at: k, error });
+                    break;
+                }
+                Some(None) => {}
+            }
+        }
+    }
+    if let Some(start) = start {
+        start.append(&mut effects.into_inner());
+    }
+    Ok(fail.map_or(InitChecked::Holds, InitChecked::Fails))
+}
+
+/// Where TLC's checks of Init's states stop, as the generator finds them in Init order: TLC
+/// checks each state as Init finds it and stops at the first failure, before Init prints or
+/// raises anything for a later state. The run checks the states it is given after Init's
+/// prints, kept ones before pruned ones, invariants before PROPERTIES, so the generator cuts
+/// Init's states at the first that fails an invariant, leaving that one failure last; marks
+/// a PROPERTY that fails before it, which the searches that check PROPERTIES report first;
+/// and refuses an order the run cannot keep
+#[derive(Default)]
+struct InitOrder {
+    /// The first state with a PROPERTY conjunct that fails while its invariants hold, and
+    /// how many of the effects the run replays came before its checks ended
+    property: Option<(InitClass, usize)>,
+    /// How many effects came before the first state whose checks the generator could not
+    /// settle ended
+    undecided: Option<usize>,
+    /// Whether a state failed after one the generator could not settle
+    failed_after_undecided: bool,
+    /// How many of the states the CONSTRAINT keeps may fail an invariant, as far as the
+    /// generator can tell
+    seeds_may_fail: usize,
+}
+
+impl InitOrder {
+    /// Records that a state in `class` fails `f`, with `effects` effects so far; true where
+    /// TLC stops at it whatever the run checks, which is where the states are cut
+    fn met(&mut self, f: InitFail, class: InitClass, effects: usize) -> bool {
+        self.failed_after_undecided |= self.undecided.is_some();
+        match f {
+            InitFail::Invariant { .. } => true,
+            InitFail::Property { .. } => {
+                self.property.get_or_insert((class, effects));
+                false
+            }
+        }
+    }
+
+    /// Records a state whose checks the generator could not settle, with `effects` effects
+    /// so far
+    fn undecided(&mut self, effects: usize) {
+        self.undecided.get_or_insert(effects);
+    }
+
+    /// Records a state the CONSTRAINT keeps, which `may` fail an invariant
+    fn seed_may_fail(&mut self, may: bool) {
+        self.seeds_may_fail += usize::from(may);
+    }
+
+    /// Where the first PROPERTY failure comes before every invariant failure, once all of
+    /// Init's states up to the cut, with `effects` effects, are seen; `properties` where the
+    /// model checks PROPERTIES' initial conjuncts. An order the run cannot keep stops the
+    /// generation
+    fn settle(self, effects: usize, properties: bool) -> Result<InitSettled> {
+        // a search that checks the PROPERTIES stops at the first failing one, before the
+        // effects of the states after it, which the run replays as it starts
+        if let Some((_, before)) = self.property
+            && effects > before
+        {
+            bail!(
+                "unsupported: a PROPERTY's initial predicate fails on an initial state, and \
+                 Init or the CONSTRAINT prints or sets TLC's registers on a later one: TLC's \
+                 search stops before those effects, which the run replays as it starts; check \
+                 it with TLC, or with --skip-liveness"
+            );
+        }
+        if let Some(before) = self.undecided {
+            if effects > before {
+                bail!(
+                    "unsupported: an invariant or PROPERTY the generator cannot evaluate on an \
+                     initial state may fail there, and Init or the CONSTRAINT prints or sets \
+                     TLC's registers on a later one: TLC stops before those effects if it \
+                     fails, and the run replays them as it starts; check it with TLC"
+                );
+            }
+            // the run checks every invariant before any PROPERTY, so a PROPERTY failing on
+            // the unsettled state would come after a later state's failure
+            if properties && self.failed_after_undecided {
+                bail!(
+                    "unsupported: a PROPERTY's initial predicate the generator cannot evaluate \
+                     on an initial state may fail there, before a later initial state fails a \
+                     check: the run checks every invariant before any PROPERTY, where TLC \
+                     checks each state's in turn; check it with TLC, or with --skip-liveness"
+                );
+            }
+        }
+        Ok(InitSettled {
+            property_first: self.property.map(|(class, _)| class),
+            unsettled_seeds: self.seeds_may_fail > 1,
+        })
+    }
+}
+
+/// What [`InitOrder::settle`] leaves the model to say
+struct InitSettled {
+    /// [`Model::init_property_first`]
+    property_first: Option<InitClass>,
+    /// [`Model::init_unsettled_seeds`]
+    unsettled_seeds: bool,
+}
+
 pub struct Model {
     pub layout: Layout,
     pub init: Vec<Vec<u64>>,
@@ -1939,6 +2166,18 @@ pub struct Model {
     /// The initial states the CONSTRAINT prunes that fail a check TLC makes on them: which
     /// check, and the state's values in layout order, for the counterexample trace
     pub init_pruned: Vec<(InitFail, Vec<CV>)>,
+    /// Which list holds the first initial state with a PROPERTY conjunct that fails, where
+    /// that comes before every initial state that fails an invariant: TLC's search stops
+    /// there, while its simulation, which checks no PROPERTY on the initial states, goes on
+    /// to the later ones the model keeps
+    pub init_property_first: Option<InitClass>,
+    /// What Init's states leave out where they end at the first that fails an invariant
+    pub init_cut: InitCut,
+    /// Whether more than one of the states the CONSTRAINT keeps may fail an invariant, which
+    /// the generator could not settle (under SYMMETRY, or a check it cannot evaluate): the
+    /// run must check them in Init order, which the GPU searches, ranking a level's
+    /// failures by invariant, do not
+    pub init_unsettled_seeds: bool,
     pub slots: Vec<Slot>,
     pub invariants: Invariants,
     /// The cfg's CONSTRAINT and ACTION_CONSTRAINT operators, in its order, each with its
@@ -2760,7 +2999,8 @@ fn new_gen<'a>(
         seeds,
         sparse: Default::default(),
         startup: Vec::new(),
-        startup_shapes: Default::default(),
+        startup_done: Default::default(),
+        known: Default::default(),
         tlc_ints: false,
     }
 }
@@ -3298,8 +3538,14 @@ fn compile_staged(
     // TLC checks each initial state's CONSTRAINT and invariants as Init finds it, so they read
     // the registers as Init's effects up to that state and the checks before it left them
     g.rt.restart();
-    // the Init branch that raises TLC's error after the states before it
+    // the first Init branch TLC never evaluates: the one that raises TLC's error after the
+    // states before it, or the one after the state whose invariant TLC stops on
     let mut cut = None;
+    // where TLC's checks of Init's states stop, as far as the generator can tell
+    let mut order = InitOrder::default();
+    // whether the CONSTRAINT made effects on the state whose invariant TLC stops on, which
+    // TLC's simulation, checking the invariants first, never makes
+    let mut cut_constrained = false;
     for (i, b) in init_brs.iter().enumerate() {
         if !b.pre.is_empty() || !b.post.is_empty() {
             bail!("Init has a guard that is not constant");
@@ -3385,7 +3631,9 @@ fn compile_staged(
                 break;
             }
         }
-        start.append(&mut cx.effects.take_start());
+        let mut constrained = cx.effects.take_start();
+        let made_effects = !constrained.is_empty();
+        start.append(&mut constrained);
         if let Some(why) = raised {
             if init.is_empty() && init_pruned.is_empty() {
                 flush_init_prints(&g.builtins, &start);
@@ -3411,50 +3659,14 @@ fn compile_staged(
         // TLC still checks the invariants and the PROPERTIES' initial-state conjuncts on it, so
         // the first that fails is recorded for the run to report
         if !ok {
-            // whether the check fails on the state: Some(true) where evaluating it raises
-            // TLC's error, which a value that is no Boolean is too
-            let mut fails = |what: &str, env: &Env, p: &Ast| -> Result<Option<bool>> {
-                let mut cx = Cx {
-                    init: true,
-                    when: rt::When::InitState,
-                    assigns: b.assigns.clone(),
-                    ..Default::default()
-                };
-                let held = g.ev(&mut cx, env, p);
-                start.append(&mut cx.effects.take_start());
-                // the state's values are constants, so a check that is simply false, such as
-                // a failed Assert's, is one TLC raises evaluating it
-                let raised = cx.checks.iter().any(|(c, k)| c == "false" && k.raises());
-                match held {
-                    _ if raised => Ok(Some(true)),
-                    Ok(V::C(CV::Bool(x))) if cx.checks.is_empty() => Ok((!x).then_some(false)),
-                    Ok(V::C(_)) if cx.checks.is_empty() => Ok(Some(true)),
-                    Err(m) if m.starts_with(EVAL_ERROR) => Ok(Some(true)),
-                    Ok(v) => bail!(
-                        "{what} on an initial state the CONSTRAINT prunes, which TLC checks, is not a constant boolean: {v:?}"
-                    ),
-                    Err(m) => bail!(
-                        "{what} on an initial state the CONSTRAINT prunes, which TLC checks: {m}"
-                    ),
-                }
-            };
-            let mut fail = None;
-            for (i, (n, p, env)) in inv_list.iter().enumerate() {
-                if let Some(error) = fails(&format!("invariant {n}"), env, p)? {
-                    fail = Some(InitFail::Invariant { at: i, error });
-                    break;
-                }
-            }
-            if fail.is_none() {
-                for (k, (n, a)) in live.inits.iter().enumerate() {
-                    let at = &live.state[*a];
-                    if let Some(error) = fails(&format!("PROPERTY {n}"), &at.env, at.ast)? {
-                        fail = Some(InitFail::Property { at: k, error });
-                        break;
-                    }
-                }
-            }
-            if let Some(f) = fail {
+            let checked = init_checks(InitCheck {
+                g: &g,
+                assigns: &b.assigns,
+                invariants: &inv_list,
+                live: &live,
+                start: Some(&mut start),
+            })?;
+            if let InitChecked::Fails(f) = checked {
                 let vals = lay
                     .vars
                     .iter()
@@ -3464,6 +3676,11 @@ fn compile_staged(
                     })
                     .collect();
                 init_pruned.push((f, vals));
+                if order.met(f, InitClass::Pruned, start.len()) {
+                    cut = Some(i + 1);
+                    cut_constrained = made_effects;
+                    break;
+                }
             }
             continue;
         }
@@ -3514,8 +3731,64 @@ fn compile_staged(
         }
         if seen.insert(words.clone()) {
             init.push(words);
+            // TLC checks the state as Init finds it, before the next, which the run cannot
+            // do in its place where the next prints or fails, so the generator settles it now
+            let checked = init_checks(InitCheck {
+                g: &g,
+                assigns: &b.assigns,
+                invariants: &inv_list,
+                live: &live,
+                start: None,
+            })?;
+            let stops = match checked {
+                InitChecked::Holds => false,
+                // under SYMMETRY TLC skips a state whose fingerprint an earlier one has, which
+                // only the model computes, so the run settles whether TLC checks this one
+                InitChecked::Fails(f) if cfg.symmetry.is_some() => {
+                    order.undecided(start.len());
+                    order.seed_may_fail(matches!(f, InitFail::Invariant { .. }));
+                    false
+                }
+                InitChecked::Fails(f) => {
+                    let stops = order.met(f, InitClass::Kept, start.len());
+                    order.seed_may_fail(stops);
+                    stops
+                }
+                InitChecked::Undecided => {
+                    order.undecided(start.len());
+                    order.seed_may_fail(true);
+                    false
+                }
+            };
+            if stops {
+                cut = Some(i + 1);
+                cut_constrained = made_effects;
+                break;
+            }
         }
     }
+    let InitSettled {
+        property_first: init_property_first,
+        unsettled_seeds: init_unsettled_seeds,
+    } = order.settle(start.len(), !live.inits.is_empty())?;
+    // what stopping on an invariant left out: TLC's search never evaluates the later
+    // branches, but its simulation computes all of Init, with the effects and errors of
+    // those branches, before it checks the first state
+    let init_cut = match (cut, init_error.is_none()) {
+        (Some(i), true) => {
+            let later = &init_brs[i..];
+            InitCut {
+                later_states: !later.is_empty(),
+                simulation_differs: cut_constrained
+                    || later.iter().any(|b| {
+                        !b.checks.is_empty()
+                            || !b.err_at.is_empty()
+                            || b.effects.start().iter().any(|x| !started.contains(&x.id))
+                    }),
+            }
+        }
+        _ => InitCut::default(),
+    };
     // TLC never evaluates the branches from the one that raised its error
     let mut init_brs = init_brs;
     if let Some(i) = cut {
@@ -4112,6 +4385,9 @@ fn compile_staged(
         layout,
         init,
         init_pruned,
+        init_property_first,
+        init_cut,
+        init_unsettled_seeds,
         init_generated,
         slots,
         invariants,
@@ -4896,21 +5172,48 @@ fn eval_alias(args: &Args, input: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Where `p` leads, to tell whether two paths name one file before either is written: the
-/// file's canonical path when it exists, else its directory's joined with its name, so
-/// `sub/../m.json` and `m.json` compare equal
-fn file_identity(p: &Path) -> PathBuf {
-    if let Ok(c) = p.canonicalize() {
-        return c;
+/// Which file a path names, to tell whether two paths name one file before either is written
+#[derive(Debug)]
+struct FileId {
+    /// The file's canonical path when it exists, else its directory's joined with its name,
+    /// so `sub/../m.json` and `m.json` compare equal
+    path: PathBuf,
+    /// The existing file's device and inode, which two hard links to it share though their
+    /// paths differ; None for a path with no file yet, which no other path can link to, and
+    /// on a platform without inodes
+    node: Option<(u64, u64)>,
+}
+
+impl PartialEq for FileId {
+    fn eq(&self, other: &Self) -> bool {
+        match (self.node, other.node) {
+            (Some(a), Some(b)) => a == b,
+            _ => self.path == other.path,
+        }
+    }
+}
+
+/// Where `p` leads ([`FileId`])
+fn file_identity(p: &Path) -> FileId {
+    #[cfg(unix)]
+    let node = {
+        use std::os::unix::fs::MetadataExt;
+        std::fs::metadata(p).ok().map(|m| (m.dev(), m.ino()))
+    };
+    #[cfg(not(unix))]
+    let node = None;
+    if let Ok(path) = p.canonicalize() {
+        return FileId { path, node };
     }
     let dir = match p.parent() {
         Some(d) if !d.as_os_str().is_empty() => d,
         _ => Path::new("."),
     };
-    match (dir.canonicalize(), p.file_name()) {
+    let path = match (dir.canonicalize(), p.file_name()) {
         (Ok(d), Some(name)) => d.join(name),
         _ => std::path::absolute(p).unwrap_or_else(|_| p.to_path_buf()),
-    }
+    };
+    FileId { path, node }
 }
 
 /// Removes an output an earlier run left at `p`, if there is one
@@ -5212,6 +5515,11 @@ fn run(args: &Args) -> Result<()> {
             refused.push((*target, vec![b]));
             continue;
         }
+        if let (Target::Gpu(_), Some(b)) = (target, gpu::init_seeds(&model)) {
+            stale()?;
+            refused.push((*target, vec![b]));
+            continue;
+        }
         if let (Target::Gpu(_), Some(b)) = (target, gpu::asserts(&model)) {
             stale()?;
             refused.push((*target, vec![b]));
@@ -5246,6 +5554,7 @@ fn run(args: &Args) -> Result<()> {
                 blockers.extend(gpu::oxide_pruned_checks(&model, spec_src.as_ref()));
                 blockers.extend(gpu::asserts(&model));
                 blockers.extend(gpu::init_raises(&model));
+                blockers.extend(gpu::init_seeds(&model));
                 if let Some(r) = &model.rt {
                     blockers.extend(rt::blockers(&r.ops, &args.spec, "CUDA"));
                 }
@@ -5304,6 +5613,9 @@ fn run(args: &Args) -> Result<()> {
         }
     }
     meta::actions(&report.actions);
+    if model.init_cut != InitCut::default() {
+        meta::init_cut(model.init_cut);
+    }
     Ok(())
 }
 
@@ -6019,7 +6331,10 @@ fn type_set<'a>(g: &Gen<'a>, env: &Env<'a>, v: &str, a: &'a Ast) -> Option<CV> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Args, Report, compile, distinct_outputs, emit, generate, refuse_shared_outputs};
+    use super::{
+        Args, InitClass, InitCut, InitFail, InitStop, Report, compile, distinct_outputs, emit,
+        generate, refuse_shared_outputs, rt,
+    };
     use crate::ty::{Edge, Past, Reach, Ty};
     use clap::Parser;
     use std::collections::{BTreeMap, BTreeSet};
@@ -6141,6 +6456,140 @@ mod tests {
             "{:?}",
             model.init
         );
+    }
+
+    /// TLC checks each initial state's CONSTRAINT, invariants and PROPERTY conjuncts before it
+    /// finds the next, and stops at the first failure: the generator settles that order, so
+    /// the model ends Init's states at the first that fails an invariant, keeps none of the
+    /// later states' prints, and marks a PROPERTY that fails before it. A model with none of
+    /// these writes no constant for them, so its code, and its checkpoints' identity, stay
+    /// what they were
+    #[test]
+    fn init_order_is_settled_in_tlcs_order() {
+        let model = |case: &str, body: &str, cfg: &str| {
+            let (m, r) = compile_model(case, &[("Main", body)], cfg).expect(case);
+            let src = emit::file(&m, &r);
+            (m, src)
+        };
+        let prints = |m: &crate::Model| {
+            m.rt.as_ref().map_or(0, |r| {
+                r.start
+                    .iter()
+                    .filter(|x| matches!(x.what, rt::StartKind::Print(_)))
+                    .count()
+            })
+        };
+        let cfg = |rest: &str| format!("INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n{rest}");
+        let base = "EXTENDS Integers, TLC\nVARIABLE x\nInit == x \\in 0..2\nNext == UNCHANGED x\n";
+        let cut = |later_states, simulation_differs| InitCut {
+            later_states,
+            simulation_differs,
+        };
+
+        // the CONSTRAINT prunes x = 0, which fails B first, so x = 1's failure of A is never
+        // reached: the pruned state ends Init's states
+        let (m, src) = model(
+            "init-pruned-first",
+            &format!(
+                "{base}Keep == CASE x = 0 -> FALSE [] x = 1 -> TRUE [] OTHER -> Assert(FALSE, \"late\")\nA == x # 1\nB == x # 0"
+            ),
+            &cfg("CONSTRAINT Keep\nINVARIANTS A B\n"),
+        );
+        assert!(m.init.is_empty(), "{:?}", m.init);
+        assert_eq!(m.init_pruned.len(), 1);
+        assert_eq!(
+            m.init_pruned[0].0,
+            InitFail::Invariant {
+                at: 1,
+                error: false
+            }
+        );
+        assert_eq!(m.init_error, None);
+        assert_eq!(m.init_cut, cut(true, false));
+        assert!(!src.contains("INIT_CONSTRAINT_ERROR"), "{src}");
+
+        // x = 0 fails Inv, so neither later state prints in the CONSTRAINT
+        let (m, _) = model(
+            "init-early-print",
+            &format!(
+                "{base}Keep == PrintT(x) /\\ (IF x = 2 THEN Assert(FALSE, \"late\") ELSE TRUE)\nInv == x # 0"
+            ),
+            &cfg("CONSTRAINT Keep\nINVARIANT Inv\n"),
+        );
+        assert_eq!((m.init.len(), prints(&m)), (1, 1));
+        // TLC's simulation checks x = 0's invariant before its CONSTRAINT, and never prints
+        assert_eq!(m.init_cut, cut(true, true));
+
+        // Early fails on x = 0 before Inv fails on x = 1: the search stops on Early, while a
+        // simulation, which checks no PROPERTY on Init's states, goes on to x = 1
+        let (m, src) = model(
+            "init-property-first",
+            &format!(
+                "{base}Keep == IF x = 2 THEN Assert(FALSE, \"late\") ELSE TRUE\nEarly == x # 0\nInv == x # 1"
+            ),
+            &cfg("CONSTRAINT Keep\nPROPERTY Early\nINVARIANT Inv\n"),
+        );
+        assert_eq!((m.init.len(), m.init_cut), (2, cut(true, false)));
+        assert_eq!(m.init_property_first, Some(InitClass::Kept));
+        assert!(
+            src.contains("pub const INIT_PROPERTY_FIRST: u32 = 1;"),
+            "{src}"
+        );
+
+        // nothing fails before the CONSTRAINT's error on x = 2, which TLC reports in its words
+        let (m, src) = model(
+            "init-constraint-error",
+            &format!(
+                "{base}Keep == IF x = 2 THEN Assert(FALSE, \"l\u{e9}te\") ELSE TRUE\nInv == TRUE"
+            ),
+            &cfg("CONSTRAINT Keep\nINVARIANT Inv\n"),
+        );
+        assert_eq!((m.init.len(), m.init_cut), (2, InitCut::default()));
+        assert!(
+            matches!(m.init_error, Some(InitStop::Constraint(_))),
+            "{:?}",
+            m.init_error
+        );
+        let line = src
+            .lines()
+            .find(|l| l.starts_with("pub const INIT_CONSTRAINT_ERROR"))
+            .expect("the constant");
+        assert!(line.contains("Evaluating Init failed"), "{line}");
+        assert!(line.is_ascii(), "{line}");
+
+        // TLC's simulation computes all of Init, printing in the branch the search never
+        // reaches, before it checks x = 0
+        let (m, _) = model(
+            "init-later-print",
+            "EXTENDS Integers, TLC\nVARIABLE x\nInit == x = 0 \\/ (PrintT(\"late\") /\\ x = 1)\nNext == UNCHANGED x\nInv == x # 0",
+            &cfg("INVARIANT Inv\n"),
+        );
+        assert_eq!((m.init.len(), prints(&m)), (1, 0));
+        assert_eq!(m.init_cut, cut(true, true));
+
+        // an unchanged model writes none of the constants
+        let (m, src) = model(
+            "init-unchanged",
+            &format!("{base}Inv == x \\in 0..2"),
+            &cfg("INVARIANT Inv\n"),
+        );
+        assert_eq!(
+            (m.init.len(), m.init_cut, m.init_property_first),
+            (3, InitCut::default(), None)
+        );
+        assert!(!src.contains("INIT_CONSTRAINT_ERROR"), "{src}");
+        assert!(!src.contains("INIT_PROPERTY_FIRST"), "{src}");
+
+        // a later state that prints after a PROPERTY failed is a print TLC's search never
+        // makes but its simulation does, which one model cannot give both
+        let Err(err) = compile_model(
+            "init-property-then-print",
+            &[("Main", &format!("{base}Keep == PrintT(x)\nEarly == x # 0"))],
+            &cfg("CONSTRAINT Keep\nPROPERTY Early\n"),
+        ) else {
+            panic!("a PROPERTY failing before a later state prints is refused");
+        };
+        assert!(format!("{err:?}").contains("--skip-liveness"), "{err:?}");
     }
 
     /// Specs SANY accepts that the tla-mc front end refused now generate: SanyFront has a proof

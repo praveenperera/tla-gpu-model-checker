@@ -854,6 +854,23 @@ pub(crate) fn prepare(
         .symmetry_liveness
         .filter(|_| liveness_pass)
         .and_then(|r| SymmetryRun::resolve(r, generated.under_symmetry.as_ref()));
+    // the generator settled where TLC's search of the initial states stops and left out
+    // what follows, which TLC's -continue checks too, and which TLC's simulation, computing
+    // all of Init and checking a state's invariants before its CONSTRAINT, partly does
+    if opts.continue_search && generated.init_cut.later_states {
+        return Err(Stop::new(
+            StopKind::Generation,
+            "unsupported: an initial state fails an invariant before Init's later states, which the model leaves out, as TLC stops there; TLC's -continue goes on to check them".to_string(),
+        )
+        .with_hint("check it without --continue, or with TLC"));
+    }
+    if opts.simulate.is_some() && generated.init_cut.simulation_differs {
+        return Err(Stop::new(
+            StopKind::Generation,
+            "unsupported: an initial state fails an invariant where TLC's search stops before effects or errors its simulation makes: the simulation computes all of Init first, and checks a state's invariants before its CONSTRAINT".to_string(),
+        )
+        .with_hint("check it without --simulate, or with TLC"));
+    }
     report.prints = generated.prints.clone();
     report.overflow_sites = generated.sites.clone();
     report.effects = !generated.effects.is_empty();
@@ -1842,6 +1859,7 @@ mod tests {
             prints: Vec::new(),
             effects: Default::default(),
             under_symmetry: None,
+            init_cut: Default::default(),
             sites: Vec::new(),
             seconds: 0.0,
             io_record: None,

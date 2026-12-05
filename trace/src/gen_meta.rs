@@ -43,6 +43,10 @@ pub struct GenMeta {
     /// The temporal checks of a cfg with a SYMMETRY, None for a model without both
     #[serde(default)]
     pub symmetry_liveness: Option<UnderSymmetry>,
+    /// What the model leaves out of Init after the first initial state that fails an
+    /// invariant, where TLC's search stops
+    #[serde(default)]
+    pub init_cut: InitCut,
     /// Why the run failed, None for a run that succeeded or crashed
     #[serde(default)]
     pub failure: Option<GenFailure>,
@@ -60,6 +64,18 @@ impl GenMeta {
             ..Self::default()
         }
     }
+}
+
+/// What a model whose initial states end at the first that fails an invariant leaves out,
+/// which a run that checks Init's states in another order than TLC's search cannot use it for
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InitCut {
+    /// Init's later states, which TLC's `-continue` checks too
+    pub later_states: bool,
+    /// What TLC's simulation does there that its search does not: it computes all of Init
+    /// before it checks a state, and checks a state's invariants before its CONSTRAINT, so it
+    /// makes the later states' effects and errors but not the failing state's CONSTRAINT's
+    pub simulation_differs: bool,
 }
 
 /// One thing evaluating the constants did outside the spec and cfg

@@ -60,17 +60,18 @@ use std::sync::{Mutex, OnceLock};
 
 use color_eyre::eyre::{Result, WrapErr, bail, ensure, eyre};
 
-use crate::generated::{Fault, GenSink, InitStop, LiveCheck, LiveMeta, ModelCode, OverflowAction, Spec, SpecMeta};
+use crate::generated::{Fault, GenSink, InitClass, InitStop, LiveCheck, LiveMeta, ModelCode, OverflowAction, Spec, SpecMeta};
 use crate::trace;
 
 /// The version of the table layout this runner reads, and a model it builds declares
-pub const ABI_VERSION: u32 = 11;
+pub const ABI_VERSION: u32 = 12;
 /// The oldest table layout this runner reads: version 1 is version 2 without `overflow_slot`,
 /// version 3 is version 2's layout, version 4 is version 3 with `runtime`, version 5 is
 /// version 4 with `pruned`, version 6 is version 5 with `invariant_failed`, version 7 is version
 /// 6 with `intern`, version 8 is version 7 with `overflow_fault`, `action_fault` and
 /// `init_error`, version 9 is version 8 with `successors_batch`, version 10 is version 9
-/// with `overflow_site`, and version 11 is version 10 with `init_constraint_error`
+/// with `overflow_site`, version 11 is version 10 with `init_constraint_error`, and version
+/// 12 is version 11 with `init_property_first`
 pub const MIN_ABI_VERSION: u32 = 1;
 /// The symbol a model library exports
 pub const ENTRY_SYMBOL: &str = "warpspec_model_vtable";
@@ -328,6 +329,10 @@ pub struct ModelVTable {
     /// Version 11: TLC's error evaluating a CONSTRAINT on the initial state after the last state
     /// `init` emits, which stops the run once those states are checked, or empty when none does
     pub init_constraint_error: StrRef,
+    /// Version 12: which list holds the first initial state whose PROPERTY conjunct fails,
+    /// where that comes before every invariant failure among Init's states: 1 the states
+    /// `init` emits, 2 the pruned table's `init_codes`, or 0 neither
+    pub init_property_first: u32,
 }
 
 /// Where `ModelIntern::export` writes the arena's snapshot, in one or more pieces
@@ -668,6 +673,7 @@ unsafe fn parse(vt: *const ModelVTable, lib: Option<libloading::Library>, code: 
         8 => std::mem::offset_of!(ModelVTable, successors_batch),
         9 => std::mem::offset_of!(ModelVTable, overflow_site),
         10 => std::mem::offset_of!(ModelVTable, init_constraint_error),
+        11 => std::mem::offset_of!(ModelVTable, init_property_first),
         _ => size_of::<ModelVTable>(),
     };
     let mut table = std::mem::MaybeUninit::<ModelVTable>::zeroed();
@@ -764,6 +770,8 @@ unsafe fn parse(vt: *const ModelVTable, lib: Option<libloading::Library>, code: 
         // the generator leaves a VIEW model off the model library, so only a branch of Init
         // that raises stops it
         init_error: InitStop::of(false, init_error, init_constraint_error),
+        // an older table's zeroed field reads as neither
+        init_property_first: InitClass::of(vt.init_property_first),
         view: m.has_view,
         invariant_names,
         inv_eval_error: INV_EVAL_ERROR,
@@ -2008,6 +2016,7 @@ mod tests {
                     Some(InitStop::Constraint(m)) => m,
                     Some(InitStop::View | InitStop::Eval(_)) | None => "",
                 }),
+                init_property_first: InitClass::code(P::meta().init_property_first),
             }))
         }
     }

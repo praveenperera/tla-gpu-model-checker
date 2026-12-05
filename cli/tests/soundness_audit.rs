@@ -40,3 +40,9 @@ mod constraint_errors;
 
 #[path = "soundness_audit/allocation.rs"]
 mod allocation;
+
+#[path = "soundness_audit/init_order.rs"]
+mod init_order;
+
+#[path = "soundness_audit/stop_totals.rs"]
+mod stop_totals;

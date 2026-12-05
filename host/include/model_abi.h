@@ -20,7 +20,8 @@
  * which tell a false Assert and an evaluation error from an encoding overflow, and
  * init_error. Version 9 appends successors_batch, which hands over a state's successors in one
  * call. Version 10 appends overflow_site, which names what an overflowing action's failed
- * check was; a runner reads all ten
+ * check was. Version 11 appends init_constraint_error, and version 12 init_property_first;
+ * a runner reads all twelve
  */
 #ifndef WARPSPEC_MODEL_ABI_H
 #define WARPSPEC_MODEL_ABI_H
@@ -29,7 +30,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#define WS_ABI_VERSION 11u
+#define WS_ABI_VERSION 12u
 
 /* successors events, in the order Next generates the successors */
 #define WS_SUCC_KEPT 0u        /* generated, kept by the CONSTRAINT; `state` points at it */
@@ -247,6 +248,10 @@ typedef struct {
     /* version 11: TLC's error evaluating a CONSTRAINT on the initial state after the last state
        init emits, which stops the run once those states are checked; empty (len 0) when none does */
     ws_str init_constraint_error;
+    /* version 12: which list holds the first initial state whose PROPERTY conjunct fails,
+       where that comes before every invariant failure among Init's states: 1 the states init
+       emits, 2 the pruned table's init_codes, 0 neither */
+    uint32_t init_property_first;
 } ws_model_vtable;
 
 #endif

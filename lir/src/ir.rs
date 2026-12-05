@@ -892,6 +892,11 @@ pub struct Meta {
     /// stops the run once those states are checked, or empty where none does
     #[serde(default)]
     pub init_constraint_error: String,
+    /// Which list holds the first initial state whose PROPERTY conjunct fails, where that
+    /// comes before every invariant failure among Init's states: 1 `init`, 2 `init_pruned`,
+    /// or 0 neither, as the model's `INIT_PROPERTY_FIRST` says
+    #[serde(default)]
+    pub init_property_first: u32,
 }
 
 /// The liveness pass a model's PROPERTIES need, as the generator's `live` module gives it
