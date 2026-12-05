@@ -860,11 +860,18 @@ impl<'a> Gen<'a> {
             let Some(s) = self.ev_branch(&mut b0, env, rhs)? else {
                 return Ok(vec![b0]);
             };
+            let (form, union) = (self.set_form(env, rhs), self.is_union(env, rhs));
+            let lazy_union = union && matches!(form, SetForm::Lazy | SetForm::Shared);
             if let V::H(h) = &s {
+                if lazy_union {
+                    return Err(format!(
+                        "{v}' \\in a union TLC may leave unbuilt, of values warpspec interns"
+                    ));
+                }
                 return self.assign_h_member(b0, &v, h);
             }
             let mark = (b0.checks.len(), b0.err_at.len());
-            if let Some(out) = self.pick_sparse(&mut b0, &v, &s)? {
+            if !lazy_union && let Some(out) = self.pick_sparse(&mut b0, &v, &s)? {
                 return Ok(out);
             }
             let mut dom = match self.domain_of(&mut b0, &s) {
@@ -874,17 +881,37 @@ impl<'a> Gen<'a> {
                     return Ok(vec![b0]);
                 }
             };
-            // a search for a witness takes the set in TLC's order: sorted for a set
-            // TLC builds as a value, while a lazy union, such as one with a set of
-            // tuples, lists its left operand first
-            if b0.witness {
-                if self.normalized_set(env, rhs) {
-                    dom = Self::tlc_sorted(dom);
-                } else if let Some(order) = self.lazy_order(&b0, env, rhs) {
-                    dom.sort_by_key(|(x, _)| {
-                        order.iter().position(|y| y == x).unwrap_or(usize::MAX)
-                    });
+            // TLC takes a set it built sorted, each member once, while a lazy union, such
+            // as one with a set of tuples, lists its left operand, then its right, repeats
+            // kept: a repeat is one more successor generated, and a search for a witness
+            // meets the members in that order
+            match (form, union) {
+                (SetForm::Built, _) if b0.witness => dom = Self::tlc_sorted(dom),
+                (SetForm::Lazy, true) => {
+                    let order = self.lazy_order(&b0, env, rhs).ok_or_else(|| {
+                        format!("{v}' \\in a union TLC leaves unbuilt, whose members warpspec cannot list in TLC's order")
+                    })?;
+                    dom = order
+                        .into_iter()
+                        .map(|x| dom.iter().find(|(y, _)| *y == x).cloned())
+                        .collect::<Option<_>>()
+                        .ok_or_else(|| {
+                            format!("{v}' \\in a union whose listing and value disagree")
+                        })?;
                 }
+                (SetForm::Shared, true) => {
+                    return Err(format!(
+                        "{v}' \\in a union a definition shares, which TLC enumerates left operand first with repeats until a use compares or counts it, and sorted, each member once, after"
+                    ));
+                }
+                // a variable's set, whose form only the run decides, still counts each member
+                // once, as a built set does; a witness search would follow its order too
+                (SetForm::Unknown, true) if b0.witness => {
+                    return Err(format!(
+                        "{v}' \\in a union of a set TLC may hold built or unbuilt, which only the run decides, in a search for a witness: TLC meets a built union's members sorted and an unbuilt one's left operand first"
+                    ));
+                }
+                _ => {}
             }
             // as for an \E, an empty set keeps the errors raised computing it
             if dom.is_empty() {
@@ -1209,10 +1236,10 @@ impl<'a> Gen<'a> {
         walk(self, e, env, &mut Vec::new())
     }
 
-    /// The order TLC enumerates the lazy union `s` in: its left operand's elements, then the
-    /// right's not among them (SetCupValue's enumerator). Each operand is listed in value
-    /// order unless it is itself a lazy union; none where `s` is no lazy union or an operand
-    /// cannot be listed
+    /// The members TLC enumerates the lazy union `s` as: its left operand's, then its
+    /// right's, repeats kept (SetCupValue's enumerator, which never builds the union). Each
+    /// operand is listed in value order unless it is itself a lazy union; none where `s` is
+    /// no lazy union or an operand cannot be listed
     fn lazy_order(&self, br: &Cx, env: &Env<'a>, s: &'a Ast) -> Option<Vec<CV>> {
         match s {
             Ast::Ident(n) => match lookup(env, n) {
@@ -1222,13 +1249,9 @@ impl<'a> Gen<'a> {
                     .spec_def(n)
                     .and_then(|d| self.lazy_order(br, &None, &d.body)),
             },
-            Ast::Bin("\\cup", a, b) if !self.normalized_set(env, s) => {
+            Ast::Bin("\\cup", a, b) if self.set_form(env, s) == SetForm::Lazy => {
                 let mut xs = self.listed(br, env, a)?;
-                for x in self.listed(br, env, b)? {
-                    if !xs.contains(&x) {
-                        xs.push(x);
-                    }
-                }
+                xs.extend(self.listed(br, env, b)?);
                 Some(xs)
             }
             _ => None,
@@ -1247,24 +1270,67 @@ impl<'a> Gen<'a> {
         Some(dom.into_iter().map(|(x, _)| x).collect())
     }
 
-    /// Whether TLC enumerates the set `s` in sorted order, as it does a set it builds as a
-    /// value: one written out or mapped, a range, and their union, intersection or
-    /// difference (Tool.java eval, OPCODE_cup, OPCODE_cap and OPCODE_setdiff, which reduce
-    /// a SetEnumValue or IntervalValue; SetEnumValue's enumerator normalizes it)
-    fn normalized_set(&self, env: &Env<'a>, s: &'a Ast) -> bool {
+    /// Whether the set `s` is a union, seen through the definitions and arguments it names
+    fn is_union(&self, env: &Env<'a>, s: &'a Ast) -> bool {
         match s {
-            Ast::SetEnum(_) | Ast::SetMap(..) | Ast::Bin("..", ..) => true,
-            Ast::Bin("\\cup", a, b) => self.normalized_set(env, a) && self.normalized_set(env, b),
-            Ast::Bin("\\cap", a, b) => self.normalized_set(env, a) || self.normalized_set(env, b),
-            Ast::Bin("\\", a, _) => self.normalized_set(env, a),
+            Ast::Bin("\\cup", ..) => true,
             Ast::Ident(n) => match lookup(env, n) {
-                Some(Bind::Lazy(a, e2)) => self.normalized_set(&e2.clone(), a),
+                Some(Bind::Lazy(a, e2)) => self.is_union(&e2.clone(), a),
                 Some(_) => false,
                 None => self
                     .spec_def(n)
-                    .is_some_and(|d| self.normalized_set(&None, &d.body)),
+                    .is_some_and(|d| self.is_union(&None, &d.body)),
             },
             _ => false,
+        }
+    }
+
+    /// How TLC holds the set `s` when it enumerates it (Tool.java eval): a set written out or
+    /// mapped, a range, a filter of one of those, and the union, intersection or difference
+    /// OPCODE_cup, OPCODE_cap and OPCODE_setdiff reduce from them are built (SetEnumValue or
+    /// IntervalValue, which enumerate sorted). A union with an operand that is no such set
+    /// stays a SetCupValue, and a set of tuples, functions, records or subsets stays lazy. A
+    /// lazy set a zero-arity definition shares is `Shared`, and a variable's or bound name's
+    /// set is known only at run time
+    fn set_form(&self, env: &Env<'a>, s: &'a Ast) -> SetForm {
+        use SetForm::{Built, Lazy, Shared, Unknown};
+        match s {
+            Ast::SetEnum(_) | Ast::SetMap(..) | Ast::Bin("..", ..) => Built,
+            Ast::SetFilter(b, _) if !b.tuple && b.names.len() == 1 => {
+                match self.set_form(env, &b.set) {
+                    Built => Built,
+                    _ => Unknown,
+                }
+            }
+            Ast::Product(_) | Ast::FuncSet(..) | Ast::RecordSet(_) | Ast::Prefix("SUBSET", _) => {
+                Lazy
+            }
+            Ast::Bin("\\cup", a, b) => match (self.set_form(env, a), self.set_form(env, b)) {
+                (Built, Built) => Built,
+                (Lazy | Shared, _) | (_, Lazy | Shared) => Lazy,
+                _ => Unknown,
+            },
+            Ast::Bin("\\cap", a, b) => match (self.set_form(env, a), self.set_form(env, b)) {
+                (Built, _) | (_, Built) => Built,
+                _ => Unknown,
+            },
+            Ast::Bin("\\", a, _) => match self.set_form(env, a) {
+                Built => Built,
+                _ => Unknown,
+            },
+            Ast::Ident(n) => match lookup(env, n) {
+                Some(Bind::Lazy(a, e2)) => self.set_form(&e2.clone(), a),
+                Some(_) => Unknown,
+                None if self.is_var(n) => Unknown,
+                // a cfg set is a SetEnumValue
+                None if matches!(self.consts.get(n), Some(CV::Set(_))) => Built,
+                None => match self.spec_def(n).map(|d| self.set_form(&None, &d.body)) {
+                    Some(Built) => Built,
+                    Some(Lazy | Shared) => Shared,
+                    _ => Unknown,
+                },
+            },
+            _ => Unknown,
         }
     }
 
@@ -1485,4 +1551,20 @@ impl<'a> Gen<'a> {
             }
         }
     }
+}
+
+/// How TLC holds a set it enumerates, which decides the order it meets the members in and
+/// whether one repeats (`Act::set_form`)
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SetForm {
+    /// a SetEnumValue or IntervalValue, enumerated sorted, each member once
+    Built,
+    /// a set TLC never builds to enumerate it, such as a set of tuples or a union with one,
+    /// which a SetCupValue enumerates left operand first, repeats kept
+    Lazy,
+    /// a lazy union a zero-arity definition shares between its uses, which TLC enumerates
+    /// as `Lazy` until a use compares, counts or fingerprints it, and as `Built` after
+    Shared,
+    /// either, as only the run decides, such as a variable's set
+    Unknown,
 }

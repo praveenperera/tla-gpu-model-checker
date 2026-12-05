@@ -28,3 +28,6 @@ mod same_level;
 
 #[path = "soundness_audit/jvm_properties.rs"]
 mod jvm_properties;
+
+#[path = "soundness_audit/lazy_union.rs"]
+mod lazy_union;
