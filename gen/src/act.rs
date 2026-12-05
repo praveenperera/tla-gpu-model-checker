@@ -255,6 +255,7 @@ impl<'a> Gen<'a> {
     /// The name a nullary definition such as `x == v` stands for, as INSTANCE's `contents <- v`
     /// defines one; `x` is then the variable `v` wherever it is assigned
     fn alias(&self, n: &str) -> Option<&'a Ast> {
+        let n = self.resolve_subst(n)?;
         match self.defs.get(n).copied() {
             Some(d) if d.params.is_empty() && matches!(d.body, Ast::Ident(_)) => Some(&d.body),
             _ => None,
@@ -716,6 +717,19 @@ impl<'a> Gen<'a> {
                     let Some(val) = staged? else {
                         return Ok(vec![b]);
                     };
+                    if !b.init && b.read_of.as_deref() == Some(v.as_str()) {
+                        b.keeps.insert(v.clone());
+                    }
+                    let rhs_orig = std::mem::take(&mut b.fn_origins);
+                    if self.view_norm(&v) != crate::stage::ViewNorm::Never && !rhs_orig.is_empty() {
+                        let norm_orig = if self.view_norm(&v) == crate::stage::ViewNorm::Maybe {
+                            rhs_orig.into_iter().map(|(id, _)| (id, true)).collect()
+                        } else {
+                            rhs_orig
+                        };
+                        self.record_fn_norm(&mut b, &norm_orig)?;
+                    }
+                    let val = self.stored_value(&v, env, rhs, val);
                     b.assigns.insert(v, val);
                     return Ok(vec![b]);
                 }
@@ -1119,6 +1133,7 @@ impl<'a> Gen<'a> {
             let mut b0 = ab;
             let mid = std::mem::replace(&mut b0.assigns, before.clone());
             b0.over = Some(Rc::new(mid));
+            b0.over_keeps = std::mem::take(&mut b0.keeps);
             b0.cdot_second = true;
             b0.src = None;
             b0.memo.clear();
@@ -1430,7 +1445,8 @@ impl<'a> Gen<'a> {
                     continue;
                 };
                 b.label.push(format!("{v}'={x}"));
-                b.assigns.insert(v.clone(), V::C(x));
+                let x = self.stored_member(&v, env, rhs, x);
+                b.assigns.insert(v.clone(), x);
                 out.push(b);
             }
             return Ok(out);
@@ -1458,6 +1474,9 @@ impl<'a> Gen<'a> {
             let old = self.read_old(&mut b, &v)?;
             match b.assigns.get(&v).cloned() {
                 None => {
+                    if !b.init && (b.over.is_none() || b.over_keeps.contains(&v)) {
+                        b.keeps.insert(v.clone());
+                    }
                     b.assigns.insert(v, old);
                 }
                 Some(new) => guards.push(self.eq(&mut b, &new, &old)?),
