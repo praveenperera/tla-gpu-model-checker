@@ -13,6 +13,7 @@
 - Models whose values no packed layout fits (sets of sets under `SYMMETRY`, sequences of unbounded sequences), which the generator used to refuse, check on the CPU with the Cranelift JIT and no Rust toolchain.
 - CPU checks cache the code Cranelift compiled in the cache's `code/` directory (512 MiB, `WARPSPEC_CODE_CACHE_MAX`) and run in-process, so a repeat check starts faster.
 - The CPU liveness pass spills to disk past its memory budget instead of stopping, and runs its checks on up to `--threads` workers. `--spill DIR` no longer needs `--compact` for it.
+- The Cranelift JIT checks liveness up to 25% faster (`cf1s_folklore`: 2.0 s instead of 2.7 s), small CPU checks finish about 20 ms sooner, a one-worker check that prints keeps TLC's print order when its table grows, and `--continue` reports every invariant an initial state the `CONSTRAINT` prunes fails, as TLC does.
 - Removed the C99 CPU backend (`--cpu-backend c`, `WARPSPEC_CPU_BACKEND=c`, `tla-gpu-gen --emit-c`). Use `jit` or `rustc`; a checkpoint saved under `c` resumes under either.
 
 ### CLI and tools
