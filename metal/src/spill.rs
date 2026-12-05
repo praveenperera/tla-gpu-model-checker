@@ -1126,6 +1126,7 @@ impl<E: Engine> Search<'_, E> {
         // Init's states the CONSTRAINT rejects still count as generated, as in TLC
         tot.gen_all += shape.init_generated;
         tot.gen_in += c.gen_in;
+        tot.init = cur.states;
         tot.distinct += cur.states;
         while cur.states > 0 {
             tot.depth += 1;

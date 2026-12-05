@@ -526,7 +526,8 @@ pub fn run<P: Spec, D: Dev>(
     check_room(c[ctl::ERR], caps, slots)?;
     tot.gen_in = init.len() as u64;
     tot.gen_all = P::meta().init_generated;
-    tot.distinct = c[ctl::STATES];
+    tot.init = c[ctl::STATES];
+    tot.distinct = tot.init;
     let report = |tot: &Totals, status: Value, edges: u64, live: Option<(f64, f64, u64, Value)>| {
         let mut extra = json!({"device": device, "liveness": {"engine": "coloring", "states": tot.distinct, "edges": edges, "checks": P::meta().live.checks.len(), "fairness": P::meta().live.fair.len()}});
         if let Some((search_s, check_s, nodes, steps)) = live {

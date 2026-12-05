@@ -138,6 +138,7 @@ pub struct Shape<'a> {
 /// The totals a search reached, as the summaries and checkpoints report them
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct SpillTotals {
+    pub init: u64,
     pub gen_all: u64,
     pub gen_in: u64,
     pub distinct: u64,
@@ -1137,6 +1138,7 @@ pub fn search<E: Engine + ?Sized>(eng: &mut E, shape: &Shape, cfg: &Config, thre
             // Init's states the CONSTRAINT rejects still count as generated, as in TLC
             tot.gen_all += shape.init_generated;
             tot.gen_in += c.gen_in;
+            tot.init = cur.states;
             tot.distinct += cur.states;
             (tot, cur)
         }
@@ -1165,6 +1167,9 @@ pub fn resume<E: Engine + ?Sized>(eng: &mut E, shape: &Shape, store: Store, ram:
     // `h.tot` counts Init's generated states already, and the seed level's engine counts none
     tot.gen_all += c.gen_all;
     tot.gen_in += c.gen_in;
+    if h.seed {
+        tot.init = cur.states;
+    }
     tot.distinct += cur.states;
     // the search that hands over here never checkpoints
     let (tot, report, _) = s.finish(tot, cur, None)?;

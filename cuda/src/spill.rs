@@ -347,6 +347,7 @@ pub(crate) fn run(
     match searched {
         Ok((t, spill, _)) => {
             let tot = Totals {
+                init: t.init,
                 gen_all: t.gen_all,
                 gen_in: t.gen_in,
                 distinct: t.distinct,

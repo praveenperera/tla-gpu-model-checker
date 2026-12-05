@@ -266,6 +266,7 @@ pub fn run<P: Spec>(inline: bool, threads: usize, slots: u64, t: TraceArgs, dead
         InitEnd::Done | InitEnd::Raised(_) => P::meta().init_generated,
     };
     tot.gen_in += seed.gen_in;
+    tot.init = seed.added;
     tot.distinct += seed.added;
     let mut found = seed.found;
     let init_stopped = end != InitEnd::Done;

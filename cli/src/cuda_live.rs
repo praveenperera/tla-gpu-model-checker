@@ -203,7 +203,7 @@ pub fn run(
     let per_s = secs.max(1e-9);
     let mut summary = json!({
         "spec": meta.name, "mode": "cuda-liveness", "generated_model": true,
-        "state_bytes": meta.words * 8, "init": meta.init_states(),
+        "state_bytes": meta.words * 8, "init": tot.init,
         "init_generated": meta.init_generated,
         "distinct": tot.distinct, "generated_all": tot.gen_all, "generated_in_model": tot.gen_in,
         "depth": tot.depth, "widest_level": tot.widest, "seconds": secs,

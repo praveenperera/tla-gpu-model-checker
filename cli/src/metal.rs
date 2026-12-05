@@ -242,7 +242,7 @@ pub fn run(
     let secs = out.seconds.max(1e-9);
     let summary = json!({
         "spec": model.meta.name, "mode": "metal", "generated_model": true,
-        "state_bytes": 8 * model.meta.words as u64, "init": init,
+        "state_bytes": 8 * model.meta.words as u64, "init": t.init,
         "init_generated": model.meta.init_generated, "distinct": t.distinct,
         "generated_all": t.gen_all, "generated_in_model": t.gen_in,
         "depth": t.depth, "widest_level": t.widest, "seconds": out.seconds,
@@ -484,7 +484,7 @@ fn live(
     let per_s = secs.max(1e-9);
     let mut summary = json!({
         "spec": model.meta.name, "mode": "metal-liveness", "generated_model": true,
-        "state_bytes": 8 * model.meta.words as u64, "init": model.init_states(),
+        "state_bytes": 8 * model.meta.words as u64, "init": tot.init,
         "init_generated": model.meta.init_generated,
         "distinct": tot.distinct, "generated_all": tot.gen_all, "generated_in_model": tot.gen_in,
         "depth": tot.depth, "widest_level": tot.widest, "seconds": secs,
@@ -745,7 +745,7 @@ pub fn run_compact(
     let secs = out.seconds.max(1e-9);
     let summary = json!({
         "spec": model.meta.name, "mode": "metal", "generated_model": true,
-        "state_bytes": 8 * model.meta.words as u64, "init": model.init_states(),
+        "state_bytes": 8 * model.meta.words as u64, "init": t.init,
         "init_generated": model.meta.init_generated, "distinct": t.distinct,
         "generated_all": t.gen_all, "generated_in_model": t.gen_in,
         "depth": t.depth, "widest_level": t.widest, "seconds": out.seconds,

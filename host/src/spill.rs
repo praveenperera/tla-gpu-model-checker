@@ -196,11 +196,11 @@ fn put_states<P: Spec>(out: &mut dyn Put, states: &[P::St]) -> Result<()> {
 }
 
 fn totals(t: &SpillTotals) -> Totals {
-    Totals { gen_all: t.gen_all, gen_in: t.gen_in, distinct: t.distinct, depth: t.depth, widest: t.widest }
+    Totals { init: t.init, gen_all: t.gen_all, gen_in: t.gen_in, distinct: t.distinct, depth: t.depth, widest: t.widest }
 }
 
 fn spill_totals(t: &Totals) -> SpillTotals {
-    SpillTotals { gen_all: t.gen_all, gen_in: t.gen_in, distinct: t.distinct, depth: t.depth, widest: t.widest }
+    SpillTotals { init: t.init, gen_all: t.gen_all, gen_in: t.gen_in, distinct: t.distinct, depth: t.depth, widest: t.widest }
 }
 
 impl Checkpoints for Session {

@@ -780,7 +780,7 @@ pub fn run(model: &Model, opts: &Options) -> Result<Outcome> {
         ebits: buf(total_edges, ew, 8, "liveness step atoms")?,
         ctl: gpu.buffer(R_WORDS * 4, "liveness control")?,
         act: small(&act, "liveness actions")?,
-        init_err: gpu.buffer(init.len().max(1) * 8, "liveness init errors")?,
+        init_err: gpu.buffer(init.len().max(1) * 12, "liveness init errors")?,
         rec: RecArgs {
             lo: 0,
             n: 0,
@@ -959,21 +959,21 @@ fn record(run: &mut Run, tot: &mut Totals) -> Result<Option<Verdict>> {
             bail!("checker error: two initial states share a fingerprint");
         }
     }
-    tot.distinct = u64::from(c[R_STATES]);
+    tot.init = u64::from(c[R_STATES]);
+    tot.distinct = tot.init;
     let n_init = run.n_init as usize;
     // SAFETY: nothing is queued
-    let init_err = unsafe { run.init_err.slice::<u32>(n_init * 2) };
+    let init_err = unsafe { run.init_err.slice::<u32>(n_init * 3) };
     let sw = live.state_words();
     // SAFETY: nothing is queued
     let init_bits = unsafe { run.sbits.slice::<u64>(n_init * sw) };
     // walk kept and pruned initial states in Init's generation order (`init_at`), checking
-    // invariants, initial-state PROPERTY predicates, and temporal state atoms on each state
-    // as TLC does. A temporal atom's error (`AtomPhase::Initial`) goes to the CPU, which
-    // replays the second pass over Init TLC makes after it
+    // temporal state atoms first (matching CPU `host/src/init_order.rs:LiveEval::first`), then
+    // invariants and initial-state PROPERTY predicates as TLC does. A temporal atom's error
+    // (`AtomPhase::Initial`) goes to the CPU, which replays TLC's second pass over Init
     let mut seen_ids = HashSet::with_capacity(n_init);
     let mut kept_seen: u64 = 0;
     let pruned = meta.pruned.codes();
-    let is_init_pred = |code: u32| live.init.iter().any(|&(_, a)| a + 1 == code);
     let cutoff = |at: u32, distinct: usize| InitCutoff {
         generated: (u64::from(at) + 1).min(meta.init_generated),
         distinct: distinct as u64,
@@ -995,20 +995,13 @@ fn record(run: &mut Run, tot: &mut Totals) -> Result<Option<Verdict>> {
                 }
                 kept_seen += 1;
                 let cut = cutoff(at, seen_ids.len());
-                let inv = init_err[2 * id + 1];
-                let state_err = init_err[2 * id];
-                if inv != 0 && inv & (meta.inv_eval_error | meta.inv_overflow) != 0 {
-                    apply_cutoff(tot, cut, kept_seen);
-                    return Ok(Some(Verdict::Stopped(Stop::in_init(
-                        ERR_INVARIANT,
-                        inv,
-                        cut,
-                    ))));
+                let temp_err = init_err[3 * id];
+                let state_err = init_err[3 * id + 1];
+                let inv = init_err[3 * id + 2];
+                if temp_err != 0 {
+                    return Ok(Some(atom(0, temp_err, AtomPhase::Initial)));
                 }
                 if inv != 0 {
-                    if state_err != 0 && !is_init_pred(state_err) {
-                        return Ok(Some(atom(0, state_err, AtomPhase::Initial)));
-                    }
                     apply_cutoff(tot, cut, kept_seen);
                     return Ok(Some(Verdict::Stopped(Stop::in_init(
                         ERR_INVARIANT,
@@ -1021,22 +1014,17 @@ fn record(run: &mut Run, tot: &mut Totals) -> Result<Option<Verdict>> {
                     match live.check_init_props(bits, state_err) {
                         InitPropCheck::Holds => {}
                         InitPropCheck::Violated(idx) => {
-                            if state_err != 0 && !is_init_pred(state_err) {
-                                return Ok(Some(atom(0, state_err, AtomPhase::Initial)));
-                            }
                             apply_cutoff(tot, cut, kept_seen);
                             return Ok(Some(Verdict::PropertyViolated {
                                 property: live.init[idx].0.clone(),
                                 at: Violated::Initial(item),
                             }));
                         }
-                        // an initial predicate, which TLC evaluates as it computes Init
+                        // `temp_err == 0` guarantees every ordinary temporal atom succeeded, so
+                        // any error here is in a PROPERTY's initial predicate
                         InitPropCheck::Error(e) => {
-                            if is_init_pred(e) {
-                                apply_cutoff(tot, cut, kept_seen);
-                                return Ok(Some(atom(0, e, AtomPhase::Init(cut))));
-                            }
-                            return Ok(Some(atom(0, e, AtomPhase::Initial)));
+                            apply_cutoff(tot, cut, kept_seen);
+                            return Ok(Some(atom(0, e, AtomPhase::Init(cut))));
                         }
                     }
                 }
@@ -1091,7 +1079,7 @@ fn record(run: &mut Run, tot: &mut Totals) -> Result<Option<Verdict>> {
     }
     // an ordinary temporal atom on an initial state, whose error TLC follows with a second
     // pass over Init the CPU replays
-    if let Some(e) = (0..n_init).map(|id| init_err[2 * id]).find(|&e| e != 0) {
+    if let Some(e) = (0..n_init).map(|id| init_err[3 * id]).find(|&e| e != 0) {
         return Ok(Some(atom(0, e, AtomPhase::Initial)));
     }
 

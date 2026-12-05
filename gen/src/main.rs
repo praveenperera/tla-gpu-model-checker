@@ -3262,7 +3262,7 @@ fn compile_staged(
             let Some(why) = raised else {
                 bail!("Init raises a check that may fail: {c}");
             };
-            if init.is_empty() && init_pruned.is_empty() {
+            if emitted == 0 {
                 return Err(init_eval_error(why));
             }
             // TLC checks each initial state as Init finds it, so the run checks the states
@@ -3371,9 +3371,6 @@ fn compile_staged(
                     let at = &live.state[*a];
                     if let Some(error) = fails(&format!("PROPERTY {n}"), &at.env, at.ast)? {
                         failed.push(InitFail::Property { at: k, error });
-                        if error {
-                            init_inv_err = true;
-                        }
                         break;
                     }
                 }
@@ -3393,9 +3390,11 @@ fn compile_staged(
                     vals: vals.clone(),
                 }));
             }
-            if init_inv_err {
-                // TLC stops Init at an initial state whose invariant or PROPERTY raises an
-                // error, even under -continue, so later initial states are never reached
+            if init_inv_err && !args.emitted_init {
+                // TLC's exhaustive search stops Init at an initial state whose invariant raises
+                // an error, even under -continue, so later initial states are never reached;
+                // `--emitted-init` (simulation) keeps the full Init stream because TLC's
+                // simulator generates all initial states before scanning invariants and properties
                 cut = Some(i + 1);
                 break;
             }
@@ -3441,6 +3440,7 @@ fn compile_staged(
                         "VIEW {n}: evaluating it on an initial state fails ({m}), so the run stops there, as TLC does"
                     ));
                     init_error = Some(InitStop::View);
+                    cut = Some(i + 1);
                     break;
                 }
                 Err(m) => bail!("VIEW {n} of an initial state: {m}"),

@@ -7150,7 +7150,7 @@ fn simulate_follows_tlcs_simulator_at_its_edges() {
     );
 
     // an error evaluating an invariant prints the behavior that leads to it; on an initial
-    // state it is TLC's error computing initial states, 75 (TLC's simulator exits 255)
+    // state TLC's simulator exits 255
     let eval = run(&[
         "check",
         "specs/regress/SearchOrder.tla",
@@ -7161,7 +7161,7 @@ fn simulate_follows_tlcs_simulator_at_its_edges() {
         "--cpu",
     ]);
     let text = stdout(&eval);
-    assert_eq!(eval.status.code(), Some(75), "{text}");
+    assert_eq!(eval.status.code(), Some(255), "{text}");
     assert_eq!(
         text.matches("Evaluating invariant InvEmptyBound failed")
             .count(),

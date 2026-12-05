@@ -85,6 +85,7 @@ pub const ERR_SET_FULL: u64 = 32;
 /// The counts TLC reports
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Totals {
+    pub init: u64,
     pub distinct: u64,
     /// Every successor Next generated, plus Init's states, TLC's "states generated"
     pub gen_all: u64,
@@ -359,6 +360,7 @@ pub fn run(model: &Model, opts: &Options) -> Result<Outcome> {
     let mut grows = Vec::new();
     // the level the next segment starts with; a segment runs until the GPU stops or pauses
     let mut first_level = 0u64;
+    let mut init_distinct = u64::from(n_init);
     loop {
         let args = Args {
             n: n_init,
@@ -418,14 +420,26 @@ pub fn run(model: &Model, opts: &Options) -> Result<Outcome> {
         };
 
         let mut b = gpu.batch()?;
-        encode(&mut b, first_level, per_batch);
+        let first_count = if first_level == 0 && model.meta.symmetry {
+            1
+        } else {
+            per_batch
+        };
+        encode(&mut b, first_level, first_count);
         let mut queued: VecDeque<InFlight> = VecDeque::from([b.commit()]);
-        let mut next_level = first_level + per_batch;
+        let mut next_level = first_level + first_count;
+        let mut init_pending = first_level == 0 && model.meta.symmetry;
         let mut progress_due = Instant::now();
         // two command buffers in flight, so the GPU never waits for the host between batches
         while let Some(front_cb) = queued.pop_front() {
             let t_level = Instant::now();
             gpu_s += front_cb.wait()?.gpu_s;
+            if init_pending {
+                // SAFETY: the seed batch finished and no later batch was queued yet
+                let c = unsafe { ctl.slice::<u32>(CTL_WORDS) };
+                init_distinct = u64::from(c[CTL_N]);
+                init_pending = false;
+            }
             if opts.levels {
                 // SAFETY: the only queued command buffer just finished
                 let c = unsafe { ctl.slice::<u32>(CTL_WORDS) };
@@ -529,6 +543,7 @@ pub fn run(model: &Model, opts: &Options) -> Result<Outcome> {
     let c = unsafe { ctl.slice::<u32>(CTL_WORDS) };
     let st = read_stats(&stats);
     let tot = Totals {
+        init: init_distinct,
         distinct: st.added,
         gen_all: st.gen_all + model.meta.init_generated,
         gen_in: st.gen_in,

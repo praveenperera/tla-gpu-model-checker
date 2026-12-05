@@ -131,6 +131,9 @@ pub enum EvalError {
     /// while it still computes the initial states (TLC's exit 75), as the one-state trace
     /// to it shows
     InitInvariant(String),
+    /// Evaluating the named invariant raised an error on an initial state during simulation,
+    /// where TLC exits 255 after generating all initial states
+    SimInitInvariant(String),
     /// A value fell outside the state encoding, or, where no CPU trace tells them apart, an
     /// action's evaluation failed
     EncodingOverflow(OverflowSite),
@@ -595,7 +598,11 @@ impl Verdict {
                 // TLC raises it as a general error while it computes a successor
                 OverflowAt::Next { .. } => 255,
             },
-            Self::Error(EvalError::NumberTooBig { .. } | EvalError::InitTemporal { .. }) => 255,
+            Self::Error(
+                EvalError::NumberTooBig { .. }
+                | EvalError::InitTemporal { .. }
+                | EvalError::SimInitInvariant(_),
+            ) => 255,
             // TLC's generic error exit, for any other error evaluating a [][A]_v conjunct
             Self::Error(EvalError::ActionProperty {
                 raised: Raised::Error,
@@ -837,6 +844,8 @@ pub struct RunnerOutcome {
     pub stopped_dfid: Option<Stats>,
     /// Where a breadth-first search was when a failure stopped it
     pub stopped_bfs: Option<StoppedBfs>,
+    /// Preceding temporal state atom error when a replay error stopped the run inside Init
+    pub init_temporal_atom: Option<String>,
     /// What Print and PrintT printed as the search ran, one line each
     pub prints: Vec<String>,
 }
@@ -928,6 +937,7 @@ pub fn parse_runner(success: bool, stdout: &str, stderr: &str) -> RunnerOutcome 
             simulation,
             stopped_dfid: None,
             stopped_bfs: None,
+            init_temporal_atom: None,
             prints,
         };
     }
@@ -1048,6 +1058,7 @@ pub fn parse_runner(success: bool, stdout: &str, stderr: &str) -> RunnerOutcome 
             simulation,
             stopped_dfid: None,
             stopped_bfs,
+            init_temporal_atom: None,
             prints,
         };
     }
@@ -1102,6 +1113,11 @@ pub fn parse_runner(success: bool, stdout: &str, stderr: &str) -> RunnerOutcome 
         .as_ref()
         .and_then(|v| v.get("stopped_bfs"))
         .and_then(StoppedBfs::of);
+    let init_temporal_atom = raw
+        .as_ref()
+        .and_then(|v| v.get("init_temporal_atom"))
+        .and_then(Value::as_str)
+        .map(str::to_string);
     RunnerOutcome {
         verdict,
         raw,
@@ -1112,6 +1128,7 @@ pub fn parse_runner(success: bool, stdout: &str, stderr: &str) -> RunnerOutcome 
         simulation,
         stopped_dfid,
         stopped_bfs,
+        init_temporal_atom,
         prints,
     }
 }
@@ -1152,7 +1169,7 @@ fn traces_error(raw: Option<&Value>, e: &EvalError) -> bool {
     let violation = raw.and_then(|v| v.get("violation"));
     let field = |k: &str| violation.and_then(|v| v.get(k)).and_then(Value::as_str);
     match e {
-        EvalError::Invariant(n) | EvalError::InitInvariant(n) => {
+        EvalError::Invariant(n) | EvalError::InitInvariant(n) | EvalError::SimInitInvariant(n) => {
             field("kind") == Some("invariant evaluation error") && field("name") == Some(n.as_str())
         }
         EvalError::EncodingOverflow(OverflowSite::Invariant(n)) => {
@@ -1199,6 +1216,7 @@ fn continued(
         simulation: None,
         stopped_dfid: None,
         stopped_bfs: None,
+        init_temporal_atom: None,
         prints,
     };
     let Some(stats) = stats else {
@@ -1246,6 +1264,7 @@ fn continued(
         simulation: None,
         stopped_dfid: None,
         stopped_bfs: None,
+        init_temporal_atom: None,
         prints,
     }
 }

@@ -123,6 +123,8 @@ pub struct Draft {
     pub stopped_dfid: Option<Stats>,
     /// Where a breadth-first search was when a failure stopped it, which TLC reports
     pub stopped_bfs: Option<StoppedBfs>,
+    /// Preceding temporal state atom error when a replay error stopped the run inside Init
+    pub init_temporal_atom: Option<String>,
     /// What `--coverage` and `--dump-dot` reported
     pub diagnostics: Diagnostics,
     /// The cfg's ALIAS, which the traces are printed through
@@ -178,6 +180,7 @@ impl Draft {
             continue_search: false,
             stopped_dfid: None,
             stopped_bfs: None,
+            init_temporal_atom: None,
             diagnostics: Diagnostics::default(),
             alias: None,
             trace_dumps: Vec::new(),
@@ -222,9 +225,9 @@ impl Report {
             Verdict::Error(e) => {
                 let (kind, invariant) = match e {
                     EvalError::Assumption(_) => ("assumption", None),
-                    EvalError::Invariant(n) | EvalError::InitInvariant(n) => {
-                        ("evaluation", Some(n.clone()))
-                    }
+                    EvalError::Invariant(n)
+                    | EvalError::InitInvariant(n)
+                    | EvalError::SimInitInvariant(n) => ("evaluation", Some(n.clone())),
                     EvalError::EncodingOverflow(OverflowSite::Invariant(n)) => {
                         ("encoding_overflow", Some(n.clone()))
                     }
@@ -954,7 +957,7 @@ pub fn describe(v: &Verdict) -> String {
         Verdict::PostconditionFailed { message, .. } => format!("Error: {message}"),
         Verdict::Error(EvalError::Assumption(m)) => format!("Error: {m}."),
         Verdict::Error(EvalError::Invariant(n)) => format!("Error: Evaluating invariant {n} failed."),
-        Verdict::Error(EvalError::InitInvariant(n)) => format!("Error: Evaluating invariant {n} failed on an initial state."),
+        Verdict::Error(EvalError::InitInvariant(n) | EvalError::SimInitInvariant(n)) => format!("Error: Evaluating invariant {n} failed on an initial state."),
         Verdict::Error(EvalError::EncodingOverflow(OverflowSite::Invariant(n))) => format!("Error: Encoding overflow while evaluating invariant {n}."),
         Verdict::Error(EvalError::EncodingOverflow(OverflowSite::Next { action: None, .. })) => "Error: Encoding overflow: a successor holds a value outside the state encoding, or evaluating an action or the cfg's VIEW failed.".to_string(),
         Verdict::Error(EvalError::InitView) => "Error: Evaluating the cfg's VIEW on an initial state failed.".to_string(),
@@ -1016,7 +1019,10 @@ pub fn eval_hint(
             )
         }
         (EvalError::EncodingOverflow(_), _) => Some(overflow_hint(notes)),
-        (EvalError::Invariant(_) | EvalError::InitInvariant(_), _) => Some(
+        (
+            EvalError::Invariant(_) | EvalError::InitInvariant(_) | EvalError::SimInitInvariant(_),
+            _,
+        ) => Some(
             "TLC reports an error evaluating this invariant too, such as a failed Assert or a function applied outside its domain".to_string(),
         ),
         (EvalError::InitView, _) => Some(

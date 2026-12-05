@@ -6,7 +6,9 @@
 
 use serde_json::{Value, json};
 use warpspec_lir::gpu::{Blocker, Kind, Location, SubjectKind};
-use warpspec_lir::meta::{InitItem, Liveness, ModelMeta, PrunedFail, Stop as KernelStop};
+use warpspec_lir::meta::{
+    InitCutoff, InitItem, Liveness, ModelMeta, PrunedFail, Stop as KernelStop,
+};
 
 use crate::check::CheckOptions;
 use crate::runner::Simulate;
@@ -242,17 +244,28 @@ pub fn ran(
         },
         "extra": extra,
     });
-    let cause = match ended {
-        Ended::Passed => None,
-        Ended::Failed { err, code, .. } => Cause::of(err, code),
-        Ended::Init { code, .. } => Some(Cause::Invariant(code)),
+    let (cause, stop) = match ended {
+        Ended::Passed => (None, None),
+        Ended::Failed { err, code, .. } => {
+            let c = Cause::of(err, code);
+            (c, c.map(Cause::stop))
+        }
+        Ended::Init { code, .. } => (
+            Some(Cause::Invariant(code)),
+            Some(KernelStop::in_init(
+                ERR_INVARIANT,
+                code,
+                InitCutoff {
+                    generated: meta.init_generated,
+                    distinct: 0,
+                },
+            )),
+        ),
     };
     Ran {
         success: cause.is_none(),
         stdout: summary.to_string(),
-        stderr: cause.map_or_else(String::new, |c| {
-            format!("Error: {}", meta.stop_message(&c.stop()))
-        }),
+        stderr: stop.map_or_else(String::new, |s| format!("Error: {}", meta.stop_message(&s))),
         cause,
     }
 }

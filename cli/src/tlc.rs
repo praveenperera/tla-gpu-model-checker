@@ -1434,14 +1434,25 @@ fn lines(out: &mut Lines, report: &Report, inv: &Invocation, clock: &Clock, live
             Class::Info,
             report::describe(verdict),
         )),
-        v => failure(
-            out,
-            v,
-            draft.trace_text.as_deref(),
-            dfid,
-            report.overflow_cause(),
-            &draft.notes,
-        ),
+        v => {
+            if let Some(atom) = &draft.init_temporal_atom {
+                out.push(Msg::new(
+                    CODE_GENERAL,
+                    Class::Error,
+                    format!(
+                        "Evaluating the temporal property's state predicate {atom} failed on an initial state."
+                    ),
+                ));
+            }
+            failure(
+                out,
+                v,
+                draft.trace_text.as_deref(),
+                dfid,
+                report.overflow_cause(),
+                &draft.notes,
+            );
+        }
     }
     // TLC prints its own PrintT line for each counterexample file it wrote
     for w in &draft.trace_dumps {
@@ -1915,6 +1926,7 @@ fn failure(
                 | EvalError::Next { .. }
                 | EvalError::Init(_)
                 | EvalError::InitInvariant(_)
+                | EvalError::SimInitInvariant(_)
                 | EvalError::InitView
                 | EvalError::InitTemporal { .. } => {
                     let text = report::describe(v);

@@ -90,8 +90,24 @@ impl PropertyError {
     /// an initial state, TLC having counted `cutoff` when it stopped
     pub fn at<P: Spec>(code: u32, cutoff: Cutoff) -> Self {
         let atom = code.checked_sub(1).and_then(|a| P::meta().live.atom_names.get(a as usize)).copied().unwrap_or("?");
-        Self { atom, cutoff }
+        Self { atom, cutoff, init_temporal: None }
     }
+
+    /// [`PropertyError::at`] raised during TLC's second Init pass after temporal atom
+    /// `init_temporal` raised on an initial state
+    pub fn after_temporal<P: Spec>(code: u32, cutoff: Cutoff, init_temporal: &'static str) -> Self {
+        Self { init_temporal: Some(init_temporal), ..Self::at::<P>(code, cutoff) }
+    }
+}
+
+/// Number of distinct fingerprints among `P::init()`
+pub fn distinct_init<P: Spec>() -> u64 {
+    let init = P::init();
+    let mut seen = HashSet::with_capacity(init.len());
+    for s in init {
+        seen.insert(P::fingerprint(s));
+    }
+    seen.len() as u64
 }
 
 impl Cutoff {
@@ -110,6 +126,8 @@ pub struct PropertyError {
     pub atom: &'static str,
     /// What TLC had counted when it stopped
     pub cutoff: Cutoff,
+    /// Preceding temporal state atom error when this error occurred during TLC's Init replay
+    pub init_temporal: Option<&'static str>,
 }
 
 impl std::fmt::Display for PropertyError {
@@ -207,6 +225,77 @@ fn kept_safety<P: Spec>(s: &P::St) -> Option<Safety> {
     }
 }
 
+/// Outcome of admitting a kept initial state into a table during Init's ordered walk
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Admit {
+    /// Fingerprint was already present (duplicate orbit or view): skip safety checks
+    Duplicate,
+    /// State was newly admitted into the table: run its safety checks
+    New,
+    /// Fixed table had no slot for this state: stop immediately before checking or emitting later states
+    Full,
+}
+
+/// Outcome of Init's ordered walk when admitting initial states into a fixed table
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Checked {
+    /// Every initial state was admitted and passed its checks
+    Passed,
+    /// An initial state failed a safety check in Init's order
+    Failed(Stop<Safety>),
+    /// The fixed table ran out of slots before every initial state could be admitted
+    Full,
+}
+
+/// Checks and admits Init's states in TLC's order, calling `admit` for each kept state as Init
+/// generates it between Init's prints and register writes. Stops at the first failure or when
+/// `admit` reports [`Admit::Full`], halting runtime effects so nothing after it prints, writes
+/// a register, or is checked. Else runs the rest of Init's effects and records the starting
+/// registers
+pub fn check_and_admit<P: Spec>(mut admit: impl FnMut(&P::St) -> Admit) -> Checked {
+    let init = P::init();
+    let mut outcome = Checked::Passed;
+    for (at, item) in items::<P>() {
+        crate::rt::start_through(u64::from(at));
+        match item {
+            Item::Kept(i) => {
+                let s = &init[i];
+                match admit(s) {
+                    Admit::Duplicate => continue,
+                    Admit::New => {
+                        if let Some(fail) = kept_safety::<P>(s) {
+                            outcome = Checked::Failed(Stop { at, item, fail });
+                            break;
+                        }
+                    }
+                    Admit::Full => {
+                        outcome = Checked::Full;
+                        break;
+                    }
+                }
+            }
+            Item::Pruned(j) => {
+                if let Some(fail) = pruned_safety::<P>(P::meta().init_pruned[j]) {
+                    outcome = Checked::Failed(Stop { at, item, fail });
+                    break;
+                }
+            }
+        }
+    }
+    match outcome {
+        Checked::Passed => {
+            crate::rt::start_rest();
+            crate::rt::started();
+        }
+        Checked::Failed(_) | Checked::Full => {
+            if P::meta().runtime.is_some() {
+                crate::rt::halt();
+            }
+        }
+    }
+    outcome
+}
+
 /// Checks Init's states in TLC's order, as a search that stops at the first failure does:
 /// each kept state's invariants the first time its fingerprint comes, each pruned state's
 /// failure as the model recorded it. Does each of Init's effects once the states generated
@@ -214,16 +303,12 @@ fn kept_safety<P: Spec>(s: &P::St) -> Option<Safety> {
 /// with runtime operators halts, so nothing after it prints or writes a register. Else does
 /// the rest of Init's effects and records the registers the search starts with
 pub fn check<P: Spec>() -> Option<Stop<Safety>> {
-    let stop = walk::<P, _>(PrunedChecks::Checked, Candidates::Distinct, kept_safety::<P>, pruned_safety::<P>);
-    if stop.is_some() {
-        if P::meta().runtime.is_some() {
-            crate::rt::halt();
-        }
-    } else {
-        crate::rt::start_rest();
-        crate::rt::started();
+    let mut seen = HashSet::with_capacity(P::init().len());
+    match check_and_admit::<P>(|s| if seen.insert(P::fingerprint(s)) { Admit::New } else { Admit::Duplicate }) {
+        Checked::Passed => None,
+        Checked::Failed(stop) => Some(stop),
+        Checked::Full => unreachable!("unbounded HashSet never reports full"),
     }
-    stop
 }
 
 /// Checks Init's states in TLC's order with effects enabled, without halting or draining

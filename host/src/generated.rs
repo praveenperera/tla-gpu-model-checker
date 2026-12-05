@@ -455,6 +455,8 @@ pub struct Stopped {
     /// When an error stopped the run inside Init, what TLC had counted there, which it reports
     /// as its totals
     pub cutoff: Option<crate::init_order::Cutoff>,
+    /// Preceding temporal state atom error when this error occurred during TLC's Init replay
+    pub init_temporal: Option<&'static str>,
 }
 
 impl std::fmt::Display for Stopped {
@@ -517,7 +519,7 @@ pub(crate) fn check<P: Spec>(err: u64, inv: u32) -> Result<()> {
     match Cause::of::<P>(err, inv)? {
         Some(cause) => {
             let beside = if matches!(cause, Cause::Invariant { .. }) { err & ERR_ENCODING } else { 0 };
-            Err(Report::new(Stopped { cause, other: (err & !SPEC_ERRORS) | beside, trace: None, fault: None, summary: None, initial: false, init_item: None, cutoff: None }))
+            Err(Report::new(Stopped { cause, other: (err & !SPEC_ERRORS) | beside, trace: None, fault: None, summary: None, initial: false, init_item: None, cutoff: None, init_temporal: None }))
         }
         None => check_err(err),
     }
@@ -526,12 +528,13 @@ pub(crate) fn check<P: Spec>(err: u64, inv: u32) -> Result<()> {
 /// [`check`] for a failure found by Init's ordered walk, preserving the failing initial state
 /// so trace rendering decodes it directly even when Init halted after writing registers
 pub(crate) fn check_init<P: Spec>(stop: crate::init_order::Stop<crate::init_order::Safety>) -> Result<()> {
-    check_init_with::<P>(stop, None)
+    check_init_with::<P>(stop, None, None)
 }
 
 /// [`check_init`] for a failure TLC counted `cutoff` at, or, without one, what the walk that
-/// stopped there counted ([`crate::init_order::Stop::cutoff`])
-pub(crate) fn check_init_with<P: Spec>(stop: crate::init_order::Stop<crate::init_order::Safety>, cutoff: Option<crate::init_order::Cutoff>) -> Result<()> {
+/// stopped there counted ([`crate::init_order::Stop::cutoff`]), optionally carrying a
+/// preceding temporal state atom error from TLC's Init replay
+pub(crate) fn check_init_with<P: Spec>(stop: crate::init_order::Stop<crate::init_order::Safety>, cutoff: Option<crate::init_order::Cutoff>, init_temporal: Option<&'static str>) -> Result<()> {
     match Cause::of::<P>(stop.fail.err, stop.fail.inv)? {
         Some(cause) => {
             // TLC reports its totals after an error inside Init, but none after a false
@@ -547,6 +550,7 @@ pub(crate) fn check_init_with<P: Spec>(stop: crate::init_order::Stop<crate::init
                 initial: true,
                 init_item: Some(stop.item),
                 cutoff,
+                init_temporal,
             }))
         }
         None => check_err(stop.fail.err),
@@ -589,15 +593,48 @@ impl InitStop {
     }
 }
 
-/// Stops the run where TLC stops computing the initial states after the last of `init()`:
-/// once those are checked in a search that checks each state as Init finds it, or at once in
-/// one that computes all of Init first (`--dfid`, `--simulate`)
-pub(crate) fn init_error<P: Spec>() -> Result<()> {
-    match P::meta().init_error {
-        None => Ok(()),
-        Some(InitStop::View) => bail!("checker error: {INIT_VIEW_ERROR}"),
-        Some(InitStop::Eval(m)) => bail!("checker error: {m}"),
+/// An error evaluating a later branch of Init or the cfg's VIEW on an initial state, carrying
+/// the generated/distinct totals TLC had counted when it stopped
+#[derive(Debug)]
+pub struct InitError {
+    pub stop: InitStop,
+    pub cutoff: crate::init_order::Cutoff,
+    /// Preceding temporal state atom error when this error occurred during TLC's Init replay
+    pub init_temporal: Option<&'static str>,
+}
+
+impl std::fmt::Display for InitError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.stop {
+            InitStop::View => write!(f, "checker error: {INIT_VIEW_ERROR}"),
+            InitStop::Eval(m) => write!(f, "checker error: {m}"),
+        }
     }
+}
+
+impl std::error::Error for InitError {}
+
+/// Stops the run where TLC stops computing the initial states after the last of `init()`:
+/// once those are checked in a search that checks each state as Init finds it, carrying the
+/// generated and distinct counts TLC reports when it stops
+pub(crate) fn init_error<P: Spec>() -> Result<()> {
+    init_error_with::<P>(None)
+}
+
+/// [`init_error`] after a temporal state atom error triggered TLC's second Init pass
+pub(crate) fn init_error_after_temporal<P: Spec>(atom: &'static str) -> Result<()> {
+    init_error_with::<P>(Some(atom))
+}
+
+fn init_error_with<P: Spec>(init_temporal: Option<&'static str>) -> Result<()> {
+    let Some(stop) = P::meta().init_error else {
+        return Ok(());
+    };
+    let cutoff = crate::init_order::Cutoff {
+        generated: P::meta().init_generated,
+        distinct: crate::init_order::distinct_init::<P>(),
+    };
+    Err(Report::new(InitError { stop, cutoff, init_temporal }))
 }
 
 /// [`init_error`] for a search that computes all of Init before it checks any state, as
@@ -1711,7 +1748,8 @@ fn cpu_compact_of<P: Spec>(inline: bool, threads: usize, slots: u64, nb: u64, ck
             // stops the run after the filter
             let cur = filter_insert::<P>(&seed.cand.0, &level, &v, threads, 0, 0, (seed.err, 0))?;
             init_error::<P>()?;
-            tot.distinct += cur.iter().map(|c| c.len() as u64).sum::<u64>();
+            tot.init = cur.iter().map(|c| c.len() as u64).sum::<u64>();
+            tot.distinct += tot.init;
             (tot, cur)
         }
     };
@@ -2237,7 +2275,7 @@ fn pow2(n: u64) -> String {
 pub(crate) fn summary<P: Spec>(mode: &str, t: &Totals, secs: f64, extra: Value) -> Value {
     json!({
         "spec": P::meta().name, "mode": mode, "generated_model": true, "state_bytes": P::W * 8,
-        "init": P::init().len(), "init_generated": P::meta().init_generated, "distinct": t.distinct,
+        "init": t.init, "init_generated": P::meta().init_generated, "distinct": t.distinct,
         "generated_all": t.gen_all, "generated_in_model": t.gen_in,
         "depth": t.depth, "widest_level": t.widest, "seconds": secs,
         "distinct_per_s": t.distinct as f64 / secs, "generated_per_s": t.gen_all as f64 / secs,
@@ -2537,6 +2575,45 @@ pub(crate) fn cpu_bfs_of<P: Spec>(inline: bool, threads: usize, sizing: &Sizing,
             tot = std::mem::take(&mut l.tot);
             (checkpoint::restore_states::<P>(&l)?, false)
         }
+        None if auto.is_none() => {
+            // Init's states the CONSTRAINT rejects still count as generated, as in TLC, even
+            // when it rejects them all
+            tot.gen_all += P::meta().init_generated;
+            // fixed table: admit each kept initial state in the same ordered walk that runs
+            // Init's effects and safety checks. Models `full_stops` names (runtime effects,
+            // SYMMETRY, or VIEW) stop immediately on capacity so later states are never
+            // printed, checked, or reported; any other model checks the state that did not
+            // fit and finishes Init so an initial invariant violation still wins over capacity
+            let mut next = Vec::with_capacity(P::init().len());
+            let mut full = false;
+            let stop_on_full = full_stops::<P>(ERR_TABLE_FULL);
+            match crate::init_order::check_and_admit::<P>(|s| {
+                tot.gen_in += 1;
+                match table.insert_within::<P>(P::fingerprint(s), MAX_PROBE).0 {
+                    0 => crate::init_order::Admit::Duplicate,
+                    1 => {
+                        tot.distinct += 1;
+                        next.push(*s);
+                        crate::init_order::Admit::New
+                    }
+                    _ if stop_on_full => crate::init_order::Admit::Full,
+                    _ => {
+                        full = true;
+                        crate::init_order::Admit::New
+                    }
+                }
+            }) {
+                crate::init_order::Checked::Passed => {}
+                crate::init_order::Checked::Failed(stop) => check_init::<P>(stop)?,
+                crate::init_order::Checked::Full => check_err(ERR_TABLE_FULL)?,
+            }
+            if full {
+                check_err(ERR_TABLE_FULL)?;
+            }
+            init_error::<P>()?;
+            tot.init = tot.distinct;
+            (if next.is_empty() { Vec::new() } else { vec![next] }, false)
+        }
         None => {
             // Init's states the CONSTRAINT rejects still count as generated, as in TLC, even
             // when it rejects them all
@@ -2713,6 +2790,7 @@ pub(crate) fn cpu_bfs_of<P: Spec>(inline: bool, threads: usize, sizing: &Sizing,
         check::<P>(part.err, part.inv)?;
         if seed {
             init_error::<P>()?;
+            tot.init = part.added;
         }
         // Init's states go through the emit site unexpanded, so the seed level counts none
         tot.gen_all += part.gen_all;
@@ -2913,6 +2991,9 @@ pub mod gpu {
             }
 
             let n_next = stream.clone_dtoh(&next_len)?[0];
+            if tot.depth == 0 {
+                tot.init = n_next;
+            }
             check_err(stream.clone_dtoh(&fstats)?[3])?;
             if n_next > frontier {
                 bail!("frontier overflow: {n_next} > {frontier}");
@@ -3010,6 +3091,7 @@ pub mod gpu {
             check_stats::<P>(&st, deadlock)?;
             if tot.depth == 0 {
                 init_error::<P>()?;
+                tot.init = n_cur;
             }
             if n_cur > frontier {
                 bail!("frontier overflow: {n_cur} > {frontier}");

@@ -582,7 +582,8 @@ fn search<P: Spec>(
 
     // Init's states the CONSTRAINT rejects still count as generated, as in TLC
     tot.gen_all += P::meta().init_generated;
-    tot.distinct = level.len() as u64;
+    tot.init = level.len() as u64;
+    tot.distinct = tot.init;
     if let Some(c) = cov.as_deref_mut() {
         c.init(P::meta().init_generated, tot.distinct);
     }

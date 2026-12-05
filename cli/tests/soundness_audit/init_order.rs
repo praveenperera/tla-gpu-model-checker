@@ -1196,3 +1196,294 @@ Inv == PrintT(<<\"inv\", x>>) /\\ x \\in 0..10
         assert_eq!(prints(&v), want, "{b}: {v}");
     }
 }
+
+/// P1-1 (r7): `--emitted-init` keeps the full simulation Init stream even when a pruned initial
+/// state raises an invariant or PROPERTY evaluation error, so simulation matches TLC's check
+/// order and prints: `SimPrunedPropError` exits 12 on invariant `I` at `x = 2` (3 generated),
+/// and `SimPrunedFatal` exits 255 printing `0, 1, 2`, 3 generated, error on `I` at `x = 0`
+/// (with and without `--no-trace`). Confirmed with TLC 2026.11.28
+#[test]
+fn simulation_keeps_full_init_stream_past_pruned_errors() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let prop_tla = "---- MODULE SimPrunedPropError ----
+EXTENDS Integers, TLC
+VARIABLE x
+Init == x \\in 0..2
+Next == UNCHANGED x
+Keep == x # 0
+P == 1 \\div x = 1
+I == x # 2
+====
+";
+    let prop_cfg =
+        "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\nCONSTRAINT Keep\nINVARIANT I\nPROPERTY P\n";
+    let fatal_tla = "---- MODULE SimPrunedFatal ----
+EXTENDS Integers, TLC
+VARIABLE x
+Init == \\E a \\in 0..2 : PrintT(<<\"init\", a>>) /\\ x = a
+Next == UNCHANGED x
+Keep == x # 0
+I == (1 \\div x) > 0
+====
+";
+    let fatal_cfg = "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\nCONSTRAINT Keep\nINVARIANT I\n";
+    let fatal_prints = vec![
+        "<<\"init\", 0>>".to_string(),
+        "<<\"init\", 1>>".to_string(),
+        "<<\"init\", 2>>".to_string(),
+    ];
+    for b in BACKENDS {
+        let (code, v) = check(
+            dir.path(),
+            "SimPrunedPropError",
+            prop_tla,
+            prop_cfg,
+            b,
+            &SIM_ONE,
+        );
+        assert_eq!(code, Some(12), "prop {b}: {v}");
+        assert_eq!(v["violation"]["property"], "I", "prop {b}: {v}");
+        assert_eq!(xs(&v), vec![2], "prop {b}: {v}");
+        assert_eq!(v["simulation"]["states_generated"], 3, "prop {b}: {v}");
+
+        let (code, v) = check(
+            dir.path(),
+            "SimPrunedFatal",
+            fatal_tla,
+            fatal_cfg,
+            b,
+            &SIM_ONE,
+        );
+        assert_eq!(code, Some(255), "fatal {b}: {v}");
+        assert_eq!(v["error"]["kind"], "evaluation", "fatal {b}: {v}");
+        assert_eq!(v["error"]["invariant"], "I", "fatal {b}: {v}");
+        assert_eq!(prints(&v), fatal_prints, "fatal {b}: {v}");
+        assert_eq!(xs(&v), vec![0], "fatal {b}: {v}");
+        assert_eq!(v["simulation"]["states_generated"], 3, "fatal {b}: {v}");
+
+        let mut no_trace = SIM_ONE.to_vec();
+        no_trace.push("--no-trace");
+        let (code, v) = check(
+            dir.path(),
+            "SimPrunedFatal",
+            fatal_tla,
+            fatal_cfg,
+            b,
+            &no_trace,
+        );
+        assert_eq!(code, Some(255), "fatal no-trace {b}: {v}");
+        assert_eq!(v["error"]["kind"], "evaluation", "fatal no-trace {b}: {v}");
+        assert_eq!(v["error"]["invariant"], "I", "fatal no-trace {b}: {v}");
+        assert_eq!(prints(&v), fatal_prints, "fatal no-trace {b}: {v}");
+        assert_eq!(
+            v["simulation"]["states_generated"], 3,
+            "fatal no-trace {b}: {v}"
+        );
+    }
+}
+
+/// P1-3 (r7): exact CPU Init with a fixed table (`--slots 4`) admits each kept state in the
+/// same ordered walk that runs Init's prints and checks, stopping on capacity at `x = 4`
+/// (prints `0..4`, exit 1) instead of reaching `I` at `x = 6` or printing `5..8`
+#[test]
+fn fixed_table_in_plain_init_stops_before_later_prints_and_checks() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let inv_tla = "---- MODULE PlainInitFullInv ----
+EXTENDS Naturals, TLC
+VARIABLE x
+Init == \\E a \\in 0..8 : PrintT(<<\"init\", a>>) /\\ x = a
+Next == UNCHANGED x
+I == x # 6
+====
+";
+    let inv_cfg = "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\nINVARIANT I\n";
+    let plain_tla = "---- MODULE PlainInitFull ----
+EXTENDS Naturals, TLC
+VARIABLE x
+Init == \\E a \\in 0..8 : PrintT(<<\"init\", a>>) /\\ x = a
+Next == UNCHANGED x
+====
+";
+    let plain_cfg = "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n";
+    let want: Vec<String> = (0..=4).map(|x| format!("<<\"init\", {x}>>")).collect();
+    for b in BACKENDS {
+        for extra in [&["--slots", "4"][..], &["--continue", "--slots", "4"][..]] {
+            let (code, v) = check(dir.path(), "PlainInitFullInv", inv_tla, inv_cfg, b, extra);
+            assert_eq!(code, Some(1), "inv {b} {extra:?}: {v}");
+            assert_eq!(v["error"]["kind"], "capacity", "inv {b} {extra:?}: {v}");
+            assert_eq!(prints(&v), want, "inv {b} {extra:?}: {v}");
+        }
+        let (code, v) = check(
+            dir.path(),
+            "PlainInitFull",
+            plain_tla,
+            plain_cfg,
+            b,
+            &["--slots", "4"],
+        );
+        assert_eq!(code, Some(1), "plain {b}: {v}");
+        assert_eq!(v["error"]["kind"], "capacity", "plain {b}: {v}");
+        assert_eq!(prints(&v), want, "plain {b}: {v}");
+    }
+}
+
+/// P2-1 (r7): under SYMMETRY, the Init summary reports the deduplicated distinct seed count
+/// (`stats.init = 1` and `2 states generated, with 1 of them distinct` in `warpspec tlc`),
+/// matching TLC 2026.11.28 across exact, fixed, compact, and compact-spill on both CPU backends
+#[test]
+fn symmetry_init_summary_counts_distinct_orbits() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let tla = "---- MODULE SymInitCount ----
+EXTENDS TLC
+CONSTANTS a, b
+VARIABLE p
+Init == p \\in {a, b}
+Next == UNCHANGED p
+Perm == Permutations({a, b})
+====
+";
+    let cfg =
+        "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\nCONSTANTS a = a\n b = b\nSYMMETRY Perm\n";
+    let spill_dir = tempfile::tempdir().expect("spill dir");
+    let spill = arg(spill_dir.path());
+    for b in BACKENDS {
+        for extra in [
+            &[][..],
+            &["--slots", "16"][..],
+            &["--compact", "64"][..],
+            &["--compact", "64", "--spill", spill][..],
+        ] {
+            let (code, v) = check(dir.path(), "SymInitCount", tla, cfg, b, extra);
+            assert_eq!(code, Some(0), "{b} {extra:?}: {v}");
+            assert_eq!(v["stats"]["init"], 1, "{b} {extra:?}: {v}");
+            assert_eq!(v["stats"]["distinct"], 1, "{b} {extra:?}: {v}");
+            assert_eq!(v["stats"]["generated"], 3, "{b} {extra:?}: {v}");
+            assert_eq!(v["stats"]["depth"], 1, "{b} {extra:?}: {v}");
+        }
+        let (spec, conf) = write_spec(dir.path(), "SymInitCount", tla, cfg);
+        let (code, text) = tlc(&spec, &conf, b, &[]);
+        assert_eq!(code, Some(0), "tlc {b}:\n{text}");
+        assert!(
+            text.contains(
+                "Finished computing initial states: 2 states generated, with 1 of them distinct"
+            ),
+            "tlc {b}:\n{text}"
+        );
+    }
+}
+
+/// P2-2 (r7): an Init branch error or VIEW error after pruned initial states preserves the
+/// generated count (exit 75, `1 generated, 0 distinct, 0 queued` for `PrunedBeforeInitError`
+/// and `2 generated, 0 distinct, 0 queued` for `PrunedBeforeViewError`), matching TLC 2026.11.28
+#[test]
+fn init_branch_and_view_errors_after_pruned_states_keep_generated_count() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let init_tla = "---- MODULE PrunedBeforeInitError ----
+EXTENDS Integers, TLC
+VARIABLE x
+Init == \\/ x = 0
+        \\/ Assert(FALSE, \"late\") /\\ x = 1
+Next == UNCHANGED x
+Keep == x = 1
+====
+";
+    let init_cfg = "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\nCONSTRAINT Keep\n";
+    let view_tla = "---- MODULE PrunedBeforeViewError ----
+EXTENDS Integers, TLC
+VARIABLE x
+Init == x \\in 0..2
+Next == UNCHANGED x
+Keep == x # 0
+V == IF x = 1 THEN Assert(FALSE, \"view\") ELSE x
+====
+";
+    let view_cfg = "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\nCONSTRAINT Keep\nVIEW V\n";
+    let stopped = |g: u64| serde_json::json!({"depth": 1, "generated": g, "distinct": 0, "queue": 0, "init": null});
+    for b in BACKENDS {
+        for extra in [&[][..], &["--slots", "16"][..], &["--compact", "64"][..]] {
+            let (code, v) = check(
+                dir.path(),
+                "PrunedBeforeInitError",
+                init_tla,
+                init_cfg,
+                b,
+                extra,
+            );
+            assert_eq!(code, Some(75), "init {b} {extra:?}: {v}");
+            assert_eq!(
+                v["runner"]["stopped_bfs"],
+                stopped(1),
+                "init {b} {extra:?}: {v}"
+            );
+        }
+        let (spec, conf) = write_spec(dir.path(), "PrunedBeforeInitError", init_tla, init_cfg);
+        let (code, text) = tlc(&spec, &conf, b, &[]);
+        assert_eq!(code, Some(75), "init tlc {b}:\n{text}");
+        assert!(
+            text.contains("1 states generated, 0 distinct states found, 0 states left on queue."),
+            "init tlc {b}:\n{text}"
+        );
+    }
+    // VIEW is checked on rustc (JIT refuses VIEW)
+    for extra in [&[][..], &["--slots", "16"][..]] {
+        let (code, v) = check(
+            dir.path(),
+            "PrunedBeforeViewError",
+            view_tla,
+            view_cfg,
+            "rustc",
+            extra,
+        );
+        assert_eq!(code, Some(75), "view {extra:?}: {v}");
+        assert_eq!(
+            v["runner"]["stopped_bfs"],
+            stopped(2),
+            "view {extra:?}: {v}"
+        );
+    }
+    let (spec, conf) = write_spec(dir.path(), "PrunedBeforeViewError", view_tla, view_cfg);
+    let (code, text) = tlc(&spec, &conf, "rustc", &[]);
+    assert_eq!(code, Some(75), "view tlc:\n{text}");
+    assert!(
+        text.contains("2 states generated, 0 distinct states found, 0 states left on queue."),
+        "view tlc:\n{text}"
+    );
+}
+
+/// Bonus (r7): when an initial temporal atom error triggers TLC's second Init pass and that
+/// replay hits a pruned invariant evaluation error (`ReplayPruneError`), `warpspec tlc`
+/// preserves the preceding temporal atom error message before the invariant error, exiting 75
+/// with `2 generated, 1 distinct, 1 queued`
+#[test]
+fn replay_pruned_invariant_error_preserves_preceding_temporal_error() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let tla = "---- MODULE ReplayPruneError ----
+EXTENDS Integers, TLC
+VARIABLE x
+Init == x \\in 0..3
+Next == UNCHANGED x
+Keep == x # 1
+I == IF x = 1 THEN Assert(FALSE, \"inv\") ELSE x \\in 0..3
+Live == <> (1 \\div x = 1)
+====
+";
+    let cfg =
+        "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\nCONSTRAINT Keep\nINVARIANT I\nPROPERTY Live\n";
+    let (spec, conf) = write_spec(dir.path(), "ReplayPruneError", tla, cfg);
+    for b in BACKENDS {
+        let (code, text) = tlc(&spec, &conf, b, &[]);
+        assert_eq!(code, Some(75), "tlc {b}:\n{text}");
+        let temp = text.find(
+            "Error: Evaluating the temporal property's state predicate Live: state predicate 0 failed on an initial state.",
+        );
+        let inv = text.find("Error: Evaluating invariant I failed on an initial state.");
+        assert!(
+            temp.is_some() && inv.is_some() && temp < inv,
+            "tlc {b}:\n{text}"
+        );
+        assert!(
+            text.contains("2 states generated, 1 distinct states found, 1 states left on queue."),
+            "tlc {b}:\n{text}"
+        );
+    }
+}

@@ -682,7 +682,8 @@ fn search(
             | Verdict::Error(
                 EvalError::Invariant(_)
                     | EvalError::InitInvariant(_)
-                    | EvalError::EncodingOverflow(_)
+                    | EvalError::SimInitInvariant(_)
+                    | EvalError::EncodingOverflow(_),
             )
     );
     // a verdict the CPU runner does not settle takes the overflow beside the invariant its
@@ -966,7 +967,7 @@ impl Ran {
         let secs = s.seconds.max(1e-9);
         let summary = json!({
             "spec": meta.name, "mode": "gpu", "generated_model": true,
-            "state_bytes": meta.words * 8, "init": meta.init_states(),
+            "state_bytes": meta.words * 8, "init": t.init,
             "init_generated": meta.init_generated, "distinct": t.distinct,
             "generated_all": t.gen_all, "generated_in_model": t.gen_in,
             "depth": t.depth, "widest_level": t.widest, "seconds": s.seconds,

@@ -155,6 +155,7 @@ fn safety(meta: &ModelMeta, src: &str) -> (Totals, u64) {
         .map(<[u64]>::to_vec)
         .collect();
     let mut tot = Totals {
+        init: level.len() as u64,
         gen_all: meta.init_generated,
         gen_in: meta.init_states() as u64,
         ..Totals::default()
@@ -601,6 +602,20 @@ fn init_order_and_initial_properties_match_tlc() {
         temporal_before.verdict,
         Verdict::AtomError(AtomError {
             atom: "P: state predicate 0".into(),
+            phase: AtomPhase::Initial,
+        })
+    );
+
+    // GpuHiddenAtom: P == x = 1 (false at x = 0), Q == 1 \div x = 1 (initial predicate error,
+    // code 2), R == <>(1 \div (x * 2) = 1) (temporal atom error, code 3). Because `lv_seed`
+    // evaluates temporal atoms (`live_state(s, false)`) separately from initial predicates, the
+    // temporal atom error on R is not masked by Q's earlier code and hands off to CPU replay
+    // (exit 255 with R's error + P violated at x = 0, 1 generated, 1 distinct)
+    let hidden = run_fixture("gpu_hidden_atom");
+    assert_eq!(
+        hidden.verdict,
+        Verdict::AtomError(AtomError {
+            atom: "R: state predicate 2".into(),
             phase: AtomPhase::Initial,
         })
     );

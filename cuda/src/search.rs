@@ -95,6 +95,7 @@ pub struct SpillConfig {
 /// What a finished search counted, as TLC counts it
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Totals {
+    pub init: u64,
     pub gen_all: u64,
     pub gen_in: u64,
     pub distinct: u64,
@@ -949,16 +950,25 @@ fn plain(
     let mut per_level = Vec::new();
     // the level the next batch starts with
     let mut level = 0u64;
+    let mut init_distinct = n_init;
     // the depth and states of the level the next batch expands first; none for the seed's
     let mut input = None;
     loop {
         let t_batch = Instant::now();
-        for l in level..level + per_batch {
+        let count = if level == 0 && m.symmetry {
+            1
+        } else {
+            per_batch
+        };
+        for l in level..level + count {
             p.queue(l, n_init)?;
         }
-        level += per_batch;
+        level += count;
         // the copy waits for the batch, the one sync a batch costs
         let c = p.ctl.download_prefix(CTL_WORDS)?;
+        if level == 1 && m.symmetry {
+            init_distinct = c[CTL_N];
+        }
         // with --levels a batch is one level, timed as the level it expanded
         if let (true, Some((depth, n))) = (opts.levels, input) {
             let ms = t_batch.elapsed().as_secs_f64() * 1e3;
@@ -1005,7 +1015,17 @@ fn plain(
             Next::Refill => {
                 if !p.grow_table(grown_slots(p.slots, p.max_slots), st[2])? {
                     return stopped_at(
-                        gpu, m, &c, &st, device, setup_s, start, per_level, &p, growth,
+                        gpu,
+                        m,
+                        init_distinct,
+                        &c,
+                        &st,
+                        device,
+                        setup_s,
+                        start,
+                        per_level,
+                        &p,
+                        growth,
                     );
                 }
                 // the level runs again from the counters it started with; the states it
@@ -1018,6 +1038,7 @@ fn plain(
                 let full = stopped_at(
                     gpu,
                     m,
+                    init_distinct,
                     &c,
                     &st,
                     device.clone(),
@@ -1046,7 +1067,17 @@ fn plain(
             }
             Next::Done => {
                 return stopped_at(
-                    gpu, m, &c, &st, device, setup_s, start, per_level, &p, growth,
+                    gpu,
+                    m,
+                    init_distinct,
+                    &c,
+                    &st,
+                    device,
+                    setup_s,
+                    start,
+                    per_level,
+                    &p,
+                    growth,
                 );
             }
         }
@@ -1070,6 +1101,7 @@ fn plain(
 fn stopped_at(
     gpu: &Gpu,
     m: &crate::ModelMeta,
+    init_distinct: u64,
     c: &[u64],
     st: &[u64],
     device: String,
@@ -1080,6 +1112,7 @@ fn stopped_at(
     growth: Growth,
 ) -> R<Searched> {
     let tot = Totals {
+        init: init_distinct,
         // the seed kernel counts no generated states; Init's count comes from the model
         gen_all: st[0] + m.init_generated,
         gen_in: st[1],
@@ -1262,6 +1295,9 @@ fn compact(
             per_level.push(json!([tot.depth, n_cand, n_next, ms]));
         }
 
+        if tot.depth == 0 {
+            tot.init = n_next;
+        }
         if n_next == 0 {
             let st = stats.download_prefix(5)?;
             // the seed kernel counts no generated states; Init's count comes from the model

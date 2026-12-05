@@ -97,11 +97,12 @@ pub unsafe fn store(p: *mut u64, s: &State) {
 }
 
 /// Init's states that satisfy the CONSTRAINT
-pub const INIT: [State; 1] = [
+pub const INIT: [State; 2] = [
     [0x0],
+    [0x2],
 ];
 /// Init's states as TLC counts them generated, before the CONSTRAINT
-pub const INIT_GENERATED: u64 = 2;
+pub const INIT_GENERATED: u64 = 3;
 /// Whether TLC stops with an error evaluating the VIEW of the initial state after the last of
 /// `INIT`, once `INIT` is checked
 pub const INIT_ERROR: bool = false;
@@ -119,7 +120,7 @@ pub const INIT_PRUNED: &[u32] = &[PRUNED_PROPERTY | INV_EVAL_ERROR | 1];
 /// how many initial states Init generated before its state, so the run checks them, and runs
 /// the effects `rt_start` numbers by the same places, in the order TLC does. Empty when the
 /// places are the states' own indices
-pub const INIT_AT: &[u32] = &[0, 1];
+pub const INIT_AT: &[u32] = &[0, 2, 1];
 
 /// Whether CONSTRAINT or ACTION_CONSTRAINT prunes states TLC still checks: a slot with a
 /// `pruned` check or an `INIT_PRUNED` state

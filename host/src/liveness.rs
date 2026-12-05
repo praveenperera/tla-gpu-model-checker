@@ -528,7 +528,7 @@ pub(crate) fn init_end<P: Spec>(end: LiveInit, text: Option<&mut Option<String>>
             match replay {
                 // every state passed, so TLC stops at a later branch of Init that raises, as it
                 // computes Init the second time, or else exits for the atom's error
-                None => init_error::<P>()?,
+                None => crate::generated::init_error_after_temporal::<P>(name)?,
                 Some(r) => {
                     let named = match r.fail {
                         LiveFail::Check(Live::Safety(f)) => false_invariant::<P>(f)?,
@@ -550,10 +550,10 @@ pub(crate) fn init_end<P: Spec>(end: LiveInit, text: Option<&mut Option<String>>
                         }
                         // an error the second pass raised, TLC's error computing Init (exit 75)
                         (LiveFail::Check(Live::Safety(f)), None) => {
-                            return check_init_with::<P>(Stop { at: r.at, item: r.item, fail: f }, Some(cutoff)).map(|()| None);
+                            return check_init_with::<P>(Stop { at: r.at, item: r.item, fail: f }, Some(cutoff), Some(name)).map(|()| None);
                         }
                         (LiveFail::Check(Live::Error(code)) | LiveFail::Temporal(code), _) => {
-                            return Err(crate::init_order::PropertyError::at::<P>(code, cutoff).into());
+                            return Err(crate::init_order::PropertyError::after_temporal::<P>(code, cutoff, name).into());
                         }
                     }
                 }
@@ -797,7 +797,8 @@ fn explore<P: Spec>(
     }
     let safety = checks != Checks::Temporal;
     let (err, inv, aerr) = admit::<P>(&mut g, 0, threads, safety, sw)?;
-    tot.distinct = g.states() as u64;
+    tot.init = g.states() as u64;
+    tot.distinct = tot.init;
     // TLC checks each initial state as Init generates it, kept or pruned, its invariants and
     // then each PROPERTY's state-predicate conjuncts, and stops at the first that fails or
     // fails to evaluate
