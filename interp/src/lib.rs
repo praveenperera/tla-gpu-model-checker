@@ -9,7 +9,8 @@
 //!
 //! Soundness comes first: whatever the interpreter does not evaluate as TLC does stops the
 //! check with [`Stop::Unsupported`] instead of a guess, so a caller can hand the spec to
-//! another engine. A search that grows past its [`Limits`] stops with [`Stop::Limit`]
+//! another engine. A search that grows past its [`Limits`] stops with [`Stop::Limit`], and
+//! one that would pass the memory they let it hold with [`Stop::Memory`]
 //!
 //! ```no_run
 //! use std::path::Path;
@@ -28,11 +29,15 @@ mod error;
 mod eval;
 mod ir;
 mod load;
+mod memory;
 mod value;
 
 use std::path::{Path, PathBuf};
 
-pub use check::{InitCount, Limits, NextCause, PropertyKind, Report, Stats, Stop, Trace, Verdict};
+pub use check::{
+    InitCount, InitStep, Limits, MemoryLimit, NextCause, PropertyKind, Report, Stats, Stop, Trace,
+    Verdict,
+};
 pub use load::{AfterAssigned, DEFAULT_MAX_SET_SIZE, Options};
 
 /// Loads and checks the spec `spec` under the cfg `cfg`, on a thread of its own with a stack

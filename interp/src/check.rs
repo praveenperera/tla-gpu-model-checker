@@ -23,7 +23,25 @@ pub struct Limits {
     pub max_distinct: Option<u64>,
     /// The longest it searches
     pub max_elapsed: Option<Duration>,
+    /// The memory it may hold, past which it stops with [`Stop::Memory`]
+    pub memory: MemoryLimit,
 }
+
+/// The memory a search may hold, checked against what the process holds as the search keeps
+/// states (on Linux; elsewhere the search has no memory bound), so that a search too large
+/// for it stops before an allocation fails and aborts the process
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MemoryLimit {
+    /// The most address space the process may hold, as an address-space limit (`RLIMIT_AS`,
+    /// `ulimit -v`) caps it
+    pub address_space: Option<u64>,
+    /// The most resident memory the search may add to what the process held as it started
+    pub resident_growth: Option<u64>,
+}
+
+/// States kept between two readings of the memory the process holds; a reading also comes
+/// before each of the search's tables grows
+const MEASURE_EVERY: u32 = 1024;
 
 /// What a search counted where it stopped, as TLC's closing totals count it: for a failure,
 /// up to and with the state that failed
@@ -82,11 +100,26 @@ pub enum Verdict {
     /// Computing the initial states raised an error TLC raises too
     InitError {
         message: String,
+        /// What raised it, which decides whether the search's totals are TLC's
+        at: InitStep,
     },
     /// An ASSUME is false or fails to evaluate, in TLC's words
     Assumption {
         message: String,
     },
+}
+
+/// Where computing the initial states raised an error
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InitStep {
+    /// Evaluating the initial predicate, where TLC stops with its totals so far
+    Predicate,
+    /// Checking an initial state the predicate gave, its CONSTRAINT or VIEW, where TLC's
+    /// totals depend on how it raised the error: one it raises as a `FingerprintException`
+    /// (a composite value's operation, such as membership in a listed set or applying a
+    /// tuple) makes it compute the initial states again and count them all, which the
+    /// interpreter cannot tell apart, so its totals are not TLC's
+    State,
 }
 
 /// What raised a [`Verdict::NextError`], which decides TLC's exit code and what its trace
@@ -181,6 +214,9 @@ pub enum Stop {
     /// The search kept more distinct states than `--slots` allows, where a fixed fingerprint
     /// table of that many slots fills
     TableFull,
+    /// The search would pass the memory its [`MemoryLimit`] lets it hold, or an allocation
+    /// for its tables failed
+    Memory(String),
 }
 
 impl Stop {
@@ -191,7 +227,8 @@ impl Stop {
             | Stop::MaybeEval(m)
             | Stop::Unsupported(m)
             | Stop::Spec(m)
-            | Stop::Config(m) => m,
+            | Stop::Config(m)
+            | Stop::Memory(m) => m,
             Stop::TableFull => "table full",
         }
     }
@@ -253,6 +290,12 @@ struct Search<'m, 'p> {
     limit: Option<String>,
     /// Whether the search kept as many states as `--slots` allows and met another
     full: bool,
+    /// What the process held in its resident set as the search started
+    resident_base: u64,
+    /// States kept since the memory the process holds was last read
+    since_measured: u32,
+    /// Why the search stopped short of the memory it may hold
+    out_of_memory: Option<String>,
 }
 
 /// The id of the node at `index` of the search's nodes, refused past what a `u32` numbers
@@ -392,11 +435,17 @@ fn run_with(m: &Machine<'_>, prog: &Program, limits: Limits) -> Result<Found, St
         start,
         limit: None,
         full: false,
+        resident_base: crate::memory::held().map_or(0, |h| h.resident),
+        since_measured: 0,
+        out_of_memory: None,
     };
     let r = s.search();
     s.stats.seconds = start.elapsed().as_secs_f64();
     if s.full {
         return Err(Stop::TableFull);
+    }
+    if let Some(why) = s.out_of_memory.take() {
+        return Err(Stop::Memory(why));
     }
     if let Some(why) = s.limit.take() {
         return Err(Stop::Limit(why));
@@ -534,20 +583,25 @@ fn permute(v: &Value, p: &HashMap<Atom, Value>, budget: Budget<'_>) -> R<Value> 
             budget,
             false,
         )?,
-        Value::Seq(xs) => Value::seq(
-            xs.iter().map(|x| permute(x, p, budget)).collect::<R<_>>()?,
-            budget,
-        )?,
+        // a permutation keeps the form a function's domain was built in, as TLC's does
+        Value::Seq(xs, dom) => Value::Seq(
+            xs.iter()
+                .map(|x| permute(x, p, budget))
+                .collect::<R<Vec<_>>>()?
+                .into(),
+            *dom,
+        ),
         Value::Rec(fs) => Value::rec(
             fs.iter()
                 .map(|(n, x)| Ok((n.clone(), permute(x, p, budget)?)))
                 .collect::<R<_>>()?,
             budget,
         )?,
-        Value::Fun(kv) => Value::fun(
+        Value::Fun(kv, dom) => Value::fun(
             kv.iter()
                 .map(|(k, x)| Ok((permute(k, p, budget)?, permute(x, p, budget)?)))
                 .collect::<R<_>>()?,
+            *dom,
             budget,
         )?,
         // an interval holds no model value, and a state keeps it as written
@@ -614,7 +668,7 @@ impl<'m, 'p> Search<'m, 'p> {
                 .eval(v, &None, &Ctx::state(t))?
                 .normalized(self.m.budget());
         }
-        let plain = Value::Seq(t.clone());
+        let plain = Value::tuple(t.clone());
         if self.perms.is_empty() {
             return Ok(plain);
         }
@@ -733,6 +787,85 @@ impl<'m, 'p> Search<'m, 'p> {
         Ok(id)
     }
 
+    /// Makes room to keep one more state in the search's tables and in `queue`, or stops the
+    /// search where that would pass the memory it may hold: it reads what the process holds
+    /// every [`MEASURE_EVERY`] states and before a table grows, leaving an eighth of each
+    /// limit for what evaluating the states between two readings allocates, and stops on an
+    /// allocation for a table that fails rather than abort
+    fn room(&mut self, queue: &mut Vec<u32>) -> R<()> {
+        let mut growth = 0u64;
+        if self.nodes.len() == self.nodes.capacity() {
+            growth += (self.nodes.capacity().max(4) * 2 * size_of::<Node>()) as u64;
+        }
+        if self.seen.len() >= self.seen.capacity() {
+            // a hash table's buckets are a power of two, an eighth of them left empty, each
+            // a value and a control byte
+            let buckets = (self.seen.capacity() + 1) * 8 / 7;
+            growth += (buckets.next_power_of_two() * 2 * (size_of::<Value>() + 1)) as u64;
+        }
+        if queue.len() == queue.capacity() {
+            growth += (queue.capacity().max(8) * 2 * size_of::<u32>()) as u64;
+        }
+        self.since_measured += 1;
+        if growth > 0 || self.since_measured >= MEASURE_EVERY {
+            self.since_measured = 0;
+            self.within_memory(growth)?;
+        }
+        if self.nodes.try_reserve(1).is_err()
+            || self.seen.try_reserve(1).is_err()
+            || queue.try_reserve(1).is_err()
+        {
+            return self.stop_memory(format!(
+                "allocating its tables for {} distinct states failed",
+                self.nodes.len() + 1
+            ));
+        }
+        Ok(())
+    }
+
+    /// Stops the search when the process, with `growth` more bytes for its tables, would come
+    /// within an eighth of the memory the search may hold
+    fn within_memory(&mut self, growth: u64) -> R<()> {
+        let limit = self.limits.memory;
+        if limit == MemoryLimit::default() {
+            return Ok(());
+        }
+        let Some(held) = crate::memory::held() else {
+            return Ok(());
+        };
+        let near = |used: u64, max: u64| used.saturating_add(growth) > max - max / 8;
+        let mib = |b: u64| b >> 20;
+        if let Some(max) = limit.address_space
+            && near(held.address_space, max)
+        {
+            return self.stop_memory(format!(
+                "the process held {} MiB of address space, near its limit of {} MiB, with {} \
+                 distinct states kept",
+                mib(held.address_space),
+                mib(max),
+                self.nodes.len()
+            ));
+        }
+        let grown = held.resident.saturating_sub(self.resident_base);
+        if let Some(max) = limit.resident_growth
+            && near(grown, max)
+        {
+            return self.stop_memory(format!(
+                "the search held {} MiB more resident memory than it started with, near the \
+                 {} MiB it may add, with {} distinct states kept",
+                mib(grown),
+                mib(max),
+                self.nodes.len()
+            ));
+        }
+        Ok(())
+    }
+
+    fn stop_memory(&mut self, why: String) -> R<()> {
+        self.out_of_memory = Some(why.clone());
+        Err(Fault::Unsupported(why))
+    }
+
     /// The depth TLC reports: 0 when nothing was generated, else the level of the last state
     /// kept, the deepest in a breadth-first search, and at least 1
     fn depth(&self) -> u64 {
@@ -782,13 +915,22 @@ impl<'m, 'p> Search<'m, 'p> {
         let (m, prog, init) = (self.m, self.prog, self.init);
         let mut next = vec![None; prog.vars.len()];
         m.level.set(0);
+        // an error checking an initial state, kept apart from one evaluating Init itself
+        let mut checking: Option<String> = None;
         let res = {
             let this = &mut *self;
-            let (found, level) = (&mut found, &mut level);
+            let (found, level, checking) = (&mut found, &mut level, &mut checking);
             let mut emit = |t: &[Value], _: &crate::action::Act| -> R<bool> {
                 let t: Rc<[Value]> = Rc::from(t);
                 this.stats.generated += 1;
-                *found = this.initial(t, level)?;
+                *found = match this.initial(t, level) {
+                    Ok(f) => f,
+                    Err(Fault::Eval(why) | Fault::Module(why) | Fault::Assert(why)) => {
+                        *checking = Some(why);
+                        return Ok(false);
+                    }
+                    Err(u) => return Err(u),
+                };
                 this.m.level.set(0);
                 // the limits hold within Init, which may give more states than they allow
                 if found.is_none() {
@@ -804,9 +946,14 @@ impl<'m, 'p> Search<'m, 'p> {
         match res {
             Ok(()) => {}
             Err(Fault::Eval(message) | Fault::Module(message) | Fault::Assert(message)) => {
-                return Ok((Verdict::InitError { message }, None));
+                let at = InitStep::Predicate;
+                return Ok((Verdict::InitError { message, at }, None));
             }
             Err(u) => return Err(u),
+        }
+        if let Some(message) = checking {
+            let at = InitStep::State;
+            return Ok((Verdict::InitError { message, at }, None));
         }
         if let Some(f) = found {
             return self.failed(f);
@@ -907,6 +1054,7 @@ impl<'m, 'p> Search<'m, 'p> {
         };
         let at = match kept {
             Some(key) => {
+                self.room(level)?;
                 if !self.seen.insert(key) {
                     return Ok(None);
                 }
@@ -973,6 +1121,9 @@ impl<'m, 'p> Search<'m, 'p> {
             }
             Err(u) => return Err(u),
         };
+        if kept {
+            self.room(next_level)?;
+        }
         let at = if !kept {
             At::Pruned {
                 parent: Some(i),

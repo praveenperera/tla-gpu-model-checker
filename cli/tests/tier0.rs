@@ -1598,3 +1598,105 @@ fn engine_disagreement_clears_the_rejected_compiled_trace_in_json_and_text() {
         "rejected violation in text: {stdout}"
     );
 }
+
+#[test]
+fn an_error_checking_an_initial_state_publishes_no_totals() {
+    let s = |name: &str| format!("interp/tests/specs/{name}.tla");
+    let check = |name: &str, backend: &str| {
+        let spec = s(name);
+        let out = tier0(&[
+            "check",
+            &spec,
+            "--cpu",
+            "--no-cache",
+            "--json",
+            "--cpu-backend",
+            backend,
+        ])
+        .output()
+        .expect("run warpspec");
+        (out.status.code(), json(&out))
+    };
+    // TLC 2026.11.28 raises these as fingerprint errors and closes with totals from computing
+    // the initial states again (3, 2 and 3 generated, 1 distinct), which no tier reproduces,
+    // so none publishes them; the trace is the initial state TLC names
+    let cases: &[(&str, Option<serde_json::Value>)] = &[
+        ("ListedKindInt", Some(serde_json::json!([{ "x": 1 }]))),
+        ("ListedKindBool", Some(serde_json::json!([{ "x": false }]))),
+        ("InitConstraintListed", None),
+    ];
+    for (name, trace) in cases {
+        for backend in ["interp", "auto"] {
+            let (code, v) = check(name, backend);
+            let at = format!("{name} under {backend}: {v}");
+            assert_eq!(code, Some(75), "{at}");
+            assert!(v["stopped_bfs"].is_null(), "{at}");
+            assert!(v["compiled_bfs"].is_null(), "{at}");
+            if let (Some(want), "interp") = (trace, backend) {
+                let got: Vec<&serde_json::Value> = v["trace"]
+                    .as_array()
+                    .expect("a trace")
+                    .iter()
+                    .map(|s| &s["vars"])
+                    .collect();
+                assert_eq!(serde_json::json!(got), *want, "{at}");
+            }
+        }
+    }
+    // an error evaluating Init itself stops TLC with its totals so far: 1 generated and 1
+    // distinct, left on the queue at depth 1
+    let (code, v) = check("InitPredicateListed", "interp");
+    assert_eq!(code, Some(75), "{v}");
+    let b = &v["stopped_bfs"];
+    let n = |k: &str| b[k].as_u64();
+    assert_eq!(
+        (n("generated"), n("distinct"), n("queue"), n("depth")),
+        (Some(1), Some(1), Some(1), Some(1)),
+        "{v}"
+    );
+}
+
+#[test]
+fn a_search_past_the_memory_it_may_hold_stops_with_a_report() {
+    use std::os::unix::process::CommandExt;
+    // InitFan's Init has a billion states; under a 1.5 GiB address-space limit the
+    // interpreter once allocated until the allocator aborted the process (exit 134, no JSON)
+    let check = |backend: &str| {
+        let mut cmd = tier0(&[
+            "check",
+            "interp/tests/specs/InitFan.tla",
+            "--cpu",
+            "--no-cache",
+            "--json",
+            "--cpu-backend",
+            backend,
+        ]);
+        // SAFETY: setrlimit is a plain system call, safe between fork and exec
+        unsafe {
+            cmd.pre_exec(|| {
+                let limit = libc::rlimit {
+                    rlim_cur: 1536 << 20,
+                    rlim_max: 1536 << 20,
+                };
+                libc::setrlimit(libc::RLIMIT_AS, &limit);
+                Ok(())
+            });
+        }
+        let out = cmd.output().expect("run warpspec");
+        (out.status.code(), json(&out))
+    };
+    // the interpreter alone stops with what it held
+    let (code, v) = check("interp");
+    assert_eq!(code, Some(1), "{v}");
+    assert_eq!(v["error"]["kind"], "capacity", "{v}");
+    let message = v["error"]["message"].as_str().expect("a message");
+    assert!(message.contains("near its limit of 1536 MiB"), "{v}");
+    // the default backend promotes the search, the generator refuses it, and the interpreter
+    // that checks it in the generator's place stops too, leaving the refusal standing
+    let (code, v) = check("auto");
+    assert_eq!(code, Some(1), "{v}");
+    assert_eq!(v["error"]["kind"], "generation", "{v}");
+    assert_eq!(outcome(&v), "refused", "{v}");
+    let reason = v["tier0"]["reason"].as_str().expect("a reason");
+    assert!(reason.contains("near its limit of 1536 MiB"), "{v}");
+}

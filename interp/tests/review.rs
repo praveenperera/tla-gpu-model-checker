@@ -7,8 +7,8 @@ use std::time::{Duration, Instant};
 use serde_json::{Value as Json, json};
 
 use warpspec_interp::{
-    AfterAssigned, InitCount, Limits, NextCause, Options, PropertyKind, Report, Stop, Verdict,
-    check,
+    AfterAssigned, InitCount, InitStep, Limits, MemoryLimit, NextCause, Options, PropertyKind,
+    Report, Stop, Verdict, check,
 };
 
 fn spec(name: &str) -> PathBuf {
@@ -209,6 +209,7 @@ fn the_limits_hold_inside_init_and_a_wide_fanout() {
     let limits = Limits {
         max_distinct: Some(2),
         max_elapsed: Some(Duration::from_secs(1)),
+        ..Limits::default()
     };
     for name in ["InitFan", "NextFan"] {
         let start = Instant::now();
@@ -221,6 +222,49 @@ fn the_limits_hold_inside_init_and_a_wide_fanout() {
             start.elapsed()
         );
     }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_search_stops_short_of_the_memory_it_may_hold() {
+    // InitFan's billion initial states pass the 64 MiB the search may add to its resident set
+    let limits = Limits {
+        memory: MemoryLimit {
+            address_space: None,
+            resident_growth: Some(64 << 20),
+        },
+        ..Limits::default()
+    };
+    let r = check(
+        &spec("InitFan"),
+        &cfg("InitFan"),
+        &Options::default(),
+        limits,
+    );
+    match r {
+        Err(Stop::Memory(why)) => assert!(why.contains("near the 64 MiB it may add"), "{why}"),
+        r => panic!("{r:?}"),
+    }
+}
+
+#[test]
+fn a_function_keeps_the_form_of_the_domain_it_was_built_on() {
+    // TLC 2026.11.28: `[i \in {1, 2} |-> 0]` equals <<0, 0>>, but its domain prints as
+    // {1, 2}, so `ToString(DOMAIN x) = "1..2"` fails on the initial state
+    assert_eq!(violated(run("DomainFalsePass")), "Inv");
+    assert_eq!(passed("DomainStyle"), (1, 2, 1));
+    assert_eq!(passed("DomainForms"), (4, 5, 4));
+}
+
+#[test]
+fn an_init_error_says_whether_init_or_a_state_check_raised_it() {
+    // only an error evaluating Init itself leaves TLC's totals with the search
+    let at = |name: &str| match run(name).map(|r| r.verdict) {
+        Ok(Verdict::InitError { at, .. }) => at,
+        r => panic!("{name}: {r:?}"),
+    };
+    assert_eq!(at("InitPredicateListed"), InitStep::Predicate);
+    assert_eq!(at("InitConstraintListed"), InitStep::State);
 }
 
 #[test]
@@ -381,6 +425,7 @@ fn a_limit_stops_init_before_it_lists_a_powerset() {
     let limits = Limits {
         max_distinct: Some(1),
         max_elapsed: None,
+        ..Limits::default()
     };
     let start = Instant::now();
     let r = check(
@@ -1199,6 +1244,7 @@ fn promotion_deadline_bounds_large_set_construction() {
     let limits = Limits {
         max_distinct: None,
         max_elapsed: Some(Duration::from_millis(5)),
+        ..Limits::default()
     };
     let start = Instant::now();
     let r = check(
@@ -1362,7 +1408,7 @@ fn mixed_kind_unions_empty_set_ops_max_set_size_and_successor_faults_match_tlc()
     )
     .expect("WideSetsMap11 checks");
     assert!(
-        matches!(&r.verdict, Verdict::InitError { message } if message.contains("(>2)")),
+        matches!(&r.verdict, Verdict::InitError { message, .. } if message.contains("(>2)")),
         "{:?}",
         r.verdict
     );
@@ -1463,6 +1509,7 @@ fn a_deadline_stops_an_interval_subset_test_as_it_runs() {
         Limits {
             max_distinct: None,
             max_elapsed: Some(Duration::from_millis(1)),
+            ..Limits::default()
         },
     );
     assert!(matches!(r, Err(Stop::Limit(_))), "{r:?}");

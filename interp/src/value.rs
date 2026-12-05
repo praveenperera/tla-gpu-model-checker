@@ -6,6 +6,10 @@
 //! a state hashes and compares structurally. Strings and model values are [`Atom`]s ranked by
 //! when TLC interns them, which is the order TLC sorts them in
 //!
+//! A sequence or function also keeps the [`Dom`] form its domain was built in, which only
+//! `DOMAIN` shows and equality, order and hashing ignore, as TLC prints the domain of
+//! `[i \in {1, 2} |-> 0]` as `{1, 2}` and that of the equal `<<0, 0>>` as `1..2`
+//!
 //! Sets too large or infinite to list, such as `Nat`, `SUBSET S` or `[S -> T]`, are
 //! [`Value::Lazy`] until something needs their members. A lazy value is never a member of
 //! another value or part of a state: building a set, function or state lists it first
@@ -186,14 +190,40 @@ pub enum Value {
     Model(Atom),
     /// Members sorted in TLC's order, without duplicates
     Set(Rc<[Value]>),
-    /// A tuple, a sequence, or any function on `1..n`
-    Seq(Rc<[Value]>),
+    /// A tuple, a sequence, or any function on `1..n`, with the form its domain was built in
+    Seq(Rc<[Value]>, Dom),
     /// A function on a nonempty set of strings, sorted by field
     Rec(Rc<[(Atom, Value)]>),
-    /// Any other function, sorted by key
-    Fun(Rc<[(Value, Value)]>),
+    /// Any other function, sorted by key, with the form its domain was built in, which is
+    /// [`Dom::Interval`] only when its keys are consecutive integers
+    Fun(Rc<[(Value, Value)]>, Dom),
     /// A set not listed
     Lazy(Rc<Lazy>),
+}
+
+/// The form a function keeps its domain in, which only `DOMAIN` shows: TLC keeps the interval
+/// a function was built on, which prints as `a..b`, and the keys of any other, which print as
+/// `{a, ..., b}`. A tuple, a sequence operator's result and a function built on an interval
+/// (`[i \in 1..2 |-> e]`, a member of `[1..2 -> S]`) have an interval domain; a function built
+/// on a set listed in any other way (`[i \in {1, 2} |-> e]`, `1 :> e @@ 2 :> e`) has its keys.
+/// `EXCEPT` keeps the form. Equality, order and hashing ignore it, as TLC's do
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Dom {
+    /// Built on an interval, so `DOMAIN` is that interval
+    Interval,
+    /// Built on its keys listed, so `DOMAIN` is the set of its keys
+    Listed,
+}
+
+impl Dom {
+    /// The form of a function built on `set`: an interval when `set` is one as written
+    pub(crate) fn of(set: &Value) -> Dom {
+        if set.interval().is_some() {
+            Dom::Interval
+        } else {
+            Dom::Listed
+        }
+    }
 }
 
 /// A set kept unlisted
@@ -243,7 +273,12 @@ impl Value {
 
     /// The empty sequence
     pub fn empty_seq() -> Value {
-        Value::Seq(Rc::from(Vec::new()))
+        Value::Seq(Rc::from(Vec::new()), Dom::Interval)
+    }
+
+    /// A tuple, whose domain is the interval `1..n`
+    pub(crate) fn tuple(xs: impl Into<Rc<[Value]>>) -> Value {
+        Value::Seq(xs.into(), Dom::Interval)
     }
 
     pub fn kind(&self) -> Kind {
@@ -253,7 +288,7 @@ impl Value {
             Value::Str(_) => Kind::Str,
             Value::Model(_) => Kind::Model,
             Value::Set(_) | Value::Lazy(_) => Kind::Set,
-            Value::Seq(_) | Value::Rec(_) | Value::Fun(_) => Kind::Fcn,
+            Value::Seq(..) | Value::Rec(_) | Value::Fun(..) => Kind::Fcn,
         }
     }
 
@@ -265,9 +300,9 @@ impl Value {
             Value::Str(_) => "string",
             Value::Model(_) => "model value",
             Value::Set(_) | Value::Lazy(_) => "set",
-            Value::Seq(_) => "tuple",
+            Value::Seq(..) => "tuple",
             Value::Rec(_) => "record",
-            Value::Fun(_) => "function",
+            Value::Fun(..) => "function",
         }
     }
 
@@ -334,11 +369,12 @@ impl Value {
         for x in &mut xs {
             normalize_in_place(x, budget)?;
         }
-        Ok(Value::Seq(Rc::from(xs)))
+        Ok(Value::tuple(xs))
     }
 
-    /// A function from its graph, keys in any order and distinct, in its canonical form
-    pub(crate) fn fun(mut kv: Vec<(Value, Value)>, budget: Budget<'_>) -> R<Value> {
+    /// A function from its graph, keys in any order and distinct, in its canonical form, its
+    /// domain in form `dom`
+    pub(crate) fn fun(mut kv: Vec<(Value, Value)>, dom: Dom, budget: Budget<'_>) -> R<Value> {
         for (k, v) in &mut kv {
             normalize_in_place(k, budget)?;
             normalize_in_place(v, budget)?;
@@ -347,7 +383,7 @@ impl Value {
             try_sort_by(&mut kv, budget, |a, b| cmp(&a.0, &b.0, budget)),
             "a function's keys",
         )?;
-        Ok(fun_sorted(kv))
+        Ok(fun_sorted(kv, dom))
     }
 
     /// A record from its fields, in any order and distinct
@@ -396,7 +432,7 @@ impl Value {
 
     /// Whether a value is a function, a record or a sequence
     pub fn is_fcn(&self) -> bool {
-        matches!(self, Value::Seq(_) | Value::Rec(_) | Value::Fun(_))
+        matches!(self, Value::Seq(..) | Value::Rec(_) | Value::Fun(..))
     }
 
     /// The value as TLC keeps it in a state or inside another value: an interval as it is,
@@ -417,14 +453,25 @@ impl Value {
         }
     }
 
-    /// The domain of a function
+    /// The domain of a function, in the form it was built in
     pub fn domain(&self) -> R<Value> {
         match self {
-            Value::Seq(xs) => Ok(Value::Lazy(Rc::new(Lazy::Interval(1, xs.len() as i64)))),
+            Value::Seq(xs, Dom::Interval) => {
+                Ok(Value::Lazy(Rc::new(Lazy::Interval(1, xs.len() as i64))))
+            }
+            Value::Seq(xs, Dom::Listed) => Ok(Value::set_sorted(
+                (1..=xs.len() as i64).map(Value::Int).collect(),
+            )),
             Value::Rec(fs) => Ok(Value::set_sorted(
                 fs.iter().map(|(a, _)| Value::Str(a.clone())).collect(),
             )),
-            Value::Fun(kv) => Ok(Value::set_sorted(
+            Value::Fun(kv, Dom::Interval) => match (kv.first(), kv.last()) {
+                (Some((Value::Int(a), _)), Some((Value::Int(b), _))) => {
+                    Ok(Value::Lazy(Rc::new(Lazy::Interval(*a, *b))))
+                }
+                _ => unreachable!("a function on an interval has integer keys"),
+            },
+            Value::Fun(kv, Dom::Listed) => Ok(Value::set_sorted(
                 kv.iter().map(|(k, _)| k.clone()).collect(),
             )),
             v => Err(Fault::eval(format!(
@@ -438,7 +485,7 @@ impl Value {
     /// The function's graph, in key order
     pub fn graph(&self) -> Option<Vec<(Value, Value)>> {
         Some(match self {
-            Value::Seq(xs) => xs
+            Value::Seq(xs, _) => xs
                 .iter()
                 .enumerate()
                 .map(|(i, x)| (Value::Int(i as i64 + 1), x.clone()))
@@ -447,7 +494,7 @@ impl Value {
                 .iter()
                 .map(|(a, v)| (Value::Str(a.clone()), v.clone()))
                 .collect(),
-            Value::Fun(kv) => kv.to_vec(),
+            Value::Fun(kv, _) => kv.to_vec(),
             _ => return None,
         })
     }
@@ -456,7 +503,7 @@ impl Value {
     /// with the domain's members
     pub(crate) fn apply(&self, k: &Value, budget: Budget<'_>) -> R<Option<Value>> {
         match self {
-            Value::Seq(xs) => match k {
+            Value::Seq(xs, _) => match k {
                 Value::Int(i) if *i >= 1 && (*i as usize) <= xs.len() => {
                     Ok(Some(xs[*i as usize - 1].clone()))
                 }
@@ -479,7 +526,7 @@ impl Value {
                     k.describe()
                 ))),
             },
-            Value::Fun(kv) => {
+            Value::Fun(kv, _) => {
                 let mut lo = 0;
                 let mut hi = kv.len();
                 while lo < hi {
@@ -537,7 +584,7 @@ impl Value {
             Value::Str(s) => write_str_lit(out, s.as_str()),
             Value::Model(m) => out.push_str(m.as_str()),
             Value::Set(xs) => list(out, "{", xs, "}")?,
-            Value::Seq(xs) => list(out, "<<", xs, ">>")?,
+            Value::Seq(xs, _) => list(out, "<<", xs, ">>")?,
             Value::Rec(fs) => {
                 out.push('[');
                 for (i, (n, v)) in fs.iter().enumerate() {
@@ -550,7 +597,7 @@ impl Value {
                 }
                 out.push(']');
             }
-            Value::Fun(kv) => {
+            Value::Fun(kv, _) => {
                 out.push('(');
                 for (i, (k, v)) in kv.iter().enumerate() {
                     if i > 0 {
@@ -599,13 +646,15 @@ impl Value {
             Value::Bool(b) => json!(b),
             Value::Int(i) => json!(i),
             Value::Str(s) | Value::Model(s) => json!(s.as_str()),
-            Value::Set(xs) | Value::Seq(xs) => Json::Array(xs.iter().map(Value::to_json).collect()),
+            Value::Set(xs) | Value::Seq(xs, _) => {
+                Json::Array(xs.iter().map(Value::to_json).collect())
+            }
             Value::Rec(fs) => Json::Object(
                 fs.iter()
                     .map(|(n, v)| (n.as_str().to_string(), v.to_json()))
                     .collect(),
             ),
-            Value::Fun(kv) => {
+            Value::Fun(kv, _) => {
                 let key = |k: &Value| match k {
                     Value::Int(i) => Some((0, i.to_string())),
                     Value::Bool(b) => Some((1, if *b { "TRUE" } else { "FALSE" }.to_string())),
@@ -691,11 +740,12 @@ impl PartialEq for Value {
             (Value::Bool(a), Value::Bool(b)) => a == b,
             (Value::Int(a), Value::Int(b)) => a == b,
             (Value::Str(a), Value::Str(b)) | (Value::Model(a), Value::Model(b)) => a == b,
-            (Value::Set(a), Value::Set(b)) | (Value::Seq(a), Value::Seq(b)) => {
+            // a function's domain form is how TLC holds it, not part of the value
+            (Value::Set(a), Value::Set(b)) | (Value::Seq(a, _), Value::Seq(b, _)) => {
                 Rc::ptr_eq(a, b) || a[..] == b[..]
             }
             (Value::Rec(a), Value::Rec(b)) => Rc::ptr_eq(a, b) || a[..] == b[..],
-            (Value::Fun(a), Value::Fun(b)) => Rc::ptr_eq(a, b) || a[..] == b[..],
+            (Value::Fun(a, _), Value::Fun(b, _)) => Rc::ptr_eq(a, b) || a[..] == b[..],
             (Value::Lazy(a), Value::Lazy(b)) => a == b,
             _ => false,
         }
@@ -730,7 +780,7 @@ impl Hash for Value {
                     x.hash(state);
                 }
             }
-            Value::Seq(xs) => {
+            Value::Seq(xs, _) => {
                 state.write_u8(5);
                 state.write_usize(xs.len());
                 for x in xs.iter() {
@@ -745,7 +795,7 @@ impl Hash for Value {
                     v.hash(state);
                 }
             }
-            Value::Fun(kv) => {
+            Value::Fun(kv, _) => {
                 state.write_u8(7);
                 state.write_usize(kv.len());
                 for (k, v) in kv.iter() {
@@ -798,9 +848,9 @@ fn lists_interval(v: &Value, a: i64, b: i64) -> bool {
 /// compare them being unequal
 pub(crate) fn same(a: &Value, b: &Value, budget: Budget<'_>) -> bool {
     let shared = match (a, b) {
-        (Value::Set(x), Value::Set(y)) | (Value::Seq(x), Value::Seq(y)) => Rc::ptr_eq(x, y),
+        (Value::Set(x), Value::Set(y)) | (Value::Seq(x, _), Value::Seq(y, _)) => Rc::ptr_eq(x, y),
         (Value::Rec(x), Value::Rec(y)) => Rc::ptr_eq(x, y),
-        (Value::Fun(x), Value::Fun(y)) => Rc::ptr_eq(x, y),
+        (Value::Fun(x, _), Value::Fun(y, _)) => Rc::ptr_eq(x, y),
         (Value::Lazy(x), Value::Lazy(y)) => Rc::ptr_eq(x, y),
         _ => false,
     };
@@ -869,7 +919,7 @@ pub(crate) fn cmp(a: &Value, b: &Value, budget: Budget<'_>) -> R<Ordering> {
                 o => Ok(o),
             }
         }
-        (Value::Seq(x), Value::Seq(y)) => match x.len().cmp(&y.len()) {
+        (Value::Seq(x, _), Value::Seq(y, _)) => match x.len().cmp(&y.len()) {
             Ordering::Equal => cmp_list(x, y, budget),
             o => Ok(o),
         },
@@ -922,11 +972,11 @@ pub(crate) fn cmp(a: &Value, b: &Value, budget: Budget<'_>) -> R<Ordering> {
 /// that may be no integer, so the answer, an error or not, depends on how TLC built them
 fn mixed(a: &Value, b: &Value) -> R<()> {
     // TLC finds <<>> unequal to, and before, any other function, whatever it is built as
-    let empty = |v: &Value| matches!(v, Value::Seq(xs) if xs.is_empty());
+    let empty = |v: &Value| matches!(v, Value::Seq(xs, _) if xs.is_empty());
     if empty(a) || empty(b) {
         return Ok(());
     }
-    if let (Value::Fun(f), Value::Fun(g)) = (a, b) {
+    if let (Value::Fun(f, _), Value::Fun(g, _)) = (a, b) {
         // a function on consecutive integers may be one TLC built on an interval, which
         // tests each key of the other an integer, where one built on a set of them does not
         let interval = |kv: &[(Value, Value)]| {
@@ -1002,7 +1052,7 @@ pub(crate) fn eq(a: &Value, b: &Value, budget: Budget<'_>) -> R<bool> {
             Ok(true)
         }
         _ if a.is_set() && b.is_set() => lazy_eq(a, b, budget),
-        (Value::Seq(x), Value::Seq(y)) => {
+        (Value::Seq(x, _), Value::Seq(y, _)) => {
             if x.len() != y.len() {
                 return Ok(false);
             }
@@ -1635,17 +1685,19 @@ pub(crate) fn try_sort_by<T>(
     }
 }
 
-/// A function's canonical form from its graph sorted by key, keys distinct
-pub(crate) fn fun_sorted(kv: Vec<(Value, Value)>) -> Value {
+/// A function's canonical form from its graph sorted by key, keys distinct, its domain in
+/// form `dom`, which is kept as an interval only when the keys are consecutive integers
+pub(crate) fn fun_sorted(kv: Vec<(Value, Value)>, dom: Dom) -> Value {
     if kv.is_empty() {
         return Value::empty_seq();
     }
-    let is_seq = kv
-        .iter()
-        .enumerate()
-        .all(|(i, (k, _))| matches!(k, Value::Int(n) if *n == i as i64 + 1));
-    if is_seq {
-        return Value::Seq(kv.into_iter().map(|(_, v)| v).collect());
+    let consecutive_from = |lo: i64| {
+        kv.iter()
+            .enumerate()
+            .all(|(i, (k, _))| matches!(k, Value::Int(n) if Some(*n) == lo.checked_add(i as i64)))
+    };
+    if consecutive_from(1) {
+        return Value::Seq(kv.into_iter().map(|(_, v)| v).collect(), dom);
     }
     if kv.iter().all(|(k, _)| matches!(k, Value::Str(_))) {
         return Value::Rec(
@@ -1657,7 +1709,11 @@ pub(crate) fn fun_sorted(kv: Vec<(Value, Value)>) -> Value {
                 .collect(),
         );
     }
-    Value::Fun(Rc::from(kv))
+    let dom = match (dom, &kv[0].0) {
+        (Dom::Interval, Value::Int(lo)) if consecutive_from(*lo) => Dom::Interval,
+        _ => Dom::Listed,
+    };
+    Value::Fun(Rc::from(kv), dom)
 }
 
 /// `v` as TLC keeps it inside a value or a state: see [`Value::normalized`]. An interval
@@ -1878,7 +1934,7 @@ fn materialize_inner(l: &Lazy, budget: Budget<'_>, check_bound: bool) -> R<Value
         }
         // the one function on an empty domain, whatever the range
         Lazy::FunSet(d, _) if is_empty(d) => {
-            Value::set_unsized(vec![fun_sorted(Vec::new())], budget, false)
+            Value::set_unsized(vec![Value::empty_seq()], budget, false)
         }
         Lazy::FunSet(d, r) if nonempty(d) && is_empty(r) => Ok(Value::empty_set()),
         Lazy::FunSet(d, r) => {
@@ -1895,7 +1951,8 @@ fn materialize_inner(l: &Lazy, budget: Budget<'_>, check_bound: bool) -> R<Value
                     .zip(&idx)
                     .map(|(k, &i)| (k.clone(), rng[i].clone()))
                     .collect();
-                out.push(fun_sorted(kv));
+                // TLC builds each function on the domain as the set of functions holds it
+                out.push(fun_sorted(kv, Dom::of(d)));
                 // the last key changes fastest
                 let mut j = dom.len();
                 loop {
@@ -1959,8 +2016,11 @@ fn materialize_inner(l: &Lazy, budget: Budget<'_>, check_bound: bool) -> R<Value
             let mut idx = vec![0usize; ss.len()];
             loop {
                 budget.tick()?;
-                out.push(Value::Seq(
-                    idx.iter().zip(&sets).map(|(&i, s)| s[i].clone()).collect(),
+                out.push(Value::tuple(
+                    idx.iter()
+                        .zip(&sets)
+                        .map(|(&i, s)| s[i].clone())
+                        .collect::<Vec<_>>(),
                 ));
                 let mut j = ss.len();
                 loop {
@@ -2102,7 +2162,7 @@ fn lazy_member(x: &Value, l: &Lazy, s: &Value, budget: Budget<'_>) -> R<bool> {
                 Ok(true)
             }
             // TLC asks a function or tuple for its record form, which it has only on strings
-            Value::Seq(xs) if xs.is_empty() => Ok(false),
+            Value::Seq(xs, _) if xs.is_empty() => Ok(false),
             _ if x.is_fcn() => Err(Fault::eval(format!(
                 "Attempted to check if non-record\n{x}\nis in the set of records:\n{s}"
             ))),
@@ -2113,7 +2173,7 @@ fn lazy_member(x: &Value, l: &Lazy, s: &Value, budget: Budget<'_>) -> R<bool> {
         Lazy::Diff(a, b) => Ok(member(x, a, budget).map_err(Fault::demote_module)?
             && !member(x, b, budget).map_err(Fault::demote_module)?),
         Lazy::Product(ss) => match x {
-            Value::Seq(xs) => {
+            Value::Seq(xs, _) => {
                 if xs.len() != ss.len() {
                     return Ok(false);
                 }
@@ -2125,14 +2185,14 @@ fn lazy_member(x: &Value, l: &Lazy, s: &Value, budget: Budget<'_>) -> R<bool> {
                 Ok(true)
             }
             // TLC asks a function for its tuple form, and stops on a key that is no integer
-            Value::Fun(kv) if kv.iter().all(|(k, _)| matches!(k, Value::Int(_))) => Ok(false),
+            Value::Fun(kv, _) if kv.iter().all(|(k, _)| matches!(k, Value::Int(_))) => Ok(false),
             _ if x.is_fcn() => Err(Fault::eval(format!(
                 "Attempted to check if non-tuple\n{x}\nis in the set of tuples:\n{s}"
             ))),
             _ => wrong(),
         },
         Lazy::Seq(s) => match x {
-            Value::Seq(xs) => {
+            Value::Seq(xs, _) => {
                 for v in xs.iter() {
                     if !member(v, s, budget)? {
                         return Ok(false);
@@ -2211,16 +2271,49 @@ mod tests {
                 (Value::Int(2), Value::Int(20)),
                 (Value::Int(1), Value::Int(10)),
             ],
+            Dom::Listed,
             B,
         )
         .unwrap();
-        assert!(matches!(seq, Value::Seq(_)));
+        assert!(matches!(seq, Value::Seq(_, Dom::Listed)));
         assert_eq!(seq.to_string(), "<<10, 20>>");
-        let rec = Value::fun(vec![(Value::Str(a.clone()), Value::Int(1))], B).unwrap();
+        let rec = Value::fun(vec![(Value::Str(a.clone()), Value::Int(1))], Dom::Listed, B).unwrap();
         assert_eq!(rec, Value::rec(vec![(a, Value::Int(1))], B).unwrap());
         assert_eq!(rec.to_string(), "[a |-> 1]");
-        let empty = Value::fun(vec![], B).unwrap();
+        let empty = Value::fun(vec![], Dom::Listed, B).unwrap();
         assert_eq!(empty, Value::empty_seq());
+    }
+
+    #[test]
+    fn a_function_keeps_its_domain_form_outside_its_identity() {
+        let graph = |lo: i64| {
+            vec![
+                (Value::Int(lo), Value::Int(0)),
+                (Value::Int(lo + 1), Value::Int(0)),
+            ]
+        };
+        let listed = Value::fun(graph(1), Dom::Listed, B).unwrap();
+        let tuple = Value::seq(vec![Value::Int(0), Value::Int(0)], B).unwrap();
+        assert_eq!(listed, tuple);
+        assert_eq!(cmp(&listed, &tuple, B).unwrap(), Ordering::Equal);
+        let hash = |v: &Value| {
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            v.hash(&mut h);
+            h.finish()
+        };
+        assert_eq!(hash(&listed), hash(&tuple));
+        let show = |v: &Value| v.domain().unwrap().to_tla_string(B).unwrap();
+        assert_eq!(show(&listed), "{1, 2}");
+        assert_eq!(show(&tuple), "1..2");
+        let shifted = Value::fun(graph(2), Dom::Interval, B).unwrap();
+        assert_eq!(show(&shifted), "2..3");
+        assert_eq!(shifted, Value::fun(graph(2), Dom::Listed, B).unwrap());
+        // an interval form on keys with a gap cannot hold, so the keys are listed
+        let gap = vec![
+            (Value::Int(2), Value::Int(0)),
+            (Value::Int(4), Value::Int(0)),
+        ];
+        assert_eq!(show(&Value::fun(gap, Dom::Interval, B).unwrap()), "{2, 4}");
     }
 
     #[test]

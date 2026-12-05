@@ -10,5 +10,7 @@ publish = false
 [dependencies]
 # the front end: SANY's checks, the lowered expression tree and TLC's cfg
 warpspec-syntax = { workspace = true }
+# the modules TLC builds in, as the generator bundles them
+warpspec-modules = { workspace = true }
 # counterexample traces as the runner's JSON
 serde_json = { version = "1", features = ["preserve_order"] }

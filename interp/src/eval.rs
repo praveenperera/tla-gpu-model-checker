@@ -9,7 +9,7 @@ use std::time::Instant;
 use crate::error::{Fault, R};
 use crate::ir::{Bind, Expr, Lambda, LetDef, LetGroup, OpId, PathEl, Slot};
 use crate::load::Program;
-use crate::value::{self, Lazy, Value};
+use crate::value::{self, Dom, Lazy, Value};
 
 /// The frames of local names, innermost first
 pub(crate) type Env<'p> = Option<Rc<Frame<'p>>>;
@@ -547,7 +547,7 @@ impl<'p> Machine<'p> {
                     let k = if single {
                         keys[0].clone()
                     } else {
-                        Value::Seq(Rc::from(keys.to_vec()))
+                        Value::tuple(keys.to_vec())
                     };
                     // an outer label or build keeps its own, stricter mode
                     let was = self.effects.get();
@@ -559,7 +559,13 @@ impl<'p> Machine<'p> {
                     kv.push((k, lazily(v, "[x \\in S |-> e]'s e")?));
                     Ok(true)
                 })?;
-                Value::fun(kv, self.budget())
+                // TLC keeps the domain it built the function on: one interval as written, and
+                // the keys listed for any other set or for several bounds
+                let dom = match &sets[..] {
+                    [set] => Dom::of(set),
+                    _ => Dom::Listed,
+                };
+                Value::fun(kv, dom, self.budget())
             }
             Expr::FuncSet(d, r) => {
                 let d = self.eval(d, env, cx)?;
@@ -626,7 +632,7 @@ impl<'p> Machine<'p> {
             Expr::Field(r, a) => {
                 let rv = self.eval(r, env, cx)?;
                 match &rv {
-                    Value::Rec(_) | Value::Fun(_) | Value::Seq(_) => {
+                    Value::Rec(_) | Value::Fun(..) | Value::Seq(..) => {
                         match rv.apply(&Value::Str(a.clone()), self.budget())? {
                             Some(v) => Ok(v),
                             None => Err(Fault::eval(format!(
@@ -804,7 +810,7 @@ impl<'p> Machine<'p> {
         // the key's part for each bound: the key itself for one, else its components
         let parts: Vec<Value> = match (binds.len(), &key) {
             (1, k) => vec![k.clone()],
-            (n, Value::Seq(xs)) if xs.len() == n => xs.to_vec(),
+            (n, Value::Seq(xs, _)) if xs.len() == n => xs.to_vec(),
             _ => return Ok(None),
         };
         // each bound's set is in the scope around the constructor, as building it reads them
@@ -1064,7 +1070,7 @@ impl<'p> Machine<'p> {
                 // TLC fails a tuple, a function over 1..n or a record at a key of the wrong
                 // type, but leaves a function over another set unchanged, and the
                 // interpreter holds them alike
-                (Value::Seq(_), k) if !matches!(k, Value::Int(_)) => Err(Fault::unsupported(
+                (Value::Seq(..), k) if !matches!(k, Value::Int(_)) => Err(Fault::unsupported(
                     format!("EXCEPT at the key {k}, which is not an integer, of {v}"),
                 )),
                 (Value::Rec(_), k) if !matches!(k, Value::Str(_)) => Err(Fault::unsupported(
@@ -1161,7 +1167,7 @@ impl<'p> Machine<'p> {
         let sets = self.bind_sets(binds, fenv, cx)?;
         let keys: Vec<Value> = match (binds.len(), &arg) {
             (1, _) => vec![arg.clone()],
-            (n, Value::Seq(xs)) if xs.len() == n => xs.to_vec(),
+            (n, Value::Seq(xs, _)) if xs.len() == n => xs.to_vec(),
             _ => Vec::new(),
         };
         let outside = || {
@@ -1250,7 +1256,7 @@ pub(crate) fn bind_slots<'p>(b: &Bind, x: &Value) -> R<Vec<Binding<'p>>> {
         return Ok(vec![Binding::Val(x.clone())]);
     }
     match x {
-        Value::Seq(xs) if xs.len() == b.n as usize => {
+        Value::Seq(xs, _) if xs.len() == b.n as usize => {
             Ok(xs.iter().cloned().map(Binding::Val).collect())
         }
         _ => Err(Fault::eval(format!(
@@ -1270,14 +1276,15 @@ pub(crate) fn apply(f: &Value, k: &Value, budget: value::Budget<'_>) -> R<Value>
     }
 }
 
-/// Function `f` with the value at key `k`, which is in its domain, replaced by `new`
+/// Function `f` with the value at key `k`, which is in its domain, replaced by `new`, its
+/// domain kept in the form it was built in, as TLC's `EXCEPT` keeps it
 pub(crate) fn replace_at(f: &Value, k: &Value, new: Value, budget: value::Budget<'_>) -> R<Value> {
     Ok(match f {
-        Value::Seq(xs) => {
+        Value::Seq(xs, dom) => {
             let i = k.as_int()? as usize - 1;
             let mut v = xs.to_vec();
             v[i] = new;
-            Value::Seq(Rc::from(v))
+            Value::Seq(Rc::from(v), *dom)
         }
         Value::Rec(fs) => {
             let Value::Str(a) = k else {
@@ -1289,7 +1296,7 @@ pub(crate) fn replace_at(f: &Value, k: &Value, new: Value, budget: value::Budget
             }
             Value::Rec(Rc::from(v))
         }
-        Value::Fun(kv) => {
+        Value::Fun(kv, dom) => {
             let mut v = kv.to_vec();
             for slot in v.iter_mut() {
                 if value::eq(&slot.0, k, budget)? {
@@ -1297,7 +1304,7 @@ pub(crate) fn replace_at(f: &Value, k: &Value, new: Value, budget: value::Budget
                     break;
                 }
             }
-            Value::Fun(Rc::from(v))
+            Value::Fun(Rc::from(v), *dom)
         }
         _ => unreachable!("only a function has a key in its domain"),
     })

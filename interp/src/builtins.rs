@@ -5,7 +5,7 @@ use std::rc::Rc;
 use crate::error::{Fault, R};
 use crate::eval::{Binding, Closure, Ctx, Effects, Env, Machine, Members, lookup};
 use crate::ir::{Bi, Expr};
-use crate::value::{self, Lazy, Value, is_empty_reducible, is_reducible, is_unlisted};
+use crate::value::{self, Dom, Lazy, Value, is_empty_reducible, is_reducible, is_unlisted};
 
 /// TLC's integers are 32-bit, and leaving that range raises TLC's module `EvalException`
 fn int(n: i64, what: &str) -> R<Value> {
@@ -59,7 +59,7 @@ impl Machine<'_> {
 
 fn seq_of(v: &Value, op: &str) -> R<Rc<[Value]>> {
     match v {
-        Value::Seq(xs) => Ok(xs.clone()),
+        Value::Seq(xs, _) => Ok(xs.clone()),
         v => Err(Fault::module(format!(
             "Attempted to apply {op} to {} {v}, which is not a sequence",
             v.describe()
@@ -318,13 +318,13 @@ impl<'p> Machine<'p> {
                 (a, b) => {
                     let mut xs = seq_of(&a, "\\o")?.to_vec();
                     xs.extend(seq_of(&b, "\\o")?.iter().cloned());
-                    Ok(Value::Seq(Rc::from(xs)))
+                    Ok(Value::tuple(xs))
                 }
             },
             Bi::Append => {
                 let mut xs = seq_of(&ev(0)?, "Append")?.to_vec();
                 xs.push(ev(1)?.normalized(self.budget())?);
-                Ok(Value::Seq(Rc::from(xs)))
+                Ok(Value::tuple(xs))
             }
             Bi::Head => {
                 let xs = seq_of(&ev(0)?, "Head")?;
@@ -349,7 +349,7 @@ impl<'p> Machine<'p> {
                         "Attempted to apply Tail to the empty sequence.",
                     ));
                 }
-                Ok(Value::Seq(Rc::from(&xs[1..])))
+                Ok(Value::tuple(&xs[1..]))
             }
             Bi::SubSeq => {
                 let v = ev(0)?;
@@ -378,7 +378,7 @@ impl<'p> Machine<'p> {
                 };
                 match whole {
                     Chars::Str(u) => self.string(&u[range]),
-                    Chars::Seq(xs) => Ok(Value::Seq(Rc::from(&xs[range]))),
+                    Chars::Seq(xs) => Ok(Value::tuple(&xs[range])),
                 }
             }
             Bi::SelectSeq => {
@@ -397,7 +397,7 @@ impl<'p> Machine<'p> {
                         out.push(x.clone());
                     }
                 }
-                Ok(Value::Seq(Rc::from(out)))
+                Ok(Value::tuple(out))
             }
             Bi::IsFiniteSet => match ev(0)? {
                 Value::Lazy(l) => Ok(Value::Bool(value::finite(&l, self.budget())?)),
@@ -463,9 +463,10 @@ impl<'p> Machine<'p> {
                 }
                 v => Err(Fault::unsupported(format!("TLCSet({v}, ...)"))),
             },
+            // TLC builds `:>` and `@@` on their keys listed, whatever the operands were built on
             Bi::ColonGt => {
                 let (k, v) = (ev(0)?, ev(1)?);
-                Value::fun(vec![(k, v)], self.budget())
+                Value::fun(vec![(k, v)], Dom::Listed, self.budget())
             }
             Bi::AtAt => {
                 let (f, g) = (ev(0)?, ev(1)?);
@@ -479,7 +480,7 @@ impl<'p> Machine<'p> {
                         kv.push((k, v));
                     }
                 }
-                Value::fun(kv, self.budget())
+                Value::fun(kv, Dom::Listed, self.budget())
             }
             Bi::Permutations => {
                 let s = ev(0)?.members(self.budget()).map_err(|f| match f {
@@ -500,6 +501,7 @@ impl<'p> Machine<'p> {
                             .zip(p)
                             .map(|(k, &j)| (k.clone(), s[j].clone()))
                             .collect(),
+                        Dom::Listed,
                     ));
                 });
                 Value::set(out, self.budget(), false)
@@ -524,7 +526,7 @@ impl<'p> Machine<'p> {
                         j -= 1;
                     }
                 }
-                Ok(Value::Seq(Rc::from(v)))
+                Ok(Value::tuple(v))
             }
             Bi::ToString => {
                 let v = ev(0)?;

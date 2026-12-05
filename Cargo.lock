@@ -1515,6 +1515,7 @@ name = "warpspec-interp"
 version = "0.2.1"
 dependencies = [
  "serde_json",
+ "warpspec-modules",
  "warpspec-syntax",
 ]
 

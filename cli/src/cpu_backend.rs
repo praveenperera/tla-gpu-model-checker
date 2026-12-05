@@ -13,7 +13,8 @@ pub enum CpuBackendChoice {
     /// Cranelift only: refuses a model it cannot compile
     #[value(alias = "cranelift")]
     Jit,
-    /// The tier-0 interpreter only, with no limit: refuses a spec it does not evaluate
+    /// The tier-0 interpreter only, with no state or time limit: refuses a spec it does not
+    /// evaluate, and stops short of the memory it may hold
     Interp,
     /// The rustc runner, as every check ran before the zero-rustc backend
     Rustc,

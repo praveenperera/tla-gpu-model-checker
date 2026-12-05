@@ -73,3 +73,6 @@ mod observed_sizes;
 
 #[path = "soundness_audit/membership_kinds.rs"]
 mod membership_kinds;
+
+#[path = "soundness_audit/domain_forms.rs"]
+mod domain_forms;

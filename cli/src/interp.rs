@@ -4,10 +4,11 @@
 //! A cold check (no cached generation for its inputs, or `--no-cache`) on the CPU or the
 //! default backend runs the interpreter first, up to a limit on distinct states and time;
 //! past it, or on a spec the interpreter does not evaluate, the check goes on to the compiled
-//! pipeline as before. `--cpu-backend interp` runs only the interpreter, with no limit. When
-//! the generator refuses a spec for its shape, or its search overflows the encoding and no
-//! wider layout settles it, the interpreter checks it with no limit, and the refusal or
-//! overflow stands only when the interpreter cannot check it either
+//! pipeline as before. `--cpu-backend interp` runs only the interpreter, with no state or time
+//! limit. When the generator refuses a spec for its shape, or its search overflows the
+//! encoding and no wider layout settles it, the interpreter checks it with no state or time
+//! limit, and the refusal or overflow stands only when the interpreter cannot check it
+//! either. Every run stops short of the memory the process may hold
 //!
 //! The interpreter reports what the compiled pipeline would: a pass, a violated invariant or
 //! a deadlock, with the same counts and trace. A cold check hands an evaluation error to the
@@ -158,6 +159,35 @@ fn unfit(opts: &CheckOptions) -> Option<&'static str> {
     })
 }
 
+/// The memory the interpreter's search may hold: under the process's address-space limit
+/// (`ulimit -v`), and three quarters of the memory available as it starts, so a search too
+/// large for either stops with a report rather than abort or swap
+fn memory_limit() -> warpspec_interp::MemoryLimit {
+    warpspec_interp::MemoryLimit {
+        address_space: address_space_limit(),
+        resident_growth: tla_gpu_host::memory::available().map(|a| a / 4 * 3),
+    }
+}
+
+/// The process's address-space limit (`RLIMIT_AS`), none when it has none
+#[cfg(unix)]
+fn address_space_limit() -> Option<u64> {
+    let mut lim = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: getrlimit writes the limit into the rlimit it is given
+    if unsafe { libc::getrlimit(libc::RLIMIT_AS, &mut lim) } != 0 {
+        return None;
+    }
+    (lim.rlim_cur != libc::RLIM_INFINITY).then_some(lim.rlim_cur as u64)
+}
+
+#[cfg(not(unix))]
+fn address_space_limit() -> Option<u64> {
+    None
+}
+
 /// A number from the variable `name`, else `default`
 fn limit_var(name: &str, default: u64) -> u64 {
     std::env::var(name)
@@ -261,10 +291,14 @@ pub(crate) fn before(
         return Ok(None);
     }
     let limits = match only {
-        true => warpspec_interp::Limits::default(),
+        true => warpspec_interp::Limits {
+            memory: memory_limit(),
+            ..Default::default()
+        },
         false => warpspec_interp::Limits {
             max_distinct: Some(limit_var(ENV_MAX_STATES, MAX_STATES)),
             max_elapsed: Some(Duration::from_millis(limit_var(ENV_MAX_MS, MAX_MS))),
+            memory: memory_limit(),
         },
     };
     let how = if only { Use::Only } else { Use::Cold };
@@ -353,13 +387,19 @@ pub(crate) fn fallback(
     };
     let mut tried = Draft::new(Some(&opts.spec));
     let mut tried_after = None;
+    // the memory bound holds here too, so a search no state limit stops reports rather than
+    // aborts where it outgrows the memory
     let limits = match recheck {
-        Recheck::Answer => warpspec_interp::Limits::default(),
+        Recheck::Answer => warpspec_interp::Limits {
+            memory: memory_limit(),
+            ..Default::default()
+        },
         // a fixed state limit and no time limit, so whether the interpreter answers depends
         // neither on how busy the machine is nor on the cold check's tuning
         Recheck::NextError => warpspec_interp::Limits {
             max_distinct: Some(MAX_STATES),
             max_elapsed: None,
+            memory: memory_limit(),
         },
     };
     let found = run(
@@ -456,7 +496,7 @@ fn error_message(v: &warpspec_interp::Verdict) -> String {
         V::InvariantError {
             invariant, message, ..
         } => format!("evaluating {invariant}: {message}"),
-        V::NextError { message, .. } | V::InitError { message } | V::Assumption { message } => {
+        V::NextError { message, .. } | V::InitError { message, .. } | V::Assumption { message } => {
             message.clone()
         }
         v => format!("{v:?}"),
@@ -574,6 +614,23 @@ fn run(
         (Ok(r), _) => r,
         (Err(warpspec_interp::Stop::Limit(why)), _) => {
             return declined(report, Outcome::Promoted, why);
+        }
+        // past the memory it may hold: the interpreter alone stops with what it held, a cold
+        // check goes on to the compiled pipeline, which keeps states compactly and spills
+        // them, and a fallback leaves the compiled pipeline's refusal standing
+        (Err(warpspec_interp::Stop::Memory(why)), Use::Only) => {
+            report.tier0 = Some(tier0(Outcome::Checked, None));
+            return Err(Stop::new(
+                StopKind::Capacity,
+                format!("the tier-0 interpreter stopped short of the memory it may hold: {why}"),
+            )
+            .with_hint("use --cpu-backend auto or jit, whose search keeps states compactly and spills them to disk"));
+        }
+        (Err(warpspec_interp::Stop::Memory(why)), Use::Cold) => {
+            return declined(report, Outcome::Promoted, why);
+        }
+        (Err(warpspec_interp::Stop::Memory(why)), Use::Fallback) => {
+            return declined(report, Outcome::Refused, why);
         }
         // `--slots` fills tier 0's table where it fills the compiled checker's
         (Err(warpspec_interp::Stop::TableFull), _) => {
@@ -748,7 +805,7 @@ fn verdict(v: warpspec_interp::Verdict, s: &warpspec_interp::Stats) -> Verdict {
             },
         }),
         // TLC's error computing the initial states (exit 75), in its words
-        V::InitError { message } => {
+        V::InitError { message, .. } => {
             Verdict::Error(EvalError::Init(message.trim_end_matches('.').to_string()))
         }
         V::Assumption { message } => Verdict::Error(EvalError::Assumption(message)),
@@ -757,13 +814,22 @@ fn verdict(v: warpspec_interp::Verdict, s: &warpspec_interp::Stats) -> Verdict {
 
 /// The totals TLC closes with after the failure `v` stopped the search, counted where it
 /// stopped. TLC prints none for an initial state that violates an invariant, which it
-/// reports as Init finds it, and none after a pass, whose stats are the verdict's
+/// reports as Init finds it, and none after a pass, whose stats are the verdict's. An error
+/// checking an initial state has none the interpreter knows: TLC computes the initial
+/// states again for one it raises as a `FingerprintException` and closes with that count,
+/// and the interpreter cannot tell which errors those are, so it publishes none, as the
+/// compiled pipeline does
 fn stopped(v: &warpspec_interp::Verdict, s: &warpspec_interp::Stats) -> Option<StoppedBfs> {
     use warpspec_interp::Verdict as V;
     match v {
         V::Passed | V::Assumption { .. } => None,
         // TLC prints no totals for a violation on an initial state
         V::Violated { .. } | V::PropertyViolated { .. } if s.init.is_none() => None,
+        V::InvariantError { initial: true, .. }
+        | V::InitError {
+            at: warpspec_interp::InitStep::State,
+            ..
+        } => None,
         _ => Some(StoppedBfs::AtFailure(BfsTotals {
             depth: s.depth,
             generated: s.generated,
