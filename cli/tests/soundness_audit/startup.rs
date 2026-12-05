@@ -892,3 +892,150 @@ fn a_scoped_value_reaches_the_body_its_module_extends() {
         }
     }
 }
+
+/// TLC: a bare `INSTANCE Sequences` in `B` shares both declaration and body with the root's
+/// `EXTENDS Sequences`: `Len <-[B] R` alone overrides both the root's `Len` and `I!Foo`,
+/// while adding unscoped `Len <- T` makes both `Len` and `I!Foo` read `T` and only `I!Len`
+/// read `R`; with `LOCAL INSTANCE Sequences`, `B`'s declaration is separate so `I!Foo` reads `R`
+#[test]
+fn scoped_standard_override_through_bare_instance_matches_tlc() {
+    let bare_b = "---- MODULE B ----\nINSTANCE Sequences\nFoo(a) == Len(<<a>>)\n====\n";
+    let local_b = "---- MODULE B ----\nLOCAL INSTANCE Sequences\nFoo(a) == Len(<<a>>)\n====\n";
+    let head = "---- MODULE M ----\nEXTENDS Integers, Sequences, TLC\nVARIABLE x\nInit == x = 0\nNext == x' = x\nI == INSTANCE B\nR(s) == 7\nT(s) == 8\n";
+    let single_fail = format!("{head}Inv == Len(<<x>>) = 1 /\\ I!Foo(x) = 7\n====\n");
+    let single_pass = format!("{head}Inv == Len(<<x>>) = 7 /\\ I!Foo(x) = 7\n====\n");
+    let dual_fail =
+        format!("{head}Inv == Len(<<x>>) = 8 /\\ I!Foo(x) = 7 /\\ I!Len(<<x>>) = 7\n====\n");
+    let dual_pass =
+        format!("{head}Inv == Len(<<x>>) = 8 /\\ I!Foo(x) = 8 /\\ I!Len(<<x>>) = 7\n====\n");
+    let local_dual_pass = format!("{head}Inv == Len(<<x>>) = 8 /\\ I!Foo(x) = 7\n====\n");
+    let single_cfg =
+        "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\nCONSTANT Len <-[B] R\nINVARIANT Inv\n";
+    let dual_cfg = "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\nCONSTANT Len <-[B] R\nCONSTANT Len <- T\nINVARIANT Inv\n";
+    for b in BACKENDS {
+        for (at, (code, v)) in check_modes(&single_fail, single_cfg, &[("B", bare_b)], b) {
+            assert_eq!(code, Some(12), "single_fail {at}: {v}");
+            assert_eq!(v["violation"]["property"], "Inv", "single_fail {at}: {v}");
+            assert_eq!(xs(&v), [0], "single_fail {at}: {v}");
+        }
+        for (at, r) in check_modes(&single_pass, single_cfg, &[("B", bare_b)], b) {
+            assert_ok(r, 1, 2, &format!("single_pass {at}"));
+        }
+        for (at, (code, v)) in check_modes(&dual_fail, dual_cfg, &[("B", bare_b)], b) {
+            assert_eq!(code, Some(12), "dual_fail {at}: {v}");
+            assert_eq!(v["violation"]["property"], "Inv", "dual_fail {at}: {v}");
+            assert_eq!(xs(&v), [0], "dual_fail {at}: {v}");
+        }
+        for (at, r) in check_modes(&dual_pass, dual_cfg, &[("B", bare_b)], b) {
+            assert_ok(r, 1, 2, &format!("dual_pass {at}"));
+        }
+        for (at, r) in check_modes(&local_dual_pass, dual_cfg, &[("B", local_b)], b) {
+            assert_ok(r, 1, 2, &format!("local_dual_pass {at}"));
+        }
+    }
+}
+
+/// TLC evaluates `a \in {e1, e2}` left to right once per operand, and evaluates quantifier
+/// domains once: `TLCSet` increments register 0 once (so `= 2` fails ASSUME with exit 10 and
+/// `= 1` passes with 1 distinct / 2 generated), and prints appear once in TLC's order
+#[test]
+fn membership_in_unsorted_set_evaluates_effects_once_in_order() {
+    let head = "---- MODULE M ----\nEXTENDS Integers, Sequences, TLC\nVARIABLE x\nInit == x = 0\nNext == x' = x\nInv == x = 0\n";
+    let cfg = "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\nINVARIANT Inv\n";
+    let reg_false = format!(
+        "{head}ASSUME TLCSet(0, 0) /\\ (1 \\in {{1, TLCSet(0, TLCGet(0) + 1)}}) /\\ TLCGet(0) = 2\n====\n"
+    );
+    let reg_true = format!(
+        "{head}ASSUME TLCSet(0, 0) /\\ (1 \\in {{1, TLCSet(0, TLCGet(0) + 1)}}) /\\ TLCGet(0) = 1\n====\n"
+    );
+    let print_order =
+        format!("{head}ASSUME Print(\"LEFT\", 1) \\in {{1, PrintT(\"RIGHT\")}}\n====\n");
+    let quant_print =
+        format!("{head}ASSUME \\A s \\in {{{{1, PrintT(\"INNER\")}}}} : 1 \\in s\n====\n");
+    assert_stops(&reg_false, cfg, &[], 10);
+    for b in BACKENDS {
+        for (at, r) in check_modes(&reg_true, cfg, &[], b) {
+            assert_ok(r, 1, 2, &format!("reg_true {at}"));
+        }
+        for (at, (code, v)) in check_modes(&print_order, cfg, &[], b) {
+            assert_eq!(code, Some(0), "print_order {at}: {v}");
+            assert_eq!(counts(&v), (1, 2, 1), "print_order {at}: {v}");
+            assert_eq!(
+                v["prints"],
+                serde_json::json!(["\"LEFT\"  1", "\"RIGHT\""]),
+                "print_order {at}: {v}"
+            );
+        }
+        for (at, (code, v)) in check_modes(&quant_print, cfg, &[], b) {
+            assert_eq!(code, Some(0), "quant_print {at}: {v}");
+            assert_eq!(counts(&v), (1, 2, 1), "quant_print {at}: {v}");
+            assert_eq!(
+                v["prints"],
+                serde_json::json!(["\"INNER\""]),
+                "quant_print {at}: {v}"
+            );
+        }
+    }
+}
+
+/// TLC checks `p \subseteq q` only for elements `p` actually holds: when `p = {}, q = {TRUE}`
+/// transitions to `p = {1}, q = {}`, `1` is never compared with `TRUE` (exit 0, 2 distinct /
+/// 4 generated), whereas reaching `p = {1}, q = {TRUE}` stops with exit 75
+#[test]
+fn runtime_subset_guards_membership_errors_on_absent_elements() {
+    let ok_tla = "---- MODULE M ----\nEXTENDS Naturals\nVARIABLES p, q\nInit == p = {} /\\ q = {TRUE}\nNext == (p = {} /\\ p' = {1} /\\ q' = {}) \\/ UNCHANGED <<p, q>>\nInv == (p \\subseteq q) = (p = {})\n====\n";
+    let err_tla = "---- MODULE M ----\nEXTENDS Naturals\nVARIABLES p, q\nInit == p = {} /\\ q = {TRUE}\nNext == (p = {} /\\ p' = {1} /\\ q' = {TRUE}) \\/ UNCHANGED <<p, q>>\nInv == (p \\subseteq q) = (p = {})\n====\n";
+    let cfg = "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\nINVARIANT Inv\n";
+    for b in BACKENDS {
+        for (at, r) in check_modes(ok_tla, cfg, &[], b) {
+            assert_ok(r, 2, 4, &format!("ok {at}"));
+        }
+        for (at, (code, v)) in check_modes(err_tla, cfg, &[], b) {
+            assert_eq!(code, Some(76), "err {at}: {v}");
+            assert_eq!(v["error"]["invariant"], "Inv", "err {at}: {v}");
+            assert_eq!(
+                v["trace"].as_array().map(Vec::len),
+                Some(2),
+                "err {at}: {v}"
+            );
+        }
+    }
+}
+
+/// TLC stores `Other <- K` as `K`'s definition in `defns` (unless `K` holds a cfg value or is
+/// a built-in), so `INVARIANT Other` evaluates on initial states (exit 75 with 1/1 for `1 + 0`,
+/// exit 12 for `FALSE` or `1 = 2`), while direct `INVARIANT K`, `Other <- FALSE`, and
+/// `K = 1` + `Other <- K` fail at startup (exit 151)
+#[test]
+fn substituted_invariant_definition_evaluates_on_states() {
+    let head = "---- MODULE M ----\nEXTENDS Integers, TLC\nVARIABLE x\nInit == x = 0\nNext == x' = x\nOther == x = 0\n";
+    let num_tla = format!("{head}K == 1 + 0\n====\n");
+    let false_tla = format!("{head}K == FALSE\n====\n");
+    let comp_false_tla = format!("{head}K == 1 = 2\n====\n");
+    let subst_cfg =
+        "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\nCONSTANT Other <- K\nINVARIANT Other\n";
+    let direct_cfg = "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\nINVARIANT K\n";
+    let builtin_cfg =
+        "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\nCONSTANT Other <- FALSE\nINVARIANT Other\n";
+    let valued_cfg = "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\nCONSTANT K = 1\nCONSTANT Other <- K\nINVARIANT Other\n";
+    for b in BACKENDS {
+        for (at, (code, v)) in check_modes(&num_tla, subst_cfg, &[], b) {
+            assert_eq!(code, Some(75), "num_subst {at}: {v}");
+            assert_eq!(v["error"]["invariant"], "Other", "num_subst {at}: {v}");
+            assert_eq!(xs(&v), [0], "num_subst {at}: {v}");
+        }
+        for (label, tla) in [
+            ("false_subst", &false_tla),
+            ("comp_false_subst", &comp_false_tla),
+        ] {
+            for (at, (code, v)) in check_modes(tla, subst_cfg, &[], b) {
+                assert_eq!(code, Some(12), "{label} {at}: {v}");
+                assert_eq!(v["violation"]["property"], "Other", "{label} {at}: {v}");
+                assert_eq!(xs(&v), [0], "{label} {at}: {v}");
+            }
+        }
+    }
+    assert_stops(&num_tla, direct_cfg, &[], 151);
+    assert_stops(&num_tla, builtin_cfg, &[], 151);
+    assert_stops(&num_tla, valued_cfg, &[], 151);
+}

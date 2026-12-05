@@ -501,6 +501,9 @@ pub struct Frame<'a> {
 
 pub type Env<'a> = Option<Rc<Frame<'a>>>;
 
+/// Written element order for each unsortable set-enumeration member (`None` when ambiguous)
+type WrittenOrders = HashMap<CV, Option<Rc<[CV]>>>;
+
 /// A function constructor `[x \in S |-> e]` as `Gen::cons_of` finds it: the scope its body
 /// sees, its bound, its body, and the calls passed to reach it
 type Cons<'a> = (Env<'a>, &'a Bound, &'a Ast, u32);
@@ -6035,43 +6038,108 @@ impl<'a> Gen<'a> {
             dom = order.iter().map(|&i| taken[i].take().unwrap()).collect();
         }
         let mut acc = V::C(CV::Bool(true));
-        let mut failing = Vec::new();
-        for (e, g) in dom {
-            let inside = match self.mem(cx, &V::C(e), y) {
-                // in TLC's order, the test stops where x holds e and every element before it
-                // is in y
-                Err(m) if order.is_some() && m.starts_with(crate::cv::EVAL_ERROR) => {
-                    let reached = self.and(cx, acc.clone(), g.clone())?;
-                    let absent = self.not(cx, reached)?;
-                    self.check(cx, bv(&absent)?, Kind::Error);
-                    let ng = self.not(cx, g)?;
-                    acc = self.and(cx, acc, ng)?;
+        if order.is_some() {
+            for (e, g) in dom {
+                // in TLC's order, element e is tested only where x holds e and every element
+                // before it was in y; guard both returned errors and checks appended to cx
+                let reached = self.and(cx, acc.clone(), g.clone())?;
+                if matches!(reached, V::C(CV::Bool(false))) {
                     continue;
                 }
+                let inside = match self.test_reached(cx, &reached, |cx| self.mem(cx, &V::C(e), y)) {
+                    Err(m) if m.starts_with(crate::cv::EVAL_ERROR) => {
+                        self.check(cx, "false".to_string(), Kind::Error);
+                        let ng = self.not(cx, g)?;
+                        acc = self.and(cx, acc, ng)?;
+                        continue;
+                    }
+                    r => r?,
+                };
+                let ng = self.not(cx, g)?;
+                let ok = self.or(cx, ng, inside)?;
+                acc = self.and(cx, acc, ok)?;
+                if matches!(acc, V::C(CV::Bool(false))) {
+                    return Ok(acc);
+                }
+            }
+            return Ok(acc);
+        }
+        // unknown element order: capture each element's membership checks so an absent element
+        // never fires them, and an erroring element is raised only where x holds it and either
+        // every other element is in y (Kind::Error) or some other is missing (unordered)
+        let mut failing: Vec<(V, V, Kind)> = Vec::new();
+        for (e, g) in dom {
+            if matches!(g, V::C(CV::Bool(false))) {
+                continue;
+            }
+            let n = cx.checks.len();
+            let ne = cx.err_at.len();
+            let raised = cx.raised;
+            let truncs = cx.truncs;
+            let logged: Vec<(usize, usize)> =
+                cx.logs.iter().map(|l| (l.entries.len(), l.count)).collect();
+            let saved_conds = std::mem::take(&mut cx.conds);
+            let was_no_merge = std::mem::replace(&mut cx.no_merge, true);
+            let res = self.mem(cx, &V::C(e), y);
+            cx.conds = saved_conds;
+            cx.no_merge = was_no_merge;
+            let emitted: Vec<(String, Kind)> = cx.checks.drain(n..).collect();
+            cx.err_at.truncate(ne);
+            cx.check_ix.retain(|_, (i, _, _)| *i < n);
+            cx.raised = raised;
+            cx.truncs = truncs;
+            for (l, (k, count)) in cx.logs.iter_mut().zip(logged) {
+                l.entries.truncate(k);
+                l.ix.retain(|_, j| *j < k);
+                l.count = count;
+            }
+            let inside = match res {
                 Err(m) if m.starts_with(crate::cv::EVAL_ERROR) => {
-                    failing.push(g);
+                    failing.push((g, V::C(CV::Bool(true)), Kind::Error));
                     continue;
                 }
                 r => r?,
             };
-            let ng = self.not(cx, g)?;
-            let ok = self.or(cx, ng, inside)?;
-            acc = self.and(cx, acc, ok)?;
-            if failing.is_empty() && matches!(acc, V::C(CV::Bool(false))) {
-                return Ok(acc);
+            let mut elem_err = V::C(CV::Bool(false));
+            for (ok, kind) in emitted {
+                if kind.raises() {
+                    let err_cond = match ok.as_str() {
+                        "false" => V::C(CV::Bool(true)),
+                        "true" => V::C(CV::Bool(false)),
+                        _ => V::B(self.t(cx, "bool", format!("!({ok})"))),
+                    };
+                    elem_err = self.or(cx, elem_err, err_cond.clone())?;
+                    failing.push((g.clone(), err_cond, kind));
+                } else {
+                    match &g {
+                        V::C(CV::Bool(true)) => self.check(cx, ok, kind),
+                        V::C(CV::Bool(false)) => {}
+                        _ => {
+                            let gs = bv(&g)?;
+                            Self::under(cx, &gs, true, |cx| self.check(cx, ok, kind));
+                        }
+                    }
+                }
             }
+            // for `tested`, an element whose membership test raises an error did not cleanly
+            // return false, so it must not mask its own error into `unordered`
+            let ng = self.not(cx, g)?;
+            let not_clean_false = self.or(cx, inside, elem_err)?;
+            let ok = self.or(cx, ng, not_clean_false)?;
+            acc = self.and(cx, acc, ok)?;
         }
         let tested = acc.clone();
-        for g in failing {
-            let reached = self.and(cx, tested.clone(), g.clone())?;
+        for (g, err_cond, kind) in failing {
+            let active = self.and(cx, g, err_cond)?;
+            let reached = self.and(cx, tested.clone(), active.clone())?;
             let absent = self.not(cx, reached)?;
-            self.check(cx, bv(&absent)?, Kind::Error);
+            self.check(cx, bv(&absent)?, kind);
             let nt = self.not(cx, tested.clone())?;
-            let unordered = self.and(cx, nt, g.clone())?;
+            let unordered = self.and(cx, nt, active.clone())?;
             let ordered = self.not(cx, unordered)?;
             self.check(cx, bv(&ordered)?, unordered_kind("\\subseteq"));
-            let ng = self.not(cx, g)?;
-            acc = self.and(cx, acc, ng)?;
+            let na = self.not(cx, active)?;
+            acc = self.and(cx, acc, na)?;
         }
         Ok(acc)
     }
@@ -10591,7 +10659,11 @@ impl<'a> Gen<'a> {
                 }
                 let mut next = Vec::new();
                 for (e, g, lab, pos) in out {
-                    let dom = self.domain_vals(cx, &e, &b.set, search)?;
+                    let (dom, written_orders) = if b.tuple {
+                        (self.domain_vals(cx, &e, &b.set, search)?, HashMap::new())
+                    } else {
+                        self.domain_vals_with_written(cx, &e, &b.set, search)?
+                    };
                     for (i, (x, gx)) in dom.into_iter().enumerate() {
                         let mut e2 = e.clone();
                         let mut l2 = lab.clone();
@@ -10621,7 +10693,12 @@ impl<'a> Gen<'a> {
                             }
                         } else {
                             l2.push(format!("{}={}", names[gi], shown(&x)));
-                            let written = self.written_member(cx, &e, &b.set, &x);
+                            let written = match &x {
+                                V::C(xc @ CV::Set(_)) => {
+                                    written_orders.get(xc).and_then(|o| o.clone())
+                                }
+                                _ => None,
+                            };
                             e2 = bind_frame(&e2, names[gi], Bind::Val(x), written);
                         }
                         let g2 = self.and(cx, g.clone(), gx)?;
@@ -12474,7 +12551,7 @@ impl<'a> Gen<'a> {
                 let combos: Vec<(Env<'a>, V)> = match &bounds[..] {
                     // one name over a set: a set of runtime members binds each member
                     [b] if !b.tuple && b.names.len() == 1 => {
-                        let s = self.ev(cx, env, &b.set)?;
+                        let (s, written_orders) = self.eval_set_with_written(cx, env, &b.set)?;
                         match &s {
                             // constant members range in value order, as `domain_of` lists them
                             V::X(sx)
@@ -12498,7 +12575,15 @@ impl<'a> Gen<'a> {
                             _ => self
                                 .domain_vals_of(cx, &s, true)?
                                 .into_iter()
-                                .map(|(x, g)| (bind(env, &b.names[0], Bind::Val(x)), g))
+                                .map(|(x, g)| {
+                                    let written = match &x {
+                                        V::C(xc @ CV::Set(_)) => {
+                                            written_orders.get(xc).and_then(|o| o.clone())
+                                        }
+                                        _ => None,
+                                    };
+                                    (bind_frame(env, &b.names[0], Bind::Val(x), written), g)
+                                })
                                 .collect(),
                         }
                     }
@@ -13156,42 +13241,40 @@ impl<'a> Gen<'a> {
     /// membership by comparing `a` with each member in that order, so it stops on one it
     /// cannot compare `a` with only before it meets one equal to `a`. None for any other set
     fn mem_written(&self, cx: &mut Cx, env: &Env<'a>, a: &'a Ast, s: &'a Ast) -> R<Option<V>> {
-        let written: Vec<CV> = match s {
+        match s {
             Ast::SetEnum(items) => {
-                // the members are evaluated in a scratch block first, to tell whether this is
-                // such a set without making their effects twice
-                let mut probe = Cx {
-                    src: cx.src,
-                    init: cx.init,
-                    ..Cx::default()
-                };
-                let mut ys = Vec::new();
-                for i in items {
-                    // a symbolic member, such as TLC's Any, compares by its own rules
-                    match self.ev(&mut probe, env, i) {
-                        Ok(V::C(c)) if !matches!(c, CV::Sym(_)) => ys.push(c),
-                        _ => return Ok(None),
-                    }
-                }
-                if !sort_stops(&ys, &self.order) {
-                    return Ok(None);
-                }
-                // TLC evaluates `a` before the set
+                // TLC evaluates `a` first, then each member of the set once in written order
                 let x = self.ev(cx, env, a)?;
+                let mut vs = Vec::with_capacity(items.len());
                 for i in items {
-                    self.ev(cx, env, i)?;
+                    vs.push(self.ev(cx, env, i)?);
                 }
-                return self.mem_in_order(cx, &x, &ys).map(Some);
+                // a symbolic member, such as TLC's Any, compares by its own rules
+                let ys: Option<Vec<CV>> = vs
+                    .iter()
+                    .map(|v| match v {
+                        V::C(c) if !matches!(c, CV::Sym(_)) => Some(c.clone()),
+                        _ => None,
+                    })
+                    .collect();
+                if let Some(ys) = ys
+                    && sort_stops(&ys, &self.order)
+                {
+                    return self.mem_in_order(cx, &x, &ys).map(Some);
+                }
+                let y = norm(V::Elems(vs));
+                self.mem(cx, &x, &y).map(Some)
             }
-            Ast::Ident(n) => match lookup_frame(env, n).and_then(|f| f.written.clone()) {
-                Some(w) => w.to_vec(),
-                None => return Ok(None),
-            },
-            _ => return Ok(None),
-        };
-        let x = self.ev(cx, env, a)?;
-        self.ev(cx, env, s)?;
-        self.mem_in_order(cx, &x, &written).map(Some)
+            Ast::Ident(n) => {
+                let Some(written) = lookup_frame(env, n).and_then(|f| f.written.clone()) else {
+                    return Ok(None);
+                };
+                let x = self.ev(cx, env, a)?;
+                self.ev(cx, env, s)?;
+                self.mem_in_order(cx, &x, &written).map(Some)
+            }
+            _ => Ok(None),
+        }
     }
 
     /// Whether `x` is among `ys` as TLC scans them, in order: it stops on the first member it
@@ -13222,38 +13305,71 @@ impl<'a> Gen<'a> {
         Ok(found)
     }
 
-    /// For `x`, a member of the set `s` a quantifier ranges over, the members of `x` in the
-    /// order the spec wrote them, where `s` is a set enumeration listing `x` as a set
-    /// enumeration TLC cannot sort
-    fn written_member(&self, cx: &Cx, env: &Env<'a>, s: &'a Ast, x: &V) -> Option<Rc<[CV]>> {
-        let (Ast::SetEnum(items), V::C(xc @ CV::Set(_))) = (s, x) else {
-            return None;
+    /// Evaluates `set` once, and when it is a set enumeration containing unsortable set
+    /// enumerations, captures each member's written element order from that single evaluation
+    /// so effects in set members run once in written order
+    fn eval_set_with_written(
+        &self,
+        cx: &mut Cx,
+        env: &Env<'a>,
+        set: &'a Ast,
+    ) -> R<(V, WrittenOrders)> {
+        let Ast::SetEnum(items) = set else {
+            return Ok((self.ev(cx, env, set)?, HashMap::new()));
         };
-        let mut probe = Cx {
-            src: cx.src,
-            init: cx.init,
-            ..Cx::default()
-        };
-        let mut found = None;
-        for i in items {
-            let Ast::SetEnum(members) = i else { continue };
-            let ys: Vec<CV> = members
-                .iter()
-                .map(|m| match self.ev(&mut probe, env, m) {
-                    Ok(V::C(c)) if !matches!(c, CV::Sym(_)) => Some(c),
-                    _ => None,
-                })
-                .collect::<Option<_>>()?;
-            if CV::set(ys.clone()) != *xc || !sort_stops(&ys, &self.order) {
-                continue;
-            }
-            // two enumerations of one set in different orders leave the order unknown
-            match &found {
-                Some(f) if *f != ys => return None,
-                _ => found = Some(ys),
+        let mut vs = Vec::with_capacity(items.len());
+        let mut written: WrittenOrders = HashMap::new();
+        for item in items {
+            if let Ast::SetEnum(members) = item {
+                let mut mvs = Vec::with_capacity(members.len());
+                for m in members {
+                    mvs.push(self.ev(cx, env, m)?);
+                }
+                let ys: Option<Vec<CV>> = mvs
+                    .iter()
+                    .map(|v| match v {
+                        V::C(c) if !matches!(c, CV::Sym(_)) => Some(c.clone()),
+                        _ => None,
+                    })
+                    .collect();
+                let v = norm(V::Elems(mvs));
+                if let (V::C(xc @ CV::Set(_)), Some(ys)) = (&v, ys)
+                    && sort_stops(&ys, &self.order)
+                {
+                    let order: Rc<[CV]> = Rc::from(ys);
+                    // two enumerations of one set in different orders leave the order unknown
+                    written
+                        .entry(xc.clone())
+                        .and_modify(|slot| {
+                            if slot.as_ref() != Some(&order) {
+                                *slot = None;
+                            }
+                        })
+                        .or_insert(Some(order));
+                }
+                vs.push(v);
+            } else {
+                let v = self.ev(cx, env, item)?;
+                if let V::C(xc @ CV::Set(_)) = &v {
+                    written.insert(xc.clone(), None);
+                }
+                vs.push(v);
             }
         }
-        found.map(Rc::from)
+        Ok((norm(V::Elems(vs)), written))
+    }
+
+    /// Like `domain_vals`, also returning each unsortable set-enumeration member's written
+    /// element order from the same single evaluation
+    fn domain_vals_with_written(
+        &self,
+        cx: &mut Cx,
+        env: &Env<'a>,
+        set: &'a Ast,
+        search: bool,
+    ) -> R<(Vec<(V, V)>, WrittenOrders)> {
+        let (s, written) = self.eval_set_with_written(cx, env, set)?;
+        Ok((self.domain_vals_of(cx, &s, search)?, written))
     }
 
     fn mem_syntax(&self, cx: &mut Cx, env: &Env<'a>, a: &'a Ast, s: &'a Ast) -> R<Option<V>> {

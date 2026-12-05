@@ -871,23 +871,35 @@ fn load(
                     hidden,
                     origins,
                 });
-                // SANY wraps each copied body in one of the instance's own exactly where the
-                // instance substitutes, which it does for every constant and variable of the
-                // module it instantiates and the modules that module extends
+                // SANY wraps a copied body in a SubstInNode only where the instance substitutes
+                // and the body's owning module has constants or variables; a non-local bare
+                // INSTANCE that does not wrap keeps the original declaration, while a LOCAL or
+                // wrapping bare INSTANCE creates one of this module's own
                 let substitutes = group
                     .iter()
                     .any(|g| !g.constants.is_empty() || !g.variables.is_empty());
                 let mut wrapped: HashMap<String, Vec<String>> = x.wrapped_by.into_iter().collect();
-                // a bare INSTANCE's copies are this module's, whoever copied them before
                 if prefix.is_empty() {
-                    m.copied_by.extend(
-                        x.defs
-                            .iter()
-                            .skip(subs)
-                            .map(|d| (d.name.clone(), m.name.clone())),
-                    );
-                    if substitutes {
-                        for d in x.defs.iter().skip(subs) {
+                    let copied_in: HashMap<String, String> = x.copied_by.into_iter().collect();
+                    let origins_in: HashMap<&str, &str> = x
+                        .origins
+                        .iter()
+                        .map(|(n, (om, _))| (n.as_str(), om.as_str()))
+                        .collect();
+                    for d in x.defs.iter().skip(subs) {
+                        let owner = wrapped
+                            .get(&d.name)
+                            .and_then(|v| v.last())
+                            .map(String::as_str)
+                            .or_else(|| origins_in.get(d.name.as_str()).copied())
+                            .unwrap_or(&inst.module);
+                        let wraps = substitutes && module_has_params(sources, owner);
+                        if wraps || inst.local {
+                            m.copied_by.insert(d.name.clone(), m.name.clone());
+                        } else if let Some(by) = copied_in.get(&d.name) {
+                            m.copied_by.insert(d.name.clone(), by.clone());
+                        }
+                        if wraps {
                             wrapped
                                 .entry(d.name.clone())
                                 .or_default()
@@ -987,6 +999,28 @@ fn visible_names(m: &Module, locals: &Locals, out: &[Module], uses: &Uses) -> Ha
         todo.extend(x.extends.iter().map(String::as_str));
     }
     names
+}
+
+/// Whether `module` or any module it transitively EXTENDS declares a constant or variable,
+/// matching when SANY wraps definitions owned by `module` in a `SubstInNode` on a substituting
+/// bare INSTANCE
+fn module_has_params(sources: &Sources, module: &str) -> bool {
+    let mut todo = vec![module.to_string()];
+    let mut seen = HashSet::new();
+    while let Some(n) = todo.pop() {
+        if !seen.insert(n.clone()) {
+            continue;
+        }
+        let m = match (sources.modules.get(&n), sources.standard.get(&n)) {
+            (Some(Ok(m)), _) | (_, Some(m)) => m,
+            _ => continue,
+        };
+        if !m.constants.is_empty() || !m.variables.is_empty() {
+            return true;
+        }
+        todo.extend(m.extends.iter().cloned());
+    }
+    false
 }
 
 /// The non-LOCAL definitions of the `STANDARD` modules an instance of `module` brings in,
@@ -1415,7 +1449,7 @@ fn check_invariants(
     g: &Gen,
     cfg: &cfg::Base,
     levels: &HashMap<String, Level>,
-    held: &HashSet<&str>,
+    startup: &StartupScope<'_>,
     valued: &HashMap<String, String>,
 ) -> Result<()> {
     for n in &cfg.invariants {
@@ -1435,7 +1469,7 @@ fn check_invariants(
                 "the INVARIANT {n} takes arguments, and TLC requires one that takes none"
             )));
         }
-        if let Some(body) = constant_check(g, held, n) {
+        if let Some(body) = startup.binding(g, n).constant_body() {
             constant_value(g, "invariant", n, body)?;
             continue;
         }
@@ -1453,17 +1487,18 @@ fn check_invariants(
 /// (`SpecProcessor.processConfigInitAndNext`): each must be defined, take no arguments and
 /// not be a value, which a cfg value, a `<-` of a constant the cfg gives one, or a definition
 /// TLC computes at constant level at startup each makes it
-fn check_init_next(g: &Gen, cfg: &cfg::Base, held: &HashSet<&str>) -> Result<()> {
+fn check_init_next(g: &Gen, cfg: &cfg::Base, startup: &StartupScope<'_>) -> Result<()> {
     for (what, kind, n) in [
         ("INIT", "initial predicate", &cfg.init),
         ("NEXT", "next state action", &cfg.next),
     ] {
         let Some(n) = n else { continue };
-        let r = g.subst.get(n.as_str()).map_or(n.as_str(), String::as_str);
+        let val_target = g.subst.get(n.as_str()).map_or(n.as_str(), String::as_str);
         let given = |x: &str| cfg.constants.iter().any(|(c, _)| c == x);
-        let constant = given(n)
-            || given(r)
-            || constant_check(g, held, n)
+        let constant = given(val_target)
+            || startup
+                .binding(g, n)
+                .constant_body()
                 .is_some_and(|body| matches!(startup_value(g, body), Startup::Value(_)));
         if constant {
             return Err(config_error(format!(
@@ -1488,14 +1523,18 @@ fn check_init_next(g: &Gen, cfg: &cfg::Base, held: &HashSet<&str>) -> Result<()>
 /// (`SpecProcessor.processConfig`): TLC refuses one it holds a value for, a cfg value or a
 /// constant it computes at startup, with that value, and else requires a definition taking
 /// no arguments
-fn check_specification(g: &Gen, cfg: &cfg::Base, held: &HashSet<&str>) -> Result<()> {
+fn check_specification(g: &Gen, cfg: &cfg::Base, startup: &StartupScope<'_>) -> Result<()> {
     let Some(s) = &cfg.spec else { return Ok(()) };
-    let r = g.subst.get(s.as_str()).map_or(s.as_str(), String::as_str);
-    let value = |x: &str| cfg.constants.iter().find(|(c, _)| c == x).map(|(_, v)| v);
-    if let Some(v) = value(s).or_else(|| value(r)) {
+    let val_target = g.subst.get(s.as_str()).map_or(s.as_str(), String::as_str);
+    if let Some(v) = cfg
+        .constants
+        .iter()
+        .find(|(c, _)| c == val_target)
+        .map(|(_, v)| v)
+    {
         return Err(config_error(format!("The value of {s} is equal to {v}")));
     }
-    if let Some(body) = constant_check(g, held, s) {
+    if let Some(body) = startup.binding(g, s).constant_body() {
         match startup_value(g, body) {
             Startup::Value(v) => {
                 return Err(config_error(format!("The value of {s} is equal to {v}")));
@@ -1542,7 +1581,7 @@ fn check_constraints(
     g: &Gen,
     modules: &[Module],
     cfg: &cfg::Base,
-    held: &HashSet<&str>,
+    startup: &StartupScope<'_>,
     standard_defs: &HashSet<String>,
 ) -> Result<()> {
     let user = |n: &str| modules.iter().any(|m| m.defs.iter().any(|d| d.name == n));
@@ -1582,7 +1621,7 @@ fn check_constraints(
                     "TLC requires {what} not to take any argument, but one was given: {n}"
                 )));
             }
-            if let Some(body) = constant_check(g, held, n)
+            if let Some(body) = startup.binding(g, n).constant_body()
                 && let Startup::Value(c) = startup_value(g, body)
                 && c != CV::Bool(true)
             {
@@ -1761,32 +1800,68 @@ fn startup_value(g: &Gen, body: &Ast) -> Startup {
     }
 }
 
-/// The body of the definition the cfg's name `n` stands for, its substitution applied, when
-/// TLC computes it once at startup as a constant: it has no parameters and TLC bounds it at
-/// constant level once the cfg's values and substitutions are in place (`level::of_def`),
-/// counting every argument, so `Inv == Range(<<x>>) # {0}` is evaluated on states though
-/// SANY finds it constant when Range ignores its argument. A numeral or string literal is
-/// none, as TLC never evaluates it ahead
-fn startup_constant<'a>(g: &Gen<'a>, n: &str) -> Option<&'a Ast> {
-    let r = g.subst.get(n).map_or(n, String::as_str);
-    let d = g.defs.get(r)?;
-    // TLC leaves a numeral or string literal a definition, which it evaluates on states
-    let literal = matches!(d.body, Ast::Num(_) | Ast::Str(_));
-    (!literal && d.params.is_empty() && level::of_def(g, n) == level::Bound::Constant)
-        .then_some(&d.body)
+/// How TLC's `defns` table resolves cfg-named operators at startup (`SpecProcessor`)
+struct StartupScope<'a> {
+    /// Declared constants and module-scoped overrides, which TLC keeps as definitions rather
+    /// than pre-computed startup values unless replaced by a cfg value or built-in `<-`
+    held: HashSet<&'a str>,
+    /// Names substituted via `n <- TRUE | FALSE | BOOLEAN | STRING`, which TLC stores directly
+    /// as built-in values in `defns`
+    builtin_substs: &'a HashSet<String>,
 }
 
-/// Whether the cfg's INVARIANT or PROPERTY `n` is a definition TLC bounds at constant level
-/// once the cfg's values and substitutions are in place, which it evaluates once at startup
-/// rather than on states. `held` are the names TLC reads as the spec declared or defined them:
-/// a declared constant, which a definition the cfg substitutes for it replaces on every
-/// state, and a definition a module-scoped value or substitution replaces, which TLC keeps
-/// out of the table it reads the cfg's names from
-fn constant_check<'a>(g: &Gen<'a>, held: &HashSet<&str>, n: &str) -> Option<&'a Ast> {
-    if held.contains(n) {
-        return None;
+/// Classification of what TLC's `defns` table holds for a cfg-named operator at startup
+enum StartupBinding<'a> {
+    /// Built-in constant supplied via `<-`, stored directly as a value in `defns`
+    Builtin(&'a Ast),
+    /// Direct, unsubstituted constant-level definition TLC computes once at startup
+    ConstantDef(&'a Ast),
+    /// Definition supplied via `<-` (`Other <- K`), stored as `K`'s `OpDefNode` and evaluated
+    /// on states or behaviors rather than treated as a startup cfg value
+    SubstitutedDef,
+    /// Any other definition evaluated on states or behaviors (non-constant, numeral/string
+    /// literal, declared constant, or module-scoped override)
+    StateDef,
+}
+
+impl<'a> StartupBinding<'a> {
+    /// The body TLC evaluates as a startup constant value, if any
+    fn constant_body(self) -> Option<&'a Ast> {
+        match self {
+            Self::Builtin(body) | Self::ConstantDef(body) => Some(body),
+            Self::SubstitutedDef | Self::StateDef => None,
+        }
     }
-    startup_constant(g, n)
+}
+
+impl StartupScope<'_> {
+    /// Classifies `n` as TLC binds it at startup: a built-in `<-` is stored as a value even
+    /// when `n` is a declared constant; any other `<-` supplies a spec definition evaluated on
+    /// states; an unsubstituted, non-literal constant-level definition not in `held` is computed
+    /// once at startup
+    fn binding<'g>(&self, g: &'g Gen<'g>, n: &str) -> StartupBinding<'g> {
+        if let Some(r) = g.subst.get(n) {
+            if self.builtin_substs.contains(n)
+                && let Some(d) = g.defs.get(r.as_str())
+            {
+                return StartupBinding::Builtin(&d.body);
+            }
+            return StartupBinding::SubstitutedDef;
+        }
+        if self.held.contains(n) {
+            return StartupBinding::StateDef;
+        }
+        let Some(d) = g.defs.get(n) else {
+            return StartupBinding::StateDef;
+        };
+        // TLC leaves a numeral or string literal a definition, which it evaluates on states
+        let literal = matches!(d.body, Ast::Num(_) | Ast::Str(_));
+        if !literal && d.params.is_empty() && level::of_def(g, n) == level::Bound::Constant {
+            StartupBinding::ConstantDef(&d.body)
+        } else {
+            StartupBinding::StateDef
+        }
+    }
 }
 
 /// Refuses a constant-level PROPERTY whose value is not TRUE, as TLC does as it reads the
@@ -1796,7 +1871,7 @@ fn constant_check<'a>(g: &Gen<'a>, held: &HashSet<&str>, n: &str) -> Option<&'a 
 fn check_constant_properties<'c>(
     g: &Gen,
     cfg: &'c cfg::Base,
-    held: &HashSet<&str>,
+    startup: &StartupScope<'_>,
     valued: &HashMap<String, String>,
 ) -> Result<HashSet<&'c str>> {
     let mut startup_true = HashSet::new();
@@ -1804,9 +1879,9 @@ fn check_constant_properties<'c>(
         if let Some(v) = valued.get(n) {
             return Err(config_error(format!("The property of {n} is equal to {v}")));
         }
-        // TLC checks at startup only a definition the cfg names; a constant replaced by one
-        // is checked on every state
-        if let Some(body) = constant_check(g, held, n)
+        // TLC checks at startup only a direct constant definition or built-in substitution;
+        // a declared constant or a definition supplied via `<-` is checked on states
+        if let Some(body) = startup.binding(g, n).constant_body()
             && constant_value(g, "property", n, body)?
         {
             startup_true.insert(n.as_str());
@@ -2699,6 +2774,9 @@ struct Front {
     /// The cfg's value other than TRUE for each INVARIANT or PROPERTY it names, which TLC
     /// refuses where it reaches the name
     valued: HashMap<String, String>,
+    /// LHS names of unscoped `x <- y` where `y` is a built-in constant (`TRUE`, `FALSE`,
+    /// `BOOLEAN`, `STRING`), which TLC holds as a value in `defns` rather than an OpDefNode
+    builtin_substs: HashSet<String>,
     /// The names in the root's scope whose definition a module-scoped override replaces,
     /// which TLC checks on states rather than at startup
     root_overridden: HashSet<String>,
@@ -2847,11 +2925,18 @@ fn front(args: &Args) -> Result<Front> {
         &uses.instance_params,
         &unscoped,
     )?;
+    // a value for a name only a LOCAL definition of a module the root extends has names
+    // nothing TLC sees, and the definition keeps its body
+    cfg.constants.retain(|(n, _)| {
+        let declared = modules.iter().any(|m| m.constants.contains(n));
+        let defined = modules.iter().any(|m| m.defs.iter().any(|d| d.name == *n));
+        declared || !defined || scopes.root_defines(n)
+    });
     // a PROPERTY or INVARIANT naming a declared constant or a definition the cfg gives a
     // value: TLC checks it once, at startup, ignoring one equal to TRUE and refusing any
     // other value where it reaches the name. A `<-` for the constant wins over its value,
-    // and the name is then checked on every state like a definition; a value for a name the
-    // spec does not declare leaves the name undefined
+    // and the name is then checked on every state like a definition unless its target holds
+    // a cfg value; a value for a name the spec does not declare leaves the name undefined
     let mut valued = HashMap::new();
     for names in [&mut cfg.properties, &mut cfg.invariants] {
         names.retain(|n| {
@@ -2862,10 +2947,16 @@ fn front(args: &Args) -> Result<Front> {
             if !declared {
                 return true;
             }
-            // `n <- y` holds what TLC holds for y: the cfg's value of a declared constant y,
-            // and otherwise y's definition, checked like any
+            // `n <- y` holds what TLC holds for y: the cfg's value if y has one (whether y
+            // is a declared constant or a root definition), and otherwise y's definition,
+            // checked on states
             let held = match cfg.substitutions.iter().find(|(x, _)| x == n) {
-                Some((_, y)) if modules.iter().any(|m| m.constants.contains(y)) => y,
+                Some((_, y))
+                    if modules.iter().any(|m| m.constants.contains(y))
+                        || scopes.root_defines(y) =>
+                {
+                    y
+                }
                 Some(_) => return true,
                 None => n,
             };
@@ -2880,9 +2971,11 @@ fn front(args: &Args) -> Result<Front> {
         });
     }
     // `x <- FALSE` and the like name a built-in operator, which a definition stands for
+    let mut builtin_substs = HashSet::new();
     for (x, y) in &mut cfg.substitutions {
         if let Some(def) = cfg::install_builtin_subst(&mut modules, x, y) {
             *y = def;
+            builtin_substs.insert(x.clone());
         }
     }
     // each `F(a, b) = v` table becomes a constant function and a definition reading it,
@@ -2902,13 +2995,6 @@ fn front(args: &Args) -> Result<Front> {
         tables.push((cfg::table_name(&t.name), CV::fun(graph.collect())));
         cfg.substitutions.push((t.name, def));
     }
-    // a value for a name only a LOCAL definition of a module the root extends has names
-    // nothing TLC sees, and the definition keeps its body
-    cfg.constants.retain(|(n, _)| {
-        let declared = modules.iter().any(|m| m.constants.contains(n));
-        let defined = modules.iter().any(|m| m.defs.iter().any(|d| d.name == *n));
-        declared || !defined || scopes.root_defines(n)
-    });
     // a definition of the root module's scope the cfg gives a value is that value wherever
     // it is applied, whatever arguments it takes, as TLC holds the value in place of the
     // definition; a `<-` for the name wins
@@ -2981,6 +3067,7 @@ fn front(args: &Args) -> Result<Front> {
         order,
         tables,
         valued,
+        builtin_substs,
         root_overridden,
     })
 }
@@ -3168,6 +3255,7 @@ fn compile_staged(
         order,
         tables,
         valued,
+        builtin_substs,
         root_overridden,
     } = front(args)?;
     let named = checked_names(&cfg);
@@ -3206,20 +3294,23 @@ fn compile_staged(
     // file held before them, where TLC computes it again
     evaluate_startup(&g);
     check_substitutes(&g, &cfg.substitutions, &root_constants)?;
-    let held: HashSet<&str> = root_constants
-        .iter()
-        .copied()
-        .chain(root_overridden.iter().map(String::as_str))
-        .collect();
-    check_invariants(&g, &cfg, &levels, &held, &valued)?;
+    let startup = StartupScope {
+        held: root_constants
+            .iter()
+            .copied()
+            .chain(root_overridden.iter().map(String::as_str))
+            .collect(),
+        builtin_substs: &builtin_substs,
+    };
+    check_invariants(&g, &cfg, &levels, &startup, &valued)?;
     // TLC refuses the conflict while it reads the cfg, before it evaluates any ASSUME
     if cfg.spec.is_some() && (cfg.init.is_some() || cfg.next.is_some()) {
         return Err(config_error(
             "the cfg names SPECIFICATION and INIT or NEXT, where TLC takes one or the other",
         ));
     }
-    check_init_next(&g, &cfg, &held)?;
-    check_specification(&g, &cfg, &held)?;
+    check_init_next(&g, &cfg, &startup)?;
+    check_specification(&g, &cfg, &startup)?;
     // TLC splits the SPECIFICATION as it reads the cfg, after its INVARIANTs and before its
     // PROPERTYs, and refuses a missing Init or Next only after the PROPERTYs
     let parts = match (&cfg.spec, &cfg.init, &cfg.next) {
@@ -3230,7 +3321,7 @@ fn compile_staged(
     // a SPECIFICATION over no variables has no state to compute, so TLC only checks the
     // ASSUMEs, as it does with no behavior at all
     let stateless = g.vars.is_empty() && cfg.spec.is_some();
-    let startup_true = check_constant_properties(&g, &cfg, &held, &valued)?;
+    let startup_true = check_constant_properties(&g, &cfg, &startup, &valued)?;
     check_empty_forall(&g, &cfg, &startup_true, args.skip_liveness)?;
     let undefined = |what: &str, n: &str| {
         config_error(format!(
@@ -3247,7 +3338,7 @@ fn compile_staged(
                 // behaviors finds no initial predicate; one that is constant and TRUE it
                 // dropped at startup
                 let on_behaviors = |n: &&String| {
-                    constant_check(&g, &held, n).is_none_or(|b| {
+                    startup.binding(&g, n).constant_body().is_none_or(|b| {
                         !matches!(startup_value(&g, b), Startup::Value(CV::Bool(true)))
                     })
                 };
@@ -3295,7 +3386,7 @@ fn compile_staged(
                 ));
             }
         };
-    check_constraints(&g, &modules, &cfg, &held, &uses.standard_defs)?;
+    check_constraints(&g, &modules, &cfg, &startup, &uses.standard_defs)?;
     check_tableau(&g, &cfg, &startup_true, &spec_temporal, args.skip_liveness)?;
     check_assumes(&g, &modules)?;
     // TLC's registers keep what the ASSUMEs set, so Init and the search start from them
@@ -6255,14 +6346,14 @@ fn apply_body_overrides(
                 );
             }
             BodyOverride::Subst { module, name, by } if scopes.standard_module(from) => {
-                let Some(id) = scopes.node(module, name) else {
-                    continue;
-                };
-                // the root's lookup reads its declaration's unscoped override first
-                if unscoped.contains(name) && scopes.root_node(name).as_ref() == Some(&id) {
-                    continue;
-                }
-                rename_standard_uses(modules, scopes, &id, module, name, by)?;
+                // every module whose scope reads this standard body sees the scoped override,
+                // unless its declaration is the root's declaration and an unscoped override
+                // sits on it, which TLC's lookup reads first
+                let shadowed = unscoped
+                    .contains(name)
+                    .then(|| scopes.root_node(name))
+                    .flatten();
+                rename_standard_uses(modules, scopes, layer, shadowed.as_ref(), module, name, by)?;
             }
             _ => {}
         }
@@ -6270,13 +6361,15 @@ fn apply_body_overrides(
     Ok(())
 }
 
-/// Renames the uses of the standard operator `x` in every module sharing its declaration `id`
-/// to `y`, as `x <-[m] y` makes TLC read y there: a standard operator's own declaration is no
-/// definition, so its uses are what the override reaches
+/// Renames the uses of the standard operator `x` in every module sharing its overridden body
+/// `body` (except those whose declaration matches `shadowed`) to `y`, as `x <-[m] y` makes TLC
+/// read y there: a standard operator's own declaration is no definition, so its uses are what
+/// the override reaches
 fn rename_standard_uses(
     modules: &mut [Module],
     scopes: &subst::Scopes,
-    id: &subst::DeclId,
+    body: &subst::DeclId,
+    shadowed: Option<&subst::DeclId>,
     m: &str,
     x: &str,
     y: &str,
@@ -6289,7 +6382,7 @@ fn rename_standard_uses(
             body,
         })
     };
-    let sharing = scopes.sharing(id);
+    let sharing = scopes.sharing_body(body, shadowed);
     let err = |w: String| eyre!("CONSTANT {x} <-[{m}] {y}: {w}");
     for md in modules.iter_mut() {
         for j in 0..md.defs.len() {

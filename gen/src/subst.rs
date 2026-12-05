@@ -126,16 +126,27 @@ impl<'a> Scopes<'a> {
                     if sym.kind != Kind::Definition {
                         continue;
                     }
-                    let from = match &sym.node {
+                    let origin = match &sym.node {
                         Node::Written(w) | Node::Copied { from: w, .. } => w.clone(),
                     };
-                    sym.node = Node::Copied {
-                        by: m.to_string(),
-                        from: from.clone(),
+                    let body_owner = match &sym.body {
+                        Node::Written(w) | Node::Copied { by: w, .. } => w.as_str(),
                     };
-                    // SANY wraps the copied body in one of the instance's own only where the
-                    // instance substitutes a constant or variable of the module it reads
-                    if substitutes {
+                    // SANY wraps the copied body in a SubstInNode only where the instance
+                    // substitutes and the body's owning module has constants or variables;
+                    // a non-local bare INSTANCE that does not wrap keeps the original OpDefNode,
+                    // while a LOCAL or wrapping bare INSTANCE creates a new declaration
+                    let wraps = substitutes
+                        && self
+                            .scope(body_owner)
+                            .is_some_and(|sc| sc.values().any(|s| s.kind != Kind::Definition));
+                    if wraps || local {
+                        sym.node = Node::Copied {
+                            by: m.to_string(),
+                            from: origin,
+                        };
+                    }
+                    if wraps {
                         sym.body = sym.node.clone();
                     }
                     sym.local = local;
@@ -363,12 +374,16 @@ impl Scopes<'_> {
         decl(&self.root, x)
     }
 
-    /// The spec's modules whose scope reaches the declaration `id`, by its name, which an
-    /// override of that declaration changes for them all
-    pub fn sharing(&self, id: &DeclId) -> HashSet<String> {
+    /// The spec's modules whose scope reads the body `body` for `body.name`, excluding those
+    /// whose declaration matches `shadowed` (such as the root declaration when an unscoped cfg
+    /// override sits on it, which TLC's lookup reads before the body)
+    pub fn sharing_body(&self, body: &DeclId, shadowed: Option<&DeclId>) -> HashSet<String> {
         self.user
             .keys()
-            .filter(|m| self.node(m, &id.name).as_ref() == Some(id))
+            .filter(|m| {
+                self.body(m, &body.name).as_ref() == Some(body)
+                    && shadowed.is_none_or(|s| self.node(m, &body.name).as_ref() != Some(s))
+            })
             .cloned()
             .collect()
     }
