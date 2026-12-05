@@ -83,7 +83,8 @@ fn populated() -> tempfile::TempDir {
     file(d, &format!("models/{NEW}/model.rs"), 4000, 1);
     file(d, &format!("models/{NEW}/zero/abc/model.c"), 500, 1);
     file(d, INPUT, 100, 30);
-    file(d, &format!("{TARGET}/release/runner"), 8000, 5);
+    file(d, &format!("{TARGET}/CACHEDIR.TAG"), 44, 5);
+    file(d, &format!("{TARGET}/release/tla-gpu-host"), 7956, 5);
     file(d, "ptx/0123456789abcdef0123.ptx", 300, 5);
     file(d, &format!("{NVRTC}/lib/libnvrtc.so"), 7000, 20);
     file(d, "tmp/gen-123-456-0/x", 10, 2);
@@ -144,7 +145,7 @@ fn status_reports_a_populated_cache_by_area() {
     assert_eq!(v["max_bytes"], 128u64 << 20);
     assert_eq!(v["cap"]["mode"], "bounded");
     assert_eq!(v["cap"]["bytes"], 128u64 << 20);
-    assert_eq!(v["total_files"], 13);
+    assert_eq!(v["total_files"], 14);
     assert_eq!(v["models"], 3);
     // three models and a record, a target, a kernel, an NVRTC, a scratch dir, two locks and
     // the stray file
@@ -480,6 +481,108 @@ fn clean_and_prune_wait_for_processes_using_the_cache() {
     let o = cache(&["cache", "clean", "--nvrtc"], d);
     ok(&o);
     assert!(!d.join(NVRTC).exists() && d.join("nvrtc/install.lock").exists());
+}
+
+/// Holding a legacy lock (`build.lock`, `runtime-<hash>.lock`, `code/write.lock`) without
+/// `cache.lock` — as `warpspec` v0.2.1 does during a runner build or runtime install — keeps
+/// `cache prune` and `cache clean` from deleting anything until the lock is released
+#[test]
+fn clean_and_prune_respect_legacy_locks_without_cache_lock() {
+    for lock_rel in [
+        "build.lock",
+        "runtime-0123456789abcdef.lock",
+        "code/write.lock",
+    ] {
+        let t = populated();
+        let d = t.path();
+        if let Some(parent) = d.join(lock_rel).parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        let held = File::options()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(d.join(lock_rel))
+            .unwrap();
+        held.lock().unwrap();
+        for args in [
+            &["cache", "prune", "--max-bytes", "0", "--json"][..],
+            &["cache", "clean", "--all", "--json"][..],
+        ] {
+            let o = cache(args, d);
+            assert_eq!(
+                o.status.code(),
+                Some(1),
+                "{lock_rel} {args:?}: {}",
+                stdout(&o)
+            );
+            let v = json(&o);
+            assert!(
+                v["refused"].as_str().unwrap().contains("using the cache"),
+                "{lock_rel} {v}"
+            );
+            assert_eq!(v["removed_count"], 0, "{lock_rel} {v}");
+        }
+        assert!(d.join(TARGET).exists(), "{lock_rel}: target removed");
+        assert!(
+            d.join("models").join(OLD).exists(),
+            "{lock_rel}: model removed"
+        );
+        drop(held);
+    }
+}
+
+/// A directory named like a warpspec cache entry (`targets/<hex>`, `models/<hex>`,
+/// `runtime/<hex>`, `bundled/<hex>`, `target-oxide/sm_120`, `tmp/<scratch>`, `spill/<spill>`,
+/// `nvrtc/<ver>`) that holds a foreign user file (such as `Bounds.tla`) is reported as `other`
+/// and kept by `cache prune` and `cache clean --all`
+#[test]
+fn foreign_files_inside_hex_named_cache_trees_are_other_and_never_deleted() {
+    let t = tempfile::tempdir().unwrap();
+    let d = t.path();
+    let witnesses = [
+        "targets/0123456789abcdef/Bounds.tla",
+        "targets/fedcba9876543210/release/Bounds.tla",
+        "target-oxide/sm_120/Bounds.tla",
+        "runtime/0123456789abcdef/Bounds.tla",
+        "bundled/0123456789abcdef/gen/modules/Bounds.tla",
+        "models/0123456789abcdef0123/Bounds.tla",
+        "models/fedcba98765432101234/zero/abc/Bounds.tla",
+        "tmp/gen-123-456-0/Bounds.tla",
+        "spill/warpspec-spill-123-456/Bounds.tla",
+        "nvrtc/12.9.86-linux-x86_64/Bounds.tla",
+    ];
+    // plant legitimate markers alongside foreign files on the mixed trees
+    file(d, "targets/fedcba9876543210/CACHEDIR.TAG", 44, 10);
+    file(d, "targets/fedcba9876543210/release/tla-gpu-host", 64, 10);
+    file(d, "models/0123456789abcdef0123/model.rs", 32, 10);
+    file(d, "models/fedcba98765432101234/model.rs", 32, 10);
+    std::fs::create_dir_all(d.join("bundled/0123456789abcdef/gen/modules")).unwrap();
+    std::fs::write(
+        d.join("bundled/0123456789abcdef/.complete"),
+        "0123456789abcdef",
+    )
+    .unwrap();
+    std::fs::write(d.join("bundled/0123456789abcdef/gen/modules/Bags.tla"), "").unwrap();
+    for w in witnesses {
+        file(d, w, 24, 30);
+    }
+
+    let st = json(&cache(&["cache", "status", "--json"], d));
+    assert_eq!(st["managed_bytes"], 0, "{st}");
+    assert_eq!(
+        area(&st, "other")["entries"],
+        witnesses.len() as u64,
+        "{st}"
+    );
+
+    let p = json(&cache(&["cache", "prune", "--max-bytes", "0", "--json"], d));
+    assert_eq!(p["removed_count"], 0, "{p}");
+    let c = json(&cache(&["cache", "clean", "--all", "--json"], d));
+    assert_eq!(c["removed_count"], 0, "{c}");
+    for w in witnesses {
+        assert!(d.join(w).exists(), "foreign file deleted: {w}");
+    }
 }
 
 /// A check holds the in-use lock for as long as it runs, so a clean that starts meanwhile

@@ -383,7 +383,8 @@ fn cached_liveness_kernels_match_the_metadata_tables() {
     let src = source(name);
     let model = lowered(name, &src);
     let dir = tempfile::tempdir().expect("a cache directory");
-    let fresh = live::compile_direct_live(&model, &src, "sm_89", Some(dir.path()))
+    let cache = warpspec_cuda::CacheDir::root(dir.path());
+    let fresh = live::compile_direct_live(&model, &src, "sm_89", Some(&cache))
         .expect("the liveness kernels");
     assert!(!fresh.cached);
     assert!(
@@ -393,7 +394,7 @@ fn cached_liveness_kernels_match_the_metadata_tables() {
         "{}",
         &fresh.ptx[..80]
     );
-    let hit = live::compile_direct_live(&model, &src, "sm_89", Some(dir.path())).expect("a hit");
+    let hit = live::compile_direct_live(&model, &src, "sm_89", Some(&cache)).expect("a hit");
     assert!(hit.cached);
     assert_eq!(
         (hit.key.as_str(), hit.ptx.as_str()),
@@ -405,7 +406,7 @@ fn cached_liveness_kernels_match_the_metadata_tables() {
     let body = fresh.ptx.split_once('\n').expect("the header line").1;
     std::fs::write(&file, body).expect("overwrite the entry");
     let rewritten =
-        live::compile_direct_live(&model, &src, "sm_89", Some(dir.path())).expect("a rewrite");
+        live::compile_direct_live(&model, &src, "sm_89", Some(&cache)).expect("a rewrite");
     assert!(!rewritten.cached);
     assert_eq!(
         std::fs::read_to_string(&file).expect("the entry"),
@@ -418,7 +419,7 @@ fn cached_liveness_kernels_match_the_metadata_tables() {
         unreachable!("lowered above")
     };
     t.fair.clear();
-    let err = live::compile_direct_live(&other, &src, "sm_89", Some(dir.path()))
+    let err = live::compile_direct_live(&other, &src, "sm_89", Some(&cache))
         .expect_err("tables the IR does not have");
     assert!(
         err.to_string()

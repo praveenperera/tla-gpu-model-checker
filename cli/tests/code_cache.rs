@@ -341,3 +341,70 @@ fn concurrent_writes_keep_the_newest_files_within_the_budget() {
         .len();
     assert!(len <= size + size / 2, "{len} of {budget}");
 }
+
+#[test]
+fn recent_other_build_code_survives_tight_code_cache_budget() {
+    let t = tempfile::tempdir().unwrap();
+    let cache = t.path().join("cache");
+    let first = check(&spec(t.path(), "GraceFirst", 5), &cache, None);
+    assert_eq!(first["cache"]["hit"], false, "{first}");
+    let a = only(&cache);
+    let size = std::fs::metadata(cache.join("code").join(&a))
+        .unwrap()
+        .len();
+
+    // a brand-new (<1h) file from another build (e.g., concurrent v0.2.1) must survive tidy_code
+    let fresh_other = planted(
+        &cache,
+        &a,
+        &format!("ffffffffffffffff-{}.wscode", "4".repeat(40)),
+        Duration::ZERO,
+    );
+    let aged_other = planted(
+        &cache,
+        &a,
+        &format!("eeeeeeeeeeeeeeee-{}.wscode", "5".repeat(40)),
+        DAY,
+    );
+
+    let budget = (size * 2).to_string();
+    let second = check(&spec(t.path(), "GraceSecond", 7), &cache, Some(&budget));
+    assert_eq!(counts(&second).0, 7);
+    assert!(
+        fresh_other.exists(),
+        "fresh other-build .wscode was deleted by tidy_code"
+    );
+    assert!(
+        !aged_other.exists(),
+        "aged other-build .wscode should be cleaned up"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn symlinked_code_dir_never_reads_touches_writes_or_removes_external_files() {
+    use std::os::unix::fs::symlink;
+
+    let t = tempfile::tempdir().unwrap();
+    let warm = t.path().join("warm");
+    let tla = spec(t.path(), "SymCode", 5);
+    check(&tla, &warm, None);
+    let name = only(&warm);
+
+    let external = t.path().join("external");
+    std::fs::create_dir_all(&external).unwrap();
+    let ext_file = external.join(&name);
+    std::fs::copy(warm.join("code").join(&name), &ext_file).unwrap();
+    aged(&ext_file, 2 * DAY);
+    let before = modified(&ext_file);
+
+    let cache = t.path().join("cache");
+    std::fs::create_dir_all(&cache).unwrap();
+    symlink(&external, cache.join("code")).unwrap();
+
+    // check still completes without hitting, touching, overwriting or removing the external file
+    let out = check(&tla, &cache, Some("1"));
+    assert_eq!(counts(&out).0, 5);
+    assert!(ext_file.is_file());
+    assert_eq!(modified(&ext_file), before);
+}

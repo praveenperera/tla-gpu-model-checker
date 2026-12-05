@@ -128,8 +128,9 @@ pub fn scan(root: &Root) -> io::Result<Vec<Entry>> {
                         Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
                         Err(e) => return Err(e),
                     };
-                    let area = cache::child_area(&top, &name, child_kind);
-                    entries.push(entry(area, top.clone(), child.path()));
+                    let child_path = child.path();
+                    let area = cache::child_area(&top, &name, child_kind, &child_path);
+                    entries.push(entry(area, top.clone(), child_path));
                 }
             }
             (FileKind::Dir, None) => entries.push(entry(Area::Other, top, path)),
@@ -587,9 +588,12 @@ pub fn clean(root: &Root, areas: &[Area]) -> io::Result<Clean> {
     for e in scan(root)?.into_iter().filter(|e| areas.contains(&e.area)) {
         remove(&e, &mut out.removed, &mut out.failed);
     }
-    // the area directories go too once nothing else is left in them
+    // the area directories go too once nothing else is left in them (never removing a symlink)
     for top in areas.iter().flat_map(|a| a.dirs()) {
-        let _ = std::fs::remove_dir(dir.join(top));
+        let top_path = dir.join(top);
+        if std::fs::symlink_metadata(&top_path).is_ok_and(|m| m.is_dir()) {
+            let _ = std::fs::remove_dir(&top_path);
+        }
     }
     out.removed_count = out.removed.len() as u64;
     out.freed_bytes = out
@@ -599,19 +603,28 @@ pub fn clean(root: &Root, areas: &[Area]) -> io::Result<Clean> {
     Ok(out)
 }
 
-/// `nvrtc/install.lock` taken without waiting, when `nvrtc/` exists
+/// `nvrtc/install.lock` taken without waiting, when `nvrtc/` exists as a real directory
 fn nvrtc_lock(dir: &Path) -> io::Result<Option<Maintenance>> {
     let nvrtc = dir.join(cache::NVRTC);
-    if !nvrtc.is_dir() {
+    if !std::fs::symlink_metadata(&nvrtc).is_ok_and(|m| m.is_dir()) {
         return Ok(None);
+    }
+    let lock_path = nvrtc.join(cache::NVRTC_INSTALL_LOCK);
+    if let Ok(meta) = std::fs::symlink_metadata(&lock_path)
+        && !meta.is_file()
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("{} is not a regular file", lock_path.display()),
+        ));
     }
     let file = std::fs::File::options()
         .create(true)
         .truncate(false)
         .write(true)
-        .open(nvrtc.join(cache::NVRTC_INSTALL_LOCK))?;
+        .open(&lock_path)?;
     match file.try_lock() {
-        Ok(()) => Ok(Some(Maintenance::Held(file))),
+        Ok(()) => Ok(Some(Maintenance::Held(vec![file]))),
         Err(std::fs::TryLockError::WouldBlock) => Ok(Some(Maintenance::Busy)),
         Err(std::fs::TryLockError::Error(e)) => Err(e),
     }

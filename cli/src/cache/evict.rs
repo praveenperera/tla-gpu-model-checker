@@ -84,6 +84,9 @@ pub struct ManagedEntry {
     pub top: &'static str,
     pub area: Area,
     pub retention: Retention,
+    /// True when this entry belongs to another `warpspec` version and was modified within
+    /// `PARTIAL_AGE`, indicating an older version without `cache.lock` may be active
+    pub other_version_recent: bool,
     pub path: PathBuf,
     pub metrics: EntryMetrics,
 }
@@ -112,10 +115,19 @@ pub fn managed_entries(
         if top == LEGACY_TARGET {
             if cache::is_legacy_target(root, &dir) {
                 let metrics = measure_entry(&dir);
+                let info = cache::classify_retention(
+                    top,
+                    LEGACY_TARGET,
+                    &dir,
+                    metrics.modified,
+                    now,
+                    versions,
+                );
                 out.push(ManagedEntry {
                     top,
                     area: Area::Build,
-                    retention: Retention::StaleVersion,
+                    retention: info.retention,
+                    other_version_recent: info.other_version_recent,
                     path: dir,
                     metrics,
                 });
@@ -132,19 +144,18 @@ pub fn managed_entries(
             let kind = FileKind::of(ft);
             let name = child.file_name().to_string_lossy().into_owned();
             let path = child.path();
-            let modified_hint = std::fs::symlink_metadata(&path)
-                .and_then(|m| m.modified())
-                .ok();
-            let (area, retention) =
-                cache::classify_child(top, &name, kind, modified_hint, now, versions);
+            let area = cache::child_area(top, &name, kind, &path);
             if !area.is_managed() {
                 continue;
             }
             let metrics = measure_entry(&path);
+            let info =
+                cache::classify_retention(top, &name, &path, metrics.modified, now, versions);
             out.push(ManagedEntry {
                 top,
                 area,
-                retention,
+                retention: info.retention,
+                other_version_recent: info.other_version_recent,
                 path,
                 metrics,
             });
@@ -177,12 +188,22 @@ pub(crate) fn trim_at(
 
     let entries = managed_entries(root, now, versions);
     let mut total_managed = total_bytes(&entries);
+    // an older warpspec release (which does not hold `cache.lock`) leaves recent entries of its
+    // own version or an active scratch directory in `tmp/`; when either is present, keep every
+    // recently modified managed entry too so a tight cap cannot delete its live model directory
+    let concurrent_legacy =
+        entries.iter().any(|e| e.other_version_recent) || has_recent_scratch(root, now);
     let removable = |e: &ManagedEntry| !protected_roots.contains(&e.path);
     let (mut stale, mut lru): (Vec<ManagedEntry>, Vec<ManagedEntry>) = (Vec::new(), Vec::new());
     for e in entries {
         match e.retention {
             Retention::StaleVersion if removable(&e) => stale.push(e),
-            Retention::Lru if removable(&e) => lru.push(e),
+            Retention::Lru
+                if removable(&e)
+                    && (!concurrent_legacy || is_past_grace(e.metrics.modified, now)) =>
+            {
+                lru.push(e);
+            }
             _ => {}
         }
     }
@@ -222,6 +243,42 @@ pub(crate) fn trim_at(
 enum Removal {
     Gone,
     Kept,
+}
+
+fn is_past_grace(modified: Option<SystemTime>, now: SystemTime) -> bool {
+    modified.is_some_and(|t| {
+        now.duration_since(t)
+            .is_ok_and(|age| age > cache::PARTIAL_AGE)
+    })
+}
+
+/// Whether `tmp/` holds a warpspec scratch directory modified within `PARTIAL_AGE` (a live check
+/// from an older version without `cache.lock` keeps its generator/runtime scratch dir here)
+fn has_recent_scratch(root: &Path, now: SystemTime) -> bool {
+    let tmp = root.join(cache::TMP);
+    if !std::fs::symlink_metadata(&tmp).is_ok_and(|m| m.is_dir()) {
+        return false;
+    }
+    let Ok(entries) = std::fs::read_dir(&tmp) else {
+        return false;
+    };
+    for child in entries.flatten() {
+        let Ok(ft) = child.file_type() else {
+            continue;
+        };
+        if FileKind::of(ft) != FileKind::Dir {
+            continue;
+        }
+        let name = child.file_name().to_string_lossy().into_owned();
+        if !cache::is_scratch_dir(&name) {
+            continue;
+        }
+        let metrics = measure_entry(&child.path());
+        if !is_past_grace(metrics.modified, now) {
+            return true;
+        }
+    }
+    false
 }
 
 /// Removes a regular file or real directory without following symlinks, treating `NotFound` as

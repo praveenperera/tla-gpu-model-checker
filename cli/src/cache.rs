@@ -29,6 +29,7 @@ use std::time::{Duration, SystemTime};
 
 use color_eyre::eyre::{Result, WrapErr, eyre};
 use sha2::{Digest, Sha256};
+use warpspec_cachefile::CacheDir;
 
 use crate::generator::Generated;
 use crate::zero_rustc::code_cache::{self, CodeCache, CodeEntry};
@@ -224,10 +225,15 @@ impl Drop for Session {
         };
         // a shared hold cannot become exclusive in place, so it is released first; any process
         // that takes the cache in between, a check or `cache clean`, makes the exclusive try
-        // fail and the trim is left to a later session
+        // fail and the trim is left to a later session. Legacy locks (`build.lock`,
+        // `runtime-*.lock`, `code/write.lock`) are also taken non-blocking so a concurrent older
+        // `warpspec` release without `cache.lock` never has its build or runtime deleted under it
         if lock.unlock().is_err() || lock.try_lock().is_err() {
             return;
         }
+        let Ok(Some(_legacy)) = try_acquire_legacy_locks(&self.root) else {
+            return;
+        };
         let active = std::mem::take(self.active.get_mut().unwrap_or_else(|p| p.into_inner()));
         evict::trim(&self.root, cap, &active);
     }
@@ -267,12 +273,7 @@ impl Cache {
         std::fs::create_dir_all(&root)
             .wrap_err_with(|| format!("create cache directory {}", root.display()))?;
         let path = root.join(IN_USE_LOCK);
-        let lock = File::options()
-            .create(true)
-            .truncate(false)
-            .write(true)
-            .open(&path)
-            .wrap_err_with(|| format!("open {}", path.display()))?;
+        let lock = open_lock_file(&path)?;
         lock.lock_shared()
             .wrap_err_with(|| format!("lock {}", path.display()))?;
         let trim = match (use_, policy.total) {
@@ -367,14 +368,20 @@ impl Cache {
         self.root.join(MODELS).join(key)
     }
 
-    /// Kernels warpspec-ptx wrote, by model
-    pub fn ptx_dir(&self) -> PathBuf {
-        self.root.join(PTX)
+    /// Root-anchored directory handle for `models/<key>/`, for safe archive reads and writes
+    #[cfg_attr(not(all(feature = "metal", target_os = "macos")), allow(dead_code))]
+    pub fn model_cache_dir(&self, key: &str) -> CacheDir {
+        CacheDir::under(&self.root, Path::new(MODELS).join(key))
     }
 
-    /// Kernels NVRTC compiled, by model
-    pub fn cuda_dir(&self) -> PathBuf {
-        self.root.join(CUDA)
+    /// Root-anchored directory handle for `ptx/` (kernels warpspec-ptx wrote)
+    pub fn ptx_cache_dir(&self) -> CacheDir {
+        CacheDir::under(&self.root, PTX)
+    }
+
+    /// Root-anchored directory handle for `cuda/` (kernels NVRTC compiled)
+    pub fn cuda_cache_dir(&self) -> CacheDir {
+        CacheDir::under(&self.root, CUDA)
     }
 
     /// Where a search spills states it cannot hold in memory
@@ -390,16 +397,24 @@ impl Cache {
     /// The generation recorded for the generator inputs `key` (`generator::input_key`), read
     /// without side effects: [`Self::adopt`] refreshes the record once the run is selected
     pub fn recorded(&self, key: &str) -> Option<(Generated, CacheHit)> {
-        let path = self.inputs_file(key);
-        let mut file = warpspec_cachefile::open_regular(&path).ok()?;
+        let rel = Path::new(INPUTS).join(format!("{key}.json"));
+        let mut file = warpspec_cachefile::open_regular_under(&self.root, &rel).ok()?;
         let mut text = Vec::new();
         file.read_to_end(&mut text).ok()?;
         let parsed: Generated = serde_json::from_slice(&text).ok()?;
-        Some((parsed, CacheHit { path, file }))
+        Some((
+            parsed,
+            CacheHit {
+                path: self.root.join(rel),
+                file,
+            },
+        ))
     }
 
     /// Records `generated` as what the generator wrote for the inputs `key`
     pub fn record(&self, key: &str, generated: &Generated) -> Result<()> {
+        warpspec_cachefile::ensure_real_dir_under(&self.root, Path::new(INPUTS))
+            .wrap_err_with(|| format!("create {}", self.root.join(INPUTS).display()))?;
         let path = self.inputs_file(key);
         write_atomic(&path, &serde_json::to_vec(generated)?)?;
         self.protect(&path);
@@ -427,15 +442,15 @@ impl Cache {
             });
         }
         let id = file_identity(path)?;
-        let memo_path = self.digest_memo(&id);
-        let mut file = warpspec_cachefile::open_regular(&memo_path).ok()?;
+        let rel = Path::new(DIGESTS).join(&id[..32]);
+        let mut file = warpspec_cachefile::open_regular_under(&self.root, &rel).ok()?;
         let mut text = String::new();
         file.read_to_string(&mut text).ok()?;
         let (who, digest) = text.split_once('\n')?;
         (who == id && digest.len() == 64).then(|| KnownDigest {
             digest: digest.to_string(),
             memo: Some(CacheHit {
-                path: memo_path,
+                path: self.root.join(rel),
                 file,
             }),
         })
@@ -466,6 +481,9 @@ impl Cache {
         let Some(id) = &computed.memo_id else {
             return false;
         };
+        if warpspec_cachefile::ensure_real_dir_under(&self.root, Path::new(DIGESTS)).is_err() {
+            return false;
+        }
         let memo_path = self.digest_memo(id);
         if write_atomic(&memo_path, format!("{id}\n{}", computed.digest).as_bytes()).is_ok() {
             self.protect(&memo_path);
@@ -542,12 +560,7 @@ impl Cache {
     /// the binary cargo writes at one fixed path out of it, so they take turns
     pub fn build_lock(&self, on_wait: impl FnOnce()) -> Result<File> {
         let path = self.root.join(BUILD_LOCK);
-        let file = File::options()
-            .create(true)
-            .truncate(false)
-            .write(true)
-            .open(&path)
-            .wrap_err_with(|| format!("open {}", path.display()))?;
+        let file = open_lock_file(&path)?;
         match file.try_lock() {
             Ok(()) => {}
             Err(std::fs::TryLockError::WouldBlock) => {
@@ -815,11 +828,12 @@ impl Retention {
     }
 }
 
-/// The area of `name`, a child of the top-level directory `top`: `top`'s own when its name
-/// and file kind are ones warpspec writes there, `Locks` for a lock, and `Other` for anything
-/// else (including symlinks, special files, or a user's file), so `clean`, `prune` and
-/// auto-eviction delete only what warpspec wrote
-pub fn child_area(top: &str, name: &str, kind: FileKind) -> Area {
+/// The area of `name`, a child of the top-level directory `top` at `path`: `top`'s own only
+/// when its name, file kind and directory contents (where it is a tree) are provably ones
+/// warpspec writes there, `Locks` for a lock, and `Other` for anything else (including symlinks,
+/// special files, or a directory holding any foreign file, symlink or `.tla` module), so `clean`,
+/// `prune` and auto-eviction never delete anything warpspec did not write
+pub fn child_area(top: &str, name: &str, kind: FileKind, path: &Path) -> Area {
     if kind == FileKind::Special {
         return Area::Other;
     }
@@ -829,86 +843,115 @@ pub fn child_area(top: &str, name: &str, kind: FileKind) -> Area {
     let is_dir = kind == FileKind::Dir;
     let is_file = kind == FileKind::File;
     let ours = match top {
-        MODELS => is_dir && is_model_key(name),
-        INPUTS => {
-            let (base, _) = split_partial(name);
-            is_file
-                && (is_hex(base, 64) || base.strip_suffix(".json").is_some_and(|k| is_hex(k, 64)))
-        }
+        MODELS => is_dir && is_model_key(name) && is_model_dir(path),
+        INPUTS => is_file && is_inputs_file(name),
         DIGESTS => {
             let (base, _) = split_partial(name);
             is_file && is_hex(base, 32)
         }
         CODE if is_file && name == code_cache::LOCK => return Area::Locks,
         CODE => is_file && code_cache::is_cache_file(name),
-        TARGETS | RUNTIME | BUNDLED => is_dir && is_hex(name, 16),
-        OXIDE_TARGETS => is_dir && name.strip_prefix("sm_").is_some_and(is_digits),
+        TARGETS => is_dir && is_hex(name, 16) && is_cargo_host_target(path),
+        RUNTIME => is_dir && is_hex(name, 16) && is_runtime_tree(name, path),
+        BUNDLED => is_dir && is_hex(name, 16) && is_bundled_tree(name, path),
+        OXIDE_TARGETS => {
+            is_dir && name.strip_prefix("sm_").is_some_and(is_digits) && is_oxide_target(path)
+        }
         // legacy `target/` is classified atomically as one tree by `is_legacy_target`, never
         // child-by-child, so its marker cannot be separated from its build artifacts
         LEGACY_TARGET => false,
         PTX | CUDA => is_file && is_kernel_file(name),
         NVRTC if is_file && name == NVRTC_INSTALL_LOCK => return Area::Locks,
-        NVRTC => is_dir && is_nvrtc_dir(name),
-        TMP => is_dir && is_scratch_dir(name),
-        SPILL => {
-            is_dir
-                && name
-                    .strip_prefix("warpspec-spill-")
-                    .and_then(|r| r.split_once('-'))
-                    .is_some_and(|(pid, nanos)| is_digits(pid) && is_digits(nanos))
-        }
+        NVRTC => is_dir && is_nvrtc_dir(name) && is_nvrtc_tree(path),
+        TMP => is_dir && is_scratch_dir(name) && is_scratch_tree(path),
+        SPILL => is_dir && is_spill_dir(name) && holds_no_module(path),
         _ => false,
     };
     if ours { area } else { Area::Other }
 }
 
-/// Classifies one child of `top` into its [`Area`] and [`Retention`] policy
-pub fn classify_child(
+/// Retention classification for an already-verified managed entry at `path`, along with whether
+/// the entry belongs to another `warpspec` version modified within [`PARTIAL_AGE`] (indicating a
+/// concurrent older binary without `cache.lock` may be active)
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RetentionInfo {
+    pub retention: Retention,
+    pub other_version_recent: bool,
+}
+
+/// Classifies the retention of a verified managed entry (`top`/`name` at `path`) given its
+/// measured `modified` time (newest file in the entry)
+pub fn classify_retention(
     top: &str,
     name: &str,
-    kind: FileKind,
+    path: &Path,
     modified: Option<SystemTime>,
     now: SystemTime,
     versions: &ActiveVersions,
-) -> (Area, Retention) {
-    let area = child_area(top, name, kind);
-    if !area.is_managed() {
-        return (area, Retention::NeverEvict);
-    }
-    let stale_partial = |m: Option<SystemTime>| {
-        if m.is_some_and(|t| now.duration_since(t).is_ok_and(|age| age > PARTIAL_AGE)) {
+) -> RetentionInfo {
+    let past_grace =
+        modified.is_some_and(|t| now.duration_since(t).is_ok_and(|age| age > PARTIAL_AGE));
+    let stale_partial = || RetentionInfo {
+        retention: if past_grace {
             Retention::StaleVersion
         } else {
             Retention::NeverEvict
-        }
+        },
+        other_version_recent: false,
     };
-    let retention = match top {
-        INPUTS | DIGESTS if split_partial(name).1 => stale_partial(modified),
-        PTX | CUDA if is_kernel_tmp(name) => stale_partial(modified),
+    let other_version = || RetentionInfo {
+        retention: if past_grace {
+            Retention::StaleVersion
+        } else {
+            Retention::NeverEvict
+        },
+        other_version_recent: !past_grace,
+    };
+    match top {
+        INPUTS | DIGESTS if split_partial(name).1 => stale_partial(),
+        PTX | CUDA if is_kernel_tmp(name) => stale_partial(),
         CODE => match code_cache::classify_entry(name, versions.code_build) {
-            Some(CodeEntry::Partial) => stale_partial(modified),
-            Some(CodeEntry::StaleBuild) => Retention::StaleVersion,
-            Some(CodeEntry::Current) => Retention::Lru,
-            None => Retention::NeverEvict,
+            Some(CodeEntry::Partial) => stale_partial(),
+            Some(CodeEntry::StaleBuild) => other_version(),
+            Some(CodeEntry::Current) => RetentionInfo {
+                retention: Retention::Lru,
+                other_version_recent: false,
+            },
+            None => RetentionInfo {
+                retention: Retention::NeverEvict,
+                other_version_recent: false,
+            },
         },
         RUNTIME | BUNDLED => {
             if name == versions.runtime_hash {
-                Retention::ActiveVersion
+                RetentionInfo {
+                    retention: Retention::ActiveVersion,
+                    other_version_recent: false,
+                }
             } else {
-                Retention::StaleVersion
+                other_version()
             }
         }
         TARGETS => {
             if name == versions.runtime_hash {
-                Retention::Lru
+                RetentionInfo {
+                    retention: Retention::Lru,
+                    other_version_recent: false,
+                }
             } else {
-                Retention::StaleVersion
+                other_version()
             }
         }
-        LEGACY_TARGET => Retention::StaleVersion,
-        _ => Retention::Lru,
-    };
-    (area, retention)
+        LEGACY_TARGET => other_version(),
+        MODELS if model_has_live_partial(path, now) => RetentionInfo {
+            retention: Retention::NeverEvict,
+            other_version_recent: false,
+        },
+        _ => RetentionInfo {
+            retention: Retention::Lru,
+            other_version_recent: false,
+        },
+    }
 }
 
 /// Whether `target_dir` (`<root>/target`) is provably, as a whole, the shared cargo target
@@ -931,6 +974,12 @@ pub fn is_legacy_target(root: &Path, target_dir: &Path) -> bool {
     ) {
         return false;
     }
+    is_cargo_host_target(target_dir)
+}
+
+/// Whether `target_dir` is provably a cargo target directory for warpspec's `tla-gpu-host`
+/// release build, with no foreign files, symlinks, special files or `.tla` modules at any depth
+fn is_cargo_host_target(target_dir: &Path) -> bool {
     if !std::fs::symlink_metadata(target_dir.join("CACHEDIR.TAG")).is_ok_and(|m| m.is_file()) {
         return false;
     }
@@ -954,6 +1003,34 @@ pub fn is_legacy_target(root: &Path, target_dir: &Path) -> bool {
         _ => false,
     });
     owned && host
+}
+
+/// Whether `target_dir` is provably a `cargo oxide build` target directory for warpspec's
+/// `tla-gpu-kernels` crate, with no foreign files, symlinks, special files or `.tla` modules
+fn is_oxide_target(target_dir: &Path) -> bool {
+    if !std::fs::symlink_metadata(target_dir.join("CACHEDIR.TAG")).is_ok_and(|m| m.is_file()) {
+        return false;
+    }
+    let mut kernels = false;
+    let owned = each_child(target_dir, |kind, name, path| match (kind, name) {
+        (FileKind::File, "CACHEDIR.TAG" | ".rustc_info.json") => true,
+        (FileKind::File, lock) if is_cargo_lock(lock) => true,
+        (FileKind::Dir, "tmp") => is_empty_dir(path),
+        (FileKind::Dir, "release") => is_oxide_profile(path, &mut kernels),
+        (FileKind::Dir, triple) if is_target_triple(triple) => {
+            let mut release = false;
+            each_child(path, |kind, name, path| match (kind, name) {
+                (FileKind::File, lock) if is_cargo_lock(lock) => true,
+                (FileKind::Dir, "release") => {
+                    release = true;
+                    is_oxide_profile(path, &mut kernels)
+                }
+                _ => false,
+            }) && release
+        }
+        _ => false,
+    });
+    owned && kernels
 }
 
 /// Calls `owned` on each child of `dir` with its non-following kind, name and path, and whether
@@ -993,20 +1070,91 @@ fn is_host_profile(release: &Path, host: &mut bool) -> bool {
         }
         (FileKind::Dir, ".fingerprint" | "build" | "incremental") => {
             each_child(path, |kind, name, path| {
-                if kind == FileKind::Dir
-                    && name.starts_with("tla-gpu-host-")
-                    && name != "tla-gpu-host-"
-                {
+                if kind == FileKind::Dir && is_host_crate_dir(name) {
                     *host = true;
                 }
                 kind == FileKind::Dir && is_crate_output(name) && holds_no_module(path)
             })
         }
         (FileKind::Dir, "deps" | "examples") => each_child(path, |kind, name, _| {
+            if kind == FileKind::File && is_host_dep_artifact(name) {
+                *host = true;
+            }
             kind == FileKind::File && is_crate_artifact(name)
         }),
         _ => false,
     })
+}
+
+/// A release profile directory of a `tla-gpu-kernels` `cargo oxide` build
+fn is_oxide_profile(release: &Path, kernels: &mut bool) -> bool {
+    each_child(release, |kind, name, path| match (kind, name) {
+        (FileKind::File, lock) if is_cargo_lock(lock) => true,
+        (FileKind::File, artifact) if is_oxide_artifact(artifact) => {
+            *kernels = true;
+            true
+        }
+        (FileKind::Dir, ".fingerprint" | "build" | "incremental") => {
+            each_child(path, |kind, name, path| {
+                if kind == FileKind::Dir && is_oxide_crate_dir(name) {
+                    *kernels = true;
+                }
+                kind == FileKind::Dir && is_crate_output(name) && holds_no_module(path)
+            })
+        }
+        (FileKind::Dir, "deps" | "examples") => each_child(path, |kind, name, _| {
+            if kind == FileKind::File && is_oxide_dep_artifact(name) {
+                *kernels = true;
+            }
+            kind == FileKind::File && is_oxide_crate_artifact(name)
+        }),
+        _ => false,
+    })
+}
+
+fn is_host_crate_dir(name: &str) -> bool {
+    name == "tla-gpu-host"
+        || (name.starts_with("tla-gpu-host-") && name != "tla-gpu-host-")
+        || (name.starts_with("tla_gpu_host-") && name != "tla_gpu_host-")
+}
+
+fn is_host_dep_artifact(name: &str) -> bool {
+    name.starts_with("libtla_gpu_host")
+        || name.starts_with("tla_gpu_host")
+        || name.starts_with("tla-gpu-host")
+}
+
+fn is_oxide_crate_dir(name: &str) -> bool {
+    name == "tla-gpu-kernels"
+        || (name.starts_with("tla-gpu-kernels-") && name != "tla-gpu-kernels-")
+        || (name.starts_with("tla_gpu_kernels-") && name != "tla_gpu_kernels-")
+}
+
+fn is_oxide_dep_artifact(name: &str) -> bool {
+    name.starts_with("libtla_gpu_kernels")
+        || name.starts_with("tla_gpu_kernels")
+        || name.starts_with("tla-gpu-kernels")
+}
+
+/// The release artifacts cargo uplifts for `tla-gpu-kernels` under `cargo oxide build`
+fn is_oxide_artifact(name: &str) -> bool {
+    matches!(
+        name,
+        "libtla_gpu_kernels.rlib"
+            | "libtla_gpu_kernels.d"
+            | "libtla_gpu_kernels.a"
+            | "tla_gpu_kernels.ptx"
+            | "tla_gpu_kernels.bc"
+            | "tla_gpu_kernels.ll"
+            | "tla-gpu-kernels.d"
+    )
+}
+
+fn is_oxide_crate_artifact(name: &str) -> bool {
+    is_crate_artifact(name)
+        || name
+            .split_once('.')
+            .is_some_and(|(stem, ext)| is_crate_output(stem) && matches!(ext, "bc" | "ll" | "ptx"))
 }
 
 /// The release artifacts cargo uplifts for `tla-gpu-host`: its binary, library and dep-info
@@ -1078,6 +1226,362 @@ fn holds_no_module(dir: &Path) -> bool {
 /// Whether `dir` is a real directory with nothing in it
 fn is_empty_dir(dir: &Path) -> bool {
     std::fs::read_dir(dir).is_ok_and(|mut entries| entries.next().is_none())
+}
+
+/// Reads `.complete` directly under `dir` (never following a symlink) and checks that it equals
+/// `expected_hash`
+fn has_complete_marker(dir: &Path, expected_hash: &str) -> bool {
+    let Ok(mut file) = warpspec_cachefile::open_regular_under(dir, Path::new(".complete")) else {
+        return false;
+    };
+    let Ok(meta) = file.metadata() else {
+        return false;
+    };
+    if meta.len() > 64 {
+        return false;
+    }
+    let mut text = String::new();
+    file.read_to_string(&mut text).is_ok() && text.trim() == expected_hash
+}
+
+/// Whether `dir` holds only real directories and `.rs` regular files
+fn only_rs_files(dir: &Path) -> bool {
+    each_child(dir, |kind, name, path| match kind {
+        FileKind::Dir => only_rs_files(path),
+        FileKind::File => name.ends_with(".rs"),
+        FileKind::Special => false,
+    })
+}
+
+/// Whether `dir` is `gen/` holding only `modules/` with warpspec's known bundled `.tla` modules
+fn is_bundled_gen_dir(dir: &Path, require_module: bool) -> bool {
+    let mut has_module = false;
+    let ok = each_child(dir, |kind, name, path| {
+        kind == FileKind::Dir
+            && name == "modules"
+            && each_child(path, |kind, name, _| {
+                if kind == FileKind::File && crate::runtime::is_bundled_module(name) {
+                    has_module = true;
+                    true
+                } else {
+                    false
+                }
+            })
+    });
+    ok && (!require_module || has_module)
+}
+
+/// Whether `dir` is provably a `runtime/<hash>/` embedded source tree warpspec wrote
+fn is_runtime_tree(hash: &str, dir: &Path) -> bool {
+    if !has_complete_marker(dir, hash) {
+        return false;
+    }
+    let mut has_host_manifest = false;
+    let owned = each_child(dir, |kind, name, path| match (kind, name) {
+        (FileKind::File, ".complete") => true,
+        (FileKind::Dir, "host") => each_child(path, |kind, name, path| match (kind, name) {
+            (FileKind::File, "Cargo.toml") => {
+                has_host_manifest = true;
+                true
+            }
+            (FileKind::File, "Cargo.lock") => true,
+            (FileKind::Dir, "src") => only_rs_files(path),
+            _ => false,
+        }),
+        (FileKind::Dir, "intern") => each_child(path, |kind, name, path| match (kind, name) {
+            (FileKind::File, "Cargo.toml") => true,
+            (FileKind::Dir, "benches" | "src") => only_rs_files(path),
+            _ => false,
+        }),
+        (FileKind::Dir, "model") => only_rs_files(path),
+        (FileKind::Dir, "gen") => is_bundled_gen_dir(path, false),
+        _ => false,
+    });
+    owned && has_host_manifest
+}
+
+/// Whether `dir` is provably a `bundled/<hash>/` module tree warpspec wrote
+fn is_bundled_tree(hash: &str, dir: &Path) -> bool {
+    if !has_complete_marker(dir, hash) {
+        return false;
+    }
+    let mut has_gen = false;
+    let owned = each_child(dir, |kind, name, path| match (kind, name) {
+        (FileKind::File, ".complete") => true,
+        (FileKind::Dir, "gen") => {
+            has_gen = true;
+            is_bundled_gen_dir(path, true)
+        }
+        _ => false,
+    });
+    owned && has_gen
+}
+
+/// Whether `dir` is provably a `models/<key>/` directory warpspec wrote, with no foreign files,
+/// symlinks, special files or `.tla` modules at any depth
+fn is_model_dir(dir: &Path) -> bool {
+    let mut has_any = false;
+    let owned = each_child(dir, |kind, name, path| match (kind, name) {
+        (
+            FileKind::File,
+            "model.rs" | "source.txt" | "models.rs" | "runner" | "runner.exe" | "runner.pdb",
+        ) => {
+            has_any = true;
+            true
+        }
+        (FileKind::File, f) if is_model_partial_file(f) || is_metal_archive_file(f) => {
+            has_any = true;
+            true
+        }
+        (FileKind::Dir, "zero") => {
+            has_any = true;
+            is_zero_dir(path)
+        }
+        (FileKind::Dir, "gpu-src") => {
+            has_any = true;
+            is_gpu_src_tree(path)
+        }
+        (FileKind::Dir, "ptx-out") => {
+            has_any = true;
+            each_child(path, |kind, name, _| {
+                kind == FileKind::File && name.ends_with(".ptx")
+            })
+        }
+        _ => false,
+    });
+    owned && has_any
+}
+
+fn is_model_partial_file(name: &str) -> bool {
+    let (base, is_partial) = split_partial(name);
+    is_partial
+        && matches!(
+            base,
+            "model" | "model.rs" | "source" | "source.txt" | "runner" | "runner.exe"
+        )
+}
+
+/// `<16 hex>-<24 hex>.metalarchive` or `<16 hex>-<24 hex>.metalarchive.partial-<pid>-<seq>`
+fn is_metal_archive_file(name: &str) -> bool {
+    let base = match name.split_once(".partial-") {
+        Some((b, tail)) => match tail.split_once('-') {
+            Some((pid, seq)) if is_digits(pid) && is_digits(seq) => b,
+            _ => return false,
+        },
+        None => name,
+    };
+    base.strip_suffix(".metalarchive")
+        .and_then(|s| s.split_once('-'))
+        .is_some_and(|(env, prog)| is_hex(env, 16) && is_hex(prog, 24))
+}
+
+fn is_zero_dir(dir: &Path) -> bool {
+    each_child(dir, |kind, name, path| {
+        kind == FileKind::Dir
+            && !name.is_empty()
+            && name.len() <= 64
+            && name
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+            && each_child(path, |kind, name, _| {
+                kind == FileKind::File && is_zero_file(name)
+            })
+    })
+}
+
+fn is_zero_file(name: &str) -> bool {
+    let (base, is_partial) = split_partial(name);
+    if is_partial {
+        return matches!(base, "model" | "model.lir" | "model.json" | "model.c");
+    }
+    matches!(
+        name,
+        "model.lir"
+            | "model.json"
+            | "model.c"
+            | "model.so"
+            | "model.dylib"
+            | "model.dll"
+            | "model.lib"
+            | "model.exp"
+            | "model.pdb"
+            | "model.o"
+            | "model.obj"
+    )
+}
+
+/// `models/<key>/gpu-src/` written by `gpu_build::tree`
+fn is_gpu_src_tree(dir: &Path) -> bool {
+    each_child(dir, |kind, name, path| match (kind, name) {
+        (FileKind::Dir, "host") => each_child(path, |kind, name, path| match (kind, name) {
+            (FileKind::File, "Cargo.toml" | "Cargo.lock") => true,
+            (FileKind::Dir, "src") => only_rs_files(path),
+            _ => false,
+        }),
+        (FileKind::Dir, "intern") => each_child(path, |kind, name, path| match (kind, name) {
+            (FileKind::File, "Cargo.toml") => true,
+            (FileKind::Dir, "benches" | "src") => only_rs_files(path),
+            _ => false,
+        }),
+        (FileKind::Dir, "model") => only_rs_files(path),
+        (FileKind::Dir, "kernels") => each_child(path, |kind, name, path| match (kind, name) {
+            (FileKind::File, "Cargo.toml" | "Cargo.lock" | "rust-toolchain.toml") => true,
+            (FileKind::Dir, "src") => only_rs_files(path),
+            (FileKind::Dir, "ptx") => each_child(path, |kind, name, _| {
+                kind == FileKind::File && name.ends_with(".ptx")
+            }),
+            _ => false,
+        }),
+        (FileKind::Dir, "gen") => is_bundled_gen_dir(path, false),
+        _ => false,
+    })
+}
+
+/// Whether a verified `models/<key>/` directory holds an active partial file modified within
+/// [`PARTIAL_AGE`]
+fn model_has_live_partial(dir: &Path, now: SystemTime) -> bool {
+    let is_live = |p: &Path| {
+        std::fs::symlink_metadata(p)
+            .and_then(|m| m.modified())
+            .ok()
+            .is_none_or(|t| !now.duration_since(t).is_ok_and(|age| age > PARTIAL_AGE))
+    };
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return false;
+    };
+    for item in entries.flatten() {
+        let name = item.file_name().to_string_lossy().into_owned();
+        if (is_model_partial_file(&name)
+            || (is_metal_archive_file(&name) && name.contains(".partial-")))
+            && is_live(&item.path())
+        {
+            return true;
+        }
+        if name == "zero"
+            && let Ok(lowers) = std::fs::read_dir(item.path())
+        {
+            for lower in lowers.flatten() {
+                if let Ok(files) = std::fs::read_dir(lower.path()) {
+                    for f in files.flatten() {
+                        let fname = f.file_name().to_string_lossy().into_owned();
+                        if split_partial(&fname).1 && is_live(&f.path()) {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Whether `name` is an `inputs/` cache file (`<64-hex>.json`, or its partial write)
+fn is_inputs_file(name: &str) -> bool {
+    let (base, is_partial) = split_partial(name);
+    if is_partial {
+        is_hex(base, 64) || base.strip_suffix(".json").is_some_and(|k| is_hex(k, 64))
+    } else {
+        name.strip_suffix(".json").is_some_and(|k| is_hex(k, 64))
+    }
+}
+
+/// Whether `dir` is a `tmp/<scratch>` tree with no symlinks, special files or foreign `.tla`
+/// modules (bundled modules staged under `gen/modules/` are allowed)
+fn is_scratch_tree(dir: &Path) -> bool {
+    scratch_tree_ok(dir, None, None)
+}
+
+fn scratch_tree_ok(dir: &Path, parent_name: Option<&str>, grandparent_name: Option<&str>) -> bool {
+    each_child(dir, |kind, name, path| match kind {
+        FileKind::Dir => scratch_tree_ok(path, Some(name), parent_name),
+        FileKind::File => {
+            let is_tla = name
+                .rsplit_once('.')
+                .is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("tla"));
+            !is_tla
+                || (parent_name == Some("modules")
+                    && grandparent_name == Some("gen")
+                    && crate::runtime::is_bundled_module(name))
+        }
+        FileKind::Special => false,
+    })
+}
+
+/// Whether `dir` is an `nvrtc/<install>` tree with no `.tla` modules, no special files, and no
+/// symlinks pointing outside `dir` (NVIDIA's Linux archives contain internal relative SONAME
+/// symlinks such as `libnvrtc.so -> libnvrtc.so.12`)
+fn is_nvrtc_tree(dir: &Path) -> bool {
+    nvrtc_tree_ok(dir, 0)
+}
+
+fn nvrtc_tree_ok(dir: &Path, depth: usize) -> bool {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return false;
+    };
+    for item in entries {
+        let Ok(item) = item else {
+            return false;
+        };
+        let Ok(ft) = item.file_type() else {
+            return false;
+        };
+        let name = item.file_name();
+        let Some(name) = name.to_str() else {
+            return false;
+        };
+        if ft.is_symlink() {
+            let Ok(target) = std::fs::read_link(item.path()) else {
+                return false;
+            };
+            if !relative_symlink_stays_within(&target, depth) {
+                return false;
+            }
+            continue;
+        }
+        if ft.is_dir() {
+            if !nvrtc_tree_ok(&item.path(), depth + 1) {
+                return false;
+            }
+            continue;
+        }
+        if !ft.is_file() {
+            return false;
+        }
+        if name
+            .rsplit_once('.')
+            .is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("tla"))
+        {
+            return false;
+        }
+    }
+    true
+}
+
+fn relative_symlink_stays_within(target: &Path, depth: usize) -> bool {
+    if target.is_absolute() {
+        return false;
+    }
+    let mut level = depth as isize;
+    for comp in target.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                level -= 1;
+                if level < 0 {
+                    return false;
+                }
+            }
+            Component::Normal(_) => level += 1,
+            Component::Prefix(_) | Component::RootDir => return false,
+        }
+    }
+    true
+}
+
+fn is_spill_dir(name: &str) -> bool {
+    name.strip_prefix("warpspec-spill-")
+        .and_then(|r| r.split_once('-'))
+        .is_some_and(|(pid, nanos)| is_digits(pid) && is_digits(nanos))
 }
 
 fn is_target_triple(name: &str) -> bool {
@@ -1160,7 +1664,7 @@ fn is_nvrtc_dir(name: &str) -> bool {
 
 /// A `Cache::scratch` directory, `<tag>-<pid>-<nanos>-<seq>`, as are the C-compiler probe
 /// directories releases before the C backend was removed left
-fn is_scratch_dir(name: &str) -> bool {
+pub(crate) fn is_scratch_dir(name: &str) -> bool {
     let mut parts = name.rsplitn(4, '-');
     let numbers = (&mut parts).take(3).all(is_digits);
     numbers
@@ -1172,27 +1676,87 @@ fn is_scratch_dir(name: &str) -> bool {
         })
 }
 
+fn is_runtime_lock_name(name: &str) -> bool {
+    name.strip_prefix(RUNTIME_LOCK_PREFIX)
+        .and_then(|n| n.strip_suffix(LOCK_SUFFIX))
+        .is_some_and(|h| is_hex(h, 16))
+}
+
+/// Tries to acquire exclusive non-blocking locks on every existing legacy lock file
+/// (`build.lock`, `runtime-<hash>.lock`, `code/write.lock`) that older `warpspec` versions
+/// without `cache.lock` coordinate through. Returns `Ok(None)` if any lock is held right now,
+/// or `Ok(Some(locks))` holding them until dropped
+pub(crate) fn try_acquire_legacy_locks(root: &Path) -> std::io::Result<Option<Vec<File>>> {
+    let mut rels: Vec<PathBuf> = vec![
+        PathBuf::from(BUILD_LOCK),
+        Path::new(CODE).join(code_cache::LOCK),
+    ];
+    if let Ok(entries) = std::fs::read_dir(root) {
+        for item in entries.flatten() {
+            if let Ok(ft) = item.file_type()
+                && FileKind::of(ft) == FileKind::File
+                && let Some(name) = item.file_name().to_str()
+                && is_runtime_lock_name(name)
+            {
+                rels.push(PathBuf::from(name));
+            }
+        }
+    }
+    let mut held = Vec::new();
+    for rel in rels {
+        let file = match warpspec_cachefile::open_existing_lock_under(root, &rel) {
+            Ok(Some(f)) => f,
+            Ok(None) => continue,
+            // a symlink or non-regular file standing in for a lock is foreign, not a lock
+            Err(e) if e.kind() == std::io::ErrorKind::InvalidInput => continue,
+            Err(e) => return Err(e),
+        };
+        match file.try_lock() {
+            Ok(()) => held.push(file),
+            Err(std::fs::TryLockError::WouldBlock) => return Ok(None),
+            Err(std::fs::TryLockError::Error(e)) => return Err(e),
+        }
+    }
+    Ok(Some(held))
+}
+
 /// Who may delete from the cache now
 pub enum Maintenance {
     /// No process is using the cache, and none can start until this is dropped
-    Held(File),
-    /// A process holds the cache's in-use lock, so nothing may be deleted
+    Held(Vec<File>),
+    /// A process holds the cache's in-use lock or a legacy build/runtime/code lock, so nothing
+    /// may be deleted
     Busy,
 }
 
-/// Takes the cache's in-use lock exclusively without waiting, for deleting from the cache at
-/// `root`, which exists
+/// Takes the cache's in-use lock and any existing legacy locks (`build.lock`, `runtime-*.lock`,
+/// `code/write.lock`) exclusively without waiting, for deleting from the cache at `root`, which
+/// exists
 pub fn maintenance(root: &Path) -> std::io::Result<Maintenance> {
+    let path = root.join(IN_USE_LOCK);
+    if let Ok(meta) = std::fs::symlink_metadata(&path)
+        && !meta.is_file()
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("{} is not a regular file", path.display()),
+        ));
+    }
     let file = File::options()
         .create(true)
         .truncate(false)
         .write(true)
-        .open(root.join(IN_USE_LOCK))?;
+        .open(&path)?;
     match file.try_lock() {
-        Ok(()) => Ok(Maintenance::Held(file)),
-        Err(std::fs::TryLockError::WouldBlock) => Ok(Maintenance::Busy),
-        Err(std::fs::TryLockError::Error(e)) => Err(e),
+        Ok(()) => {}
+        Err(std::fs::TryLockError::WouldBlock) => return Ok(Maintenance::Busy),
+        Err(std::fs::TryLockError::Error(e)) => return Err(e),
     }
+    let Some(mut locks) = try_acquire_legacy_locks(root)? else {
+        return Ok(Maintenance::Busy);
+    };
+    locks.push(file);
+    Ok(Maintenance::Held(locks))
 }
 
 /// `~/.cache/warpspec`

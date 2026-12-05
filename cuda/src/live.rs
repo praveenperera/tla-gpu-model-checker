@@ -23,7 +23,6 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fmt;
-use std::path::Path;
 use std::time::Instant;
 
 use sha2::{Digest, Sha256};
@@ -41,6 +40,7 @@ use crate::compile::{CompileError, read_cached_with_prefix, write_cached};
 use crate::driver::{self, Buffer, Driver, DriverError, Function, Image};
 use crate::search::{ERR_DEADLOCK, ERR_ENCODING, ERR_INVARIANT, ERR_TABLE_FULL, Totals, inv_code};
 use crate::{Model, Stop};
+use warpspec_cachefile::CacheDir;
 
 const FULL: u64 = ERR_TABLE_FULL | ERR_STATES_FULL | ERR_EDGES_FULL;
 /// No cell, as `P_FOUND` and `P_START` hold it
@@ -168,7 +168,7 @@ pub fn compile_direct_live(
     model: &Model,
     rs: &str,
     arch: &str,
-    cache: Option<&Path>,
+    cache: Option<&CacheDir>,
 ) -> Result<LiveKernels, CompileError> {
     let start = Instant::now();
     let target = crate::compile::target(arch)?;

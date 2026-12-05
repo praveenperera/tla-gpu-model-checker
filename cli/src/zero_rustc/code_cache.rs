@@ -18,6 +18,7 @@ use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 use sha2::{Digest, Sha256};
+use warpspec_cachefile::CacheDir;
 use warpspec_cranelift::wscode::{Artifact, FORMAT};
 
 use crate::cache::{self, Cache, CacheLimit, CachePolicy, FileKind, PARTIAL_AGE};
@@ -40,7 +41,7 @@ const MAX_FILE: u64 = 256 << 20;
 /// The `code/` directory of a cache and the budget it keeps to
 #[derive(Clone, Debug)]
 pub struct CodeCache {
-    dir: PathBuf,
+    dir: CacheDir,
     /// `WARPSPEC_CODE_CACHE_MAX`, None when unset
     budget: Option<CacheLimit>,
     /// The session of the check that uses it, which keeps what it reads and trims the cache
@@ -123,7 +124,7 @@ impl CodeCache {
     /// the environment sets; its check's session owns the cache and trims it
     pub fn new(root: &Path) -> Result<Self, String> {
         Ok(Self {
-            dir: root.join(cache::CODE),
+            dir: CacheDir::under(root, cache::CODE),
             budget: CachePolicy::resolve_code()?,
             session: None,
         })
@@ -132,14 +133,14 @@ impl CodeCache {
     /// The code cache of `session`, which keeps what it reads and trims after it writes
     pub(crate) fn of_session(session: Cache) -> Self {
         Self {
-            dir: session.root.join(cache::CODE),
+            dir: CacheDir::under(&session.root, cache::CODE),
             budget: session.policy().code,
             session: Some(session),
         }
     }
 
     fn path(&self, key: &Key) -> PathBuf {
-        self.dir.join(key.file_name())
+        self.dir.path().join(key.file_name())
     }
 
     fn is_disabled(&self) -> bool {
@@ -162,8 +163,8 @@ impl CodeCache {
         if self.is_disabled() {
             return None;
         }
-        let path = self.path(key);
-        let file = warpspec_cachefile::open_regular(&path).ok()?;
+        let name = key.file_name();
+        let file = self.dir.open_regular(&name).ok()?;
         let meta = file.metadata().ok()?;
         let limit = self.file_limit();
         // one past the limit, so a file that grew since its metadata was read is caught too
@@ -174,18 +175,18 @@ impl CodeCache {
             // SAFETY: a file named for this key was written by `put` in a warpspec of this
             // build, as `<build>` names CODE_BUILD, the format and the CPU target: the cache
             // directory is the user's own, as trusted as the executable reading it
-            false => unsafe { Artifact::decode(&bytes, key.file_name().as_bytes()) },
+            false => unsafe { Artifact::decode(&bytes, name.as_bytes()) },
         };
         match decoded {
             Ok(a) => {
                 warpspec_cachefile::touch_if_stale(&file);
                 if let Some(session) = &self.session {
-                    session.protect(&path);
+                    session.protect(&self.path(key));
                 }
                 Some(a)
             }
             Err(_) => {
-                let _ = std::fs::remove_file(&path);
+                let _ = self.dir.remove_regular(&name);
                 None
             }
         }
@@ -203,14 +204,20 @@ impl CodeCache {
         if bytes.len() as u64 > self.file_limit() {
             return Ok(Tidied::default());
         }
-        std::fs::create_dir_all(&self.dir)
-            .map_err(|e| format!("create {}: {e}", self.dir.display()))?;
+        let dir_path = self.dir.path();
+        self.dir
+            .ensure_dir()
+            .map_err(|e| format!("create {}: {e}", dir_path.display()))?;
         let path = self.path(key);
-        let tmp = self
-            .dir
-            .join(format!("{name}.partial-{}", std::process::id()));
+        let tmp = dir_path.join(format!("{name}.partial-{}", std::process::id()));
         std::fs::write(&tmp, &bytes).map_err(|e| format!("write {}: {e}", tmp.display()))?;
-        let lock_path = self.dir.join(LOCK);
+        let lock_path = dir_path.join(LOCK);
+        if let Ok(meta) = std::fs::symlink_metadata(&lock_path)
+            && !meta.is_file()
+        {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(format!("lock {}: not a regular file", lock_path.display()));
+        }
         let lock = std::fs::File::options()
             .create(true)
             .truncate(false)
@@ -242,16 +249,19 @@ impl CodeCache {
     }
 
     /// Enforces an explicit `WARPSPEC_CODE_CACHE_MAX` sub-budget inside `code/`: removes other
-    /// builds' files and dead writers' partial files, then this build's least recently used
-    /// files until `code/` fits `code_max`, never removing `keep`
+    /// builds' files and dead writers' partial files once past [`PARTIAL_AGE`], then this build's
+    /// least recently used files until `code/` fits `code_max`, never removing `keep`
     fn tidy_code(&self, keep: &str, code_max: u64) -> Tidied {
         let mut out = Tidied::default();
-        let Ok(entries) = std::fs::read_dir(&self.dir) else {
+        if self.dir.verify_dir().is_err() {
+            return out;
+        }
+        let Ok(entries) = std::fs::read_dir(self.dir.path()) else {
             return out;
         };
         let build = build_tag().unwrap_or_default();
         let now = SystemTime::now();
-        let mut ours: Vec<(SystemTime, u64, PathBuf)> = Vec::new();
+        let mut ours: Vec<(SystemTime, u64, String)> = Vec::new();
         let mut total = 0u64;
         for e in entries.flatten() {
             let Ok(ft) = e.file_type() else {
@@ -269,32 +279,33 @@ impl CodeCache {
                 continue;
             };
             let modified = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+            let past_grace = now
+                .duration_since(modified)
+                .is_ok_and(|age| age > PARTIAL_AGE);
             let stale = match parsed {
-                Name::Code { build: b } => b != build,
-                Name::Partial => now
-                    .duration_since(modified)
-                    .is_ok_and(|age| age > PARTIAL_AGE),
+                Name::Code { build: b } => b != build && past_grace,
+                Name::Partial => past_grace,
             };
             if stale {
-                if std::fs::remove_file(e.path()).is_ok() {
+                if self.dir.remove_regular(&name).is_ok() {
                     out.stale = out.stale.saturating_add(1);
                     out.freed_bytes = out.freed_bytes.saturating_add(meta.len());
                 }
                 continue;
             }
-            if let Name::Code { .. } = parsed {
+            if let Name::Code { build: b } = parsed {
                 total = total.saturating_add(meta.len());
-                if name != keep {
-                    ours.push((modified, meta.len(), e.path()));
+                if b == build && name != keep {
+                    ours.push((modified, meta.len(), name));
                 }
             }
         }
         ours.sort();
-        for (_, len, path) in ours {
+        for (_, len, name) in ours {
             if total <= code_max {
                 break;
             }
-            if std::fs::remove_file(&path).is_ok() {
+            if self.dir.remove_regular(&name).is_ok() {
                 total = total.saturating_sub(len);
                 out.evicted = out.evicted.saturating_add(1);
                 out.freed_bytes = out.freed_bytes.saturating_add(len);

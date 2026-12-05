@@ -138,7 +138,8 @@ enum Status {
 /// A program's binary archive and the file it lives in
 struct Archive {
     raw: Retained<ProtocolObject<dyn MTLBinaryArchive>>,
-    path: PathBuf,
+    dir: warpspec_cachefile::CacheDir,
+    name: String,
     loaded: bool,
     hits: Cell<u32>,
     misses: Cell<u32>,
@@ -204,29 +205,36 @@ fn hex(parts: &[&[u8]]) -> String {
     h.finalize().iter().map(|b| format!("{b:02x}")).collect()
 }
 
+/// The archive filename for `source` on this machine
+fn archive_name(device: &ProtocolObject<dyn MTLDevice>, source: &str) -> String {
+    let prog = hex(&[source.as_bytes()]);
+    format!("{}-{}.{ARCHIVE_EXT}", environment_key(device), &prog[..24])
+}
+
 /// The archive file for `source` under `dir` on this machine
 pub fn archive_path(device: &ProtocolObject<dyn MTLDevice>, dir: &Path, source: &str) -> PathBuf {
-    let prog = hex(&[source.as_bytes()]);
-    dir.join(format!(
-        "{}-{}.{ARCHIVE_EXT}",
-        environment_key(device),
-        &prog[..24]
-    ))
+    dir.join(archive_name(device, source))
 }
 
 impl Archive {
     /// The archive for `source` in `dir`: the one an earlier run wrote, else an empty one,
     /// or None when Metal cannot make even that
-    fn open(device: &ProtocolObject<dyn MTLDevice>, dir: &Path, source: &str) -> Option<Self> {
-        let path = archive_path(device, dir, source);
+    fn open(
+        device: &ProtocolObject<dyn MTLDevice>,
+        dir: &warpspec_cachefile::CacheDir,
+        source: &str,
+    ) -> Option<Self> {
+        let name = archive_name(device, source);
+        let path = dir.path().join(&name);
         let load = |url: Option<&NSURL>| {
             let d = MTLBinaryArchiveDescriptor::new();
             d.setUrl(url);
             device.newBinaryArchiveWithDescriptor_error(&d).ok()
         };
-        // only a regular file in a real directory is loaded, and its time refreshed through the
-        // same handle, so a symlink in the cache never leads a hit to a file outside it
-        let owned = warpspec_cachefile::open_regular(&path).ok();
+        // only a regular file reachable through real directories under the cache root is loaded,
+        // and its time refreshed through the same handle, so a symlink anywhere below the cache
+        // root never leads a hit to read, touch or delete a file outside it
+        let owned = dir.open_regular(&name).ok();
         let found = owned.as_ref().and_then(|_| {
             load(Some(&NSURL::fileURLWithPath(&NSString::from_str(
                 &path.to_string_lossy(),
@@ -235,15 +243,17 @@ impl Archive {
         let loaded = found.is_some();
         if let Some(file) = owned.as_ref().filter(|_| loaded) {
             warpspec_cachefile::touch_if_stale(file);
-        } else {
-            // a file Metal refuses, truncated or from another driver the key missed, goes now, so
-            // any file there when this archive is written is another run's good one
-            let _ = std::fs::remove_file(&path);
+        } else if owned.is_some() {
+            // a regular cache file Metal refuses, truncated or from another driver the key
+            // missed, goes now through the root-anchored path, so any file there when this
+            // archive is written is another run's good one
+            let _ = dir.remove_regular(&name);
         }
         let raw = found.or_else(|| load(None))?;
         Some(Archive {
             raw,
-            path,
+            dir: dir.clone(),
+            name,
             loaded,
             hits: Cell::new(0),
             misses: Cell::new(0),
@@ -255,20 +265,18 @@ impl Archive {
     /// of one. A larger file another run wrote in the meantime holds more pipelines than
     /// this one adds, and is kept
     fn save(&self) {
-        let Some(dir) = self.path.parent() else {
+        if self.dir.ensure_dir().is_err() {
             self.status.set(Status::ReadOnly);
             return;
-        };
+        }
+        let path = self.dir.path().join(&self.name);
         let n = WRITES.fetch_add(1, Ordering::Relaxed);
-        let tmp = self
-            .path
-            .with_extension(format!("{ARCHIVE_EXT}.partial-{}-{n}", std::process::id()));
+        let tmp = path.with_extension(format!("{ARCHIVE_EXT}.partial-{}-{n}", std::process::id()));
         let url = NSURL::fileURLWithPath(&NSString::from_str(&tmp.to_string_lossy()));
-        let written =
-            std::fs::create_dir_all(dir).is_ok() && self.raw.serializeToURL_error(&url).is_ok();
-        let size = |p: &Path| std::fs::metadata(p).map(|m| m.len()).ok();
-        let fuller = written && size(&self.path) > size(&tmp);
-        let wrote = written && !fuller && std::fs::rename(&tmp, &self.path).is_ok();
+        let written = self.raw.serializeToURL_error(&url).is_ok();
+        let size = |p: &Path| std::fs::symlink_metadata(p).map(|m| m.len()).ok();
+        let fuller = written && size(&path) > size(&tmp);
+        let wrote = written && !fuller && std::fs::rename(&tmp, &path).is_ok();
         if wrote {
             SAVED_WRITES.fetch_add(1, Ordering::Release);
         }
@@ -406,7 +414,11 @@ impl Gpu {
     }
 
     /// `compile`, with the pipelines kept in a binary archive under `cache` when one is given
-    pub fn compile_cached(&self, source: &str, cache: Option<&Path>) -> Result<Library> {
+    pub fn compile_cached(
+        &self,
+        source: &str,
+        cache: Option<&warpspec_cachefile::CacheDir>,
+    ) -> Result<Library> {
         let start = Instant::now();
         let opts = MTLCompileOptions::new();
         opts.setLanguageVersion(MTLLanguageVersion::Version3_2);
@@ -677,7 +689,9 @@ mod tests {
         let gpu = Gpu::new().expect("a Metal device");
         let dir = std::env::temp_dir().join(format!("ws-archive-off-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        let lib = gpu.compile_cached(SOURCE, Some(&dir)).expect("compiles");
+        let lib = gpu
+            .compile_cached(SOURCE, Some(&warpspec_cachefile::CacheDir::root(&dir)))
+            .expect("compiles");
         gpu.kernel(&lib, "one").expect("the first pipeline");
         let archive = lib.archive.as_ref().expect("an archive");
         assert_eq!(archive.status.get(), Status::Unsaved);

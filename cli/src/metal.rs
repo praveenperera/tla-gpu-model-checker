@@ -1028,7 +1028,7 @@ pub fn stage(
     opts: &CheckOptions,
     msl: &Path,
     rs: &Path,
-    pipelines: Option<std::path::PathBuf>,
+    pipelines: Option<warpspec_cachefile::CacheDir>,
     report: &mut Draft,
     backend: Backend,
     cache: &crate::cache::Cache,
@@ -1038,7 +1038,7 @@ pub fn stage(
     }
     // the archive's model directory is used like a CPU model's, so this session's trim keeps it
     if let Some(dir) = &pipelines {
-        cache.protect(dir);
+        cache.protect(&dir.path());
     }
     let _archive_guard = pipelines.is_some().then(|| ArchiveWriteGuard {
         cache,

@@ -9,11 +9,11 @@
 
 use std::fmt;
 use std::io::Read;
-use std::path::Path;
 use std::time::Instant;
 
 use sha2::{Digest, Sha256};
 
+use warpspec_cachefile::CacheDir;
 use warpspec_lir::gpu::{Blocker, Kind, SubjectKind};
 use warpspec_ptx::Target;
 
@@ -187,7 +187,7 @@ pub fn compile(
     nvrtc: &Nvrtc,
     model: &Model,
     arch: &str,
-    cache: Option<&Path>,
+    cache: Option<&CacheDir>,
 ) -> Result<Kernels, CompileError> {
     compile_program(nvrtc, model, Program::Search, arch, cache)
 }
@@ -198,7 +198,7 @@ pub fn compile_program(
     model: &Model,
     program: Program,
     arch: &str,
-    cache: Option<&Path>,
+    cache: Option<&CacheDir>,
 ) -> Result<Kernels, CompileError> {
     fits_nvrtc(model, NVRTC_INT_BITS)?;
     let start = Instant::now();
@@ -278,7 +278,7 @@ pub fn compile_direct(
     model: &Model,
     rs: &str,
     arch: &str,
-    cache: Option<&Path>,
+    cache: Option<&CacheDir>,
 ) -> Result<Kernels, CompileError> {
     compile_direct_program(model, rs, Program::Search, arch, cache)
 }
@@ -297,7 +297,7 @@ pub fn compile_direct_program(
     rs: &str,
     program: Program,
     arch: &str,
-    cache: Option<&Path>,
+    cache: Option<&CacheDir>,
 ) -> Result<Kernels, CompileError> {
     let start = Instant::now();
     let target = target(arch)?;
@@ -398,29 +398,33 @@ type Cached = (Option<Vec<u8>>, Option<String>);
 /// with no `.version` directive, as a full disk or another tool may leave, reads as absent,
 /// so the caller compiles again and renames a whole file over it. Valid hits refresh stale
 /// modification times at most once per hour so LRU pruning keeps recently used kernels
-pub(crate) fn read_cached(dir: &Path, key: &str) -> Option<Cached> {
+pub(crate) fn read_cached(dir: &CacheDir, key: &str) -> Option<Cached> {
     read_cached_with_prefix(dir, key, None)
 }
 
 /// Like [`read_cached`], requiring any cached PTX to start with `ptx_prefix` when given before
 /// accepting it or refreshing its modification time
 pub(crate) fn read_cached_with_prefix(
-    dir: &Path,
+    dir: &CacheDir,
     key: &str,
     ptx_prefix: Option<&str>,
 ) -> Option<Cached> {
-    let cubin = read_valid_bytes(&dir.join(format!("{key}.cubin")), |c| !c.is_empty());
-    let ptx = read_valid_string(&dir.join(format!("{key}.ptx")), |p| {
+    let cubin = read_valid_bytes(dir, &format!("{key}.cubin"), |c| !c.is_empty());
+    let ptx = read_valid_string(dir, &format!("{key}.ptx"), |p| {
         ptx_prefix.is_none_or(|prefix| p.starts_with(prefix))
             && p.lines().any(|l| l.trim_start().starts_with(".version"))
     });
     (cubin.is_some() || ptx.is_some()).then_some((cubin, ptx))
 }
 
-/// The cached file at `path` when it is a regular file of the cache and `valid`, read and
-/// refreshed through one handle that never follows a symlink out of the cache
-fn read_valid_bytes(path: &Path, valid: impl FnOnce(&[u8]) -> bool) -> Option<Vec<u8>> {
-    let mut file = warpspec_cachefile::open_regular(path).ok()?;
+/// The cached file `name` under `dir` when it is a regular file of the cache and `valid`, read
+/// and refreshed through one handle that never follows a symlink out of the cache
+fn read_valid_bytes(
+    dir: &CacheDir,
+    name: &str,
+    valid: impl FnOnce(&[u8]) -> bool,
+) -> Option<Vec<u8>> {
+    let mut file = dir.open_regular(name).ok()?;
     let mut bytes = Vec::new();
     file.read_to_end(&mut bytes).ok()?;
     if !valid(&bytes) {
@@ -431,8 +435,12 @@ fn read_valid_bytes(path: &Path, valid: impl FnOnce(&[u8]) -> bool) -> Option<Ve
 }
 
 /// Like [`read_valid_bytes`], for a text file
-fn read_valid_string(path: &Path, valid: impl FnOnce(&str) -> bool) -> Option<String> {
-    let mut file = warpspec_cachefile::open_regular(path).ok()?;
+fn read_valid_string(
+    dir: &CacheDir,
+    name: &str,
+    valid: impl FnOnce(&str) -> bool,
+) -> Option<String> {
+    let mut file = dir.open_regular(name).ok()?;
     let mut text = String::new();
     file.read_to_string(&mut text).ok()?;
     if !valid(&text) {
@@ -445,16 +453,17 @@ fn read_valid_string(path: &Path, valid: impl FnOnce(&str) -> bool) -> Option<St
 /// Stores what NVRTC made under `key`; each file goes in under a temporary name and is
 /// renamed into place, so a concurrent check never reads half a file
 pub(crate) fn write_cached(
-    dir: &Path,
+    dir: &CacheDir,
     key: &str,
     cubin: Option<&[u8]>,
     ptx: Option<&str>,
 ) -> std::io::Result<()> {
-    std::fs::create_dir_all(dir)?;
+    dir.ensure_dir()?;
+    let path = dir.path();
     let put = |ext: &str, bytes: &[u8]| -> std::io::Result<()> {
-        let tmp = dir.join(format!("{key}.{ext}.{}.tmp", std::process::id()));
+        let tmp = path.join(format!("{key}.{ext}.{}.tmp", std::process::id()));
         std::fs::write(&tmp, bytes)?;
-        std::fs::rename(&tmp, dir.join(format!("{key}.{ext}")))
+        std::fs::rename(&tmp, path.join(format!("{key}.{ext}")))
     };
     if let Some(c) = cubin {
         put("cubin", c)?;
@@ -526,7 +535,8 @@ mod tests {
             cu: low.code,
         };
         let dir = tempfile::tempdir().expect("a temporary directory");
-        let at = Some(dir.path());
+        let cache = CacheDir::root(dir.path());
+        let at = Some(&cache);
         let search = compile_direct(&model, rs, "sm_89", at).expect("the search's PTX");
         let sim = compile_direct_program(&model, rs, Program::Simulate, "sm_89", at)
             .expect("the simulation's PTX");
@@ -563,17 +573,18 @@ mod tests {
     fn a_broken_ptx_cache_entry_is_written_again() {
         let (model, rs) = wide_model();
         let dir = tempfile::tempdir().expect("a temporary directory");
-        let first = compile_direct(&model, rs, "sm_89", Some(dir.path())).expect("PTX");
+        let cache = CacheDir::root(dir.path());
+        let first = compile_direct(&model, rs, "sm_89", Some(&cache)).expect("PTX");
         assert!(!first.cached);
         assert!(first.cache_written());
         let path = dir.path().join(format!("{}.ptx", first.key));
         let whole = std::fs::read_to_string(&path).expect("the cached PTX");
-        let again = compile_direct(&model, rs, "sm_89", Some(dir.path())).expect("PTX");
+        let again = compile_direct(&model, rs, "sm_89", Some(&cache)).expect("PTX");
         assert!(again.cached);
         assert!(!again.cache_written());
         for broken in ["", "// written by warpspec-ptx\n.target sm_89\n"] {
             std::fs::write(&path, broken).expect("break the entry");
-            let k = compile_direct(&model, rs, "sm_89", Some(dir.path())).expect("PTX");
+            let k = compile_direct(&model, rs, "sm_89", Some(&cache)).expect("PTX");
             assert!(!k.cached, "{broken:?} read as a cache hit");
             assert!(k.cache_written());
             assert_eq!(k.ptx.as_deref(), Some(whole.as_str()));
@@ -587,13 +598,14 @@ mod tests {
     fn ptx_cache_hits_refresh_stale_mtimes_hourly_and_report_actual_writes() {
         let (model, rs) = wide_model();
         let dir = tempfile::tempdir().expect("a temporary directory");
-        let first = compile_direct(&model, rs, "sm_89", Some(dir.path())).expect("PTX");
+        let cache = CacheDir::root(dir.path());
+        let first = compile_direct(&model, rs, "sm_89", Some(&cache)).expect("PTX");
         assert!(first.cache_written());
         let path = dir.path().join(format!("{}.ptx", first.key));
 
         // fresh hit: mtime unchanged
         let fresh_mtime = std::fs::metadata(&path).unwrap().modified().unwrap();
-        let warm_fresh = compile_direct(&model, rs, "sm_89", Some(dir.path())).expect("PTX");
+        let warm_fresh = compile_direct(&model, rs, "sm_89", Some(&cache)).expect("PTX");
         assert!(warm_fresh.cached() && !warm_fresh.cache_written());
         assert_eq!(
             std::fs::metadata(&path).unwrap().modified().unwrap(),
@@ -608,7 +620,7 @@ mod tests {
             .unwrap()
             .set_modified(old)
             .unwrap();
-        let warm_stale = compile_direct(&model, rs, "sm_89", Some(dir.path())).expect("PTX");
+        let warm_stale = compile_direct(&model, rs, "sm_89", Some(&cache)).expect("PTX");
         assert!(warm_stale.cached() && !warm_stale.cache_written());
         let after = std::fs::metadata(&path).unwrap().modified().unwrap();
         assert!(
@@ -620,7 +632,44 @@ mod tests {
         // but reports `cache_written() == false`
         let not_a_dir = dir.path().join("blocked");
         std::fs::write(&not_a_dir, b"x").unwrap();
-        let uncached = compile_direct(&model, rs, "sm_89", Some(&not_a_dir)).expect("PTX");
+        let blocked = CacheDir::under(dir.path(), "blocked");
+        let uncached = compile_direct(&model, rs, "sm_89", Some(&blocked)).expect("PTX");
         assert!(!uncached.cached() && !uncached.cache_written());
+    }
+
+    /// A symlinked `ptx/` (or intermediate ancestor) beneath the cache root is never followed for
+    /// reading, touching or writing cached PTX files
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_ptx_cache_dir_never_reads_touches_or_writes_outside() {
+        use std::os::unix::fs::symlink;
+
+        let (model, rs) = wide_model();
+        let t = tempfile::tempdir().expect("a temporary directory");
+        let external = t.path().join("external");
+        let ext_dir = CacheDir::root(&external);
+        let warm = compile_direct(&model, rs, "sm_89", Some(&ext_dir)).expect("PTX");
+        let ext_ptx = external.join(format!("{}.ptx", warm.key));
+        let old = SystemTime::now() - Duration::from_secs(7200);
+        File::options()
+            .write(true)
+            .open(&ext_ptx)
+            .unwrap()
+            .set_modified(old)
+            .unwrap();
+        let before = std::fs::metadata(&ext_ptx).unwrap().modified().unwrap();
+
+        let cache = t.path().join("cache");
+        std::fs::create_dir_all(&cache).unwrap();
+        symlink(&external, cache.join("ptx")).unwrap();
+        let anchored = CacheDir::under(&cache, "ptx");
+        let res = compile_direct(&model, rs, "sm_89", Some(&anchored)).expect("PTX");
+        assert!(!res.cached(), "followed symlinked ptx/ for a cache hit");
+        assert!(!res.cache_written(), "wrote through symlinked ptx/");
+        assert_eq!(
+            std::fs::metadata(&ext_ptx).unwrap().modified().unwrap(),
+            before,
+            "touched external PTX through symlinked ptx/"
+        );
     }
 }

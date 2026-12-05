@@ -112,6 +112,66 @@ fn set_age(path: &Path, ago: Duration) {
         .unwrap();
 }
 
+/// Plants a valid warpspec `targets/<hash>/` cargo build directory with mtime `ago`
+fn plant_host_target(cache: &Path, hash: &str, bin_bytes: u64, ago: Duration) -> PathBuf {
+    write_aged(
+        cache,
+        &format!("targets/{hash}/CACHEDIR.TAG"),
+        TAG.len(),
+        ago,
+    );
+    write_sparse_aged(
+        cache,
+        &format!("targets/{hash}/release/tla-gpu-host"),
+        bin_bytes,
+        ago,
+    )
+}
+
+/// Plants a valid warpspec `target-oxide/<arch>/` cargo build directory with mtime `ago`
+fn plant_oxide_target(cache: &Path, arch: &str, lib_bytes: usize, ago: Duration) -> PathBuf {
+    write_aged(
+        cache,
+        &format!("target-oxide/{arch}/CACHEDIR.TAG"),
+        TAG.len(),
+        ago,
+    );
+    write_aged(
+        cache,
+        &format!("target-oxide/{arch}/release/libtla_gpu_kernels.rlib"),
+        lib_bytes,
+        ago,
+    )
+}
+
+/// Plants a valid warpspec `runtime/<hash>/` source tree with mtime `ago`
+fn plant_runtime(cache: &Path, hash: &str, manifest_bytes: usize, ago: Duration) -> PathBuf {
+    let marker = cache.join(format!("runtime/{hash}/.complete"));
+    std::fs::create_dir_all(marker.parent().unwrap()).unwrap();
+    std::fs::write(&marker, hash).unwrap();
+    set_age(&marker, ago);
+    write_aged(
+        cache,
+        &format!("runtime/{hash}/host/Cargo.toml"),
+        manifest_bytes,
+        ago,
+    )
+}
+
+/// Plants a valid warpspec `bundled/<hash>/` module tree with mtime `ago`
+fn plant_bundled(cache: &Path, hash: &str, bags_bytes: usize, ago: Duration) -> PathBuf {
+    let marker = cache.join(format!("bundled/{hash}/.complete"));
+    std::fs::create_dir_all(marker.parent().unwrap()).unwrap();
+    std::fs::write(&marker, hash).unwrap();
+    set_age(&marker, ago);
+    write_aged(
+        cache,
+        &format!("bundled/{hash}/gen/modules/Bags.tla"),
+        bags_bytes,
+        ago,
+    )
+}
+
 #[test]
 fn default_128_mib_cap_evicts_excess_managed_entries_and_protects_nvrtc() {
     let t = tempfile::tempdir().unwrap();
@@ -160,19 +220,9 @@ fn write_time_eviction_covers_all_managed_areas_and_stale_versions_first() {
     let cache = t.path().join("cache");
 
     // stale versions and dead partials across managed areas
-    let stale_runtime = write_aged(
-        &cache,
-        "runtime/0000000000000000/host/Cargo.toml",
-        4096,
-        DAY,
-    );
-    let stale_bundled = write_aged(
-        &cache,
-        "bundled/0000000000000000/gen/modules/Bags.tla",
-        4096,
-        DAY,
-    );
-    let stale_target = write_aged(&cache, "targets/0000000000000000/release/host", 8192, DAY);
+    let stale_runtime = plant_runtime(&cache, "0000000000000000", 4096, DAY);
+    let stale_bundled = plant_bundled(&cache, "0000000000000000", 4096, DAY);
+    let stale_target = plant_host_target(&cache, "0000000000000000", 8192, DAY);
     let legacy_tag = write_aged(&cache, "target/CACHEDIR.TAG", 64, DAY);
     let legacy_bin = write_aged(&cache, "target/release/tla-gpu-host", 8192, DAY);
     let stale_code = write_aged(
@@ -241,12 +291,7 @@ fn write_time_eviction_covers_all_managed_areas_and_stale_versions_first() {
         8192,
         21 * DAY,
     );
-    let old_oxide = write_aged(
-        &cache,
-        "target-oxide/sm_120/release/lib.a",
-        16_384,
-        20 * DAY,
-    );
+    let old_oxide = plant_oxide_target(&cache, "sm_120", 16_384, 20 * DAY);
 
     // non-evicted entries must survive
     let nvrtc = write_aged(
@@ -440,7 +485,7 @@ fn warm_hit_never_evicts_even_when_cache_exceeds_cap() {
         200 << 20,
         20 * DAY,
     );
-    let stale_target = write_aged(&cache, "targets/0000000000000000/release/host", 8192, DAY);
+    let stale_target = plant_host_target(&cache, "0000000000000000", 8192, DAY);
     let stale_ptx = write_aged(&cache, "ptx/88888888888888888888.ptx", 4096, DAY);
     let stale_code = write_aged(
         &cache,
@@ -479,20 +524,10 @@ fn a_cache_lock_holder_of_any_version_defers_the_trim() {
     let t = tempfile::tempdir().unwrap();
     let cache = t.path().join("cache");
 
-    let stale_target = write_aged(&cache, "targets/0000000000000000/release/host", 8192, DAY);
-    let oxide_target = write_aged(&cache, "target-oxide/sm_120/release/lib.a", 8192, DAY);
-    let stale_runtime = write_aged(
-        &cache,
-        "runtime/0000000000000000/host/Cargo.toml",
-        4096,
-        DAY,
-    );
-    let stale_bundled = write_aged(
-        &cache,
-        "bundled/0000000000000000/gen/modules/Bags.tla",
-        4096,
-        DAY,
-    );
+    let stale_target = plant_host_target(&cache, "0000000000000000", 8192, DAY);
+    let oxide_target = plant_oxide_target(&cache, "sm_120", 8192, DAY);
+    let stale_runtime = plant_runtime(&cache, "0000000000000000", 4096, DAY);
+    let stale_bundled = plant_bundled(&cache, "0000000000000000", 4096, DAY);
     let read_model = write_aged(
         &cache,
         "models/aaaaaaaaaaaaaaaaaaaa/model.rs",
@@ -676,10 +711,10 @@ fn cache_prune_uses_configured_cap_and_covers_all_managed_areas() {
         .collect();
     assert_eq!(active_bundled.len(), 1, "{active_bundled:?}");
 
-    let stale_bundled = write_aged(&cache, "bundled/0000000000000000/Bags.tla", 4096, DAY);
-    let stale_runtime = write_aged(&cache, "runtime/0000000000000000/Cargo.toml", 4096, DAY);
-    let stale_target = write_aged(&cache, "targets/0000000000000000/lib.rlib", 8192, DAY);
-    let oxide = write_aged(&cache, "target-oxide/sm_120/lib.rlib", 4096, 5 * DAY);
+    let stale_bundled = plant_bundled(&cache, "0000000000000000", 4096, DAY);
+    let stale_runtime = plant_runtime(&cache, "0000000000000000", 4096, DAY);
+    let stale_target = plant_host_target(&cache, "0000000000000000", 8192, DAY);
+    let oxide = plant_oxide_target(&cache, "sm_120", 4096, 5 * DAY);
     let ptx = write_aged(&cache, "ptx/11111111111111111111.ptx", 4096, 5 * DAY);
     let cuda = write_aged(&cache, "cuda/22222222222222222222.cubin", 4096, 5 * DAY);
     let digest = write_aged(
@@ -757,12 +792,8 @@ fn prune_counts_retained_active_runtime_toward_the_cap() {
     assert_eq!(hashes.len(), 1, "{hashes:?}");
 
     let cache = t.path().join("cache");
-    let retained = write_aged(
-        &cache,
-        &format!("runtime/{}/retained-source", hashes[0]),
-        100,
-        DAY,
-    );
+    // .complete is 16 bytes + Cargo.toml is 84 bytes = 100 bytes total
+    let retained = plant_runtime(&cache, &hashes[0], 84, DAY);
     let model = write_aged(
         &cache,
         &format!("models/{}/model.rs", "1".repeat(20)),
@@ -1106,7 +1137,7 @@ fn speculative_generation_does_not_evict_while_gpu_probe_is_pending() {
             .arg(&out_rs)
             .env("WARPSPEC_GEN", generator()),
     );
-    let stale = write_aged(&cache, "bundled/0000000000000000/old-file", 64, DAY);
+    let stale = plant_bundled(&cache, "0000000000000000", 64, DAY);
 
     let mut probe = GatedProbe::spawn(t.path(), &cache, &tla);
     let stale_survived_probe = stale.exists();
@@ -1268,13 +1299,8 @@ fn nothing_is_evicted_until_the_session_that_wrote_ends() {
         .to_string_lossy()
         .into_owned();
     // an unused active build directory over the default cap, and a stale bundled tree
-    let active_target = write_sparse_aged(
-        &cache,
-        &format!("targets/{active_hash}/witness"),
-        140 << 20,
-        DAY,
-    );
-    let stale = write_aged(&cache, "bundled/0000000000000000/Old.tla", 64, DAY);
+    let active_target = plant_host_target(&cache, &active_hash, 140 << 20, DAY);
+    let stale = plant_bundled(&cache, "0000000000000000", 64, DAY);
 
     let marker = t.path().join("gen-marker");
     let go = t.path().join("gen-go");
@@ -1400,6 +1426,7 @@ fn legacy_target(cache: &Path) -> PathBuf {
         let path = cache.join(rel);
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(&path, text).unwrap();
+        set_age(&path, DAY);
     }
     std::fs::create_dir_all(cache.join("target/release/examples")).unwrap();
     cache.join("target")
@@ -1543,5 +1570,292 @@ fn a_module_in_a_mixed_legacy_target_is_the_one_a_check_loads() {
             "cap {cap}: {v}"
         );
         assert!(limits.exists(), "cap {cap}: the check's module was deleted");
+    }
+}
+
+/// Regression for PR #149 r4 P0 (`foreign-tree.sh`): a user's `Bounds.tla` inside
+/// `$cache/targets/<16-hex>/` (used via `--lib`), or inside any other hex-named cache directory
+/// (`targets/`, `target-oxide/`, `runtime/`, `bundled/`, `models/`, `tmp/`, `spill/`), must
+/// never be deleted by session-end trim (under either the default 128 MiB cap or `--cache-max 0`),
+/// `cache prune`, or `cache clean`
+#[test]
+fn foreign_tree_in_targets_and_other_cache_areas_survives_trim_prune_and_clean() {
+    let t = tempfile::tempdir().unwrap();
+    let cache = t.path().join("cache");
+    let lib = cache.join("targets/0123456789abcdef");
+    std::fs::create_dir_all(&lib).unwrap();
+    let bounds = lib.join("Bounds.tla");
+    std::fs::write(&bounds, "---- MODULE Bounds ----\nLimit == 3\n====\n").unwrap();
+    set_age(&bounds, 2 * DAY);
+
+    // also plant foreign files inside genuine-looking trees across every cache area
+    let mixed_target = plant_host_target(&cache, "fedcba9876543210", 128, 2 * DAY);
+    let mixed_target_tla = write_aged(
+        &cache,
+        "targets/fedcba9876543210/release/Bounds.tla",
+        32,
+        2 * DAY,
+    );
+    let mixed_oxide = plant_oxide_target(&cache, "sm_120", 128, 2 * DAY);
+    let mixed_oxide_tla = write_aged(&cache, "target-oxide/sm_120/Bounds.tla", 32, 2 * DAY);
+    let mixed_runtime = plant_runtime(&cache, "1111111111111111", 64, 2 * DAY);
+    let mixed_runtime_tla = write_aged(&cache, "runtime/1111111111111111/Bounds.tla", 32, 2 * DAY);
+    let mixed_bundled = plant_bundled(&cache, "2222222222222222", 64, 2 * DAY);
+    let mixed_bundled_tla = write_aged(
+        &cache,
+        "bundled/2222222222222222/gen/modules/Bounds.tla",
+        32,
+        2 * DAY,
+    );
+    let mixed_model = write_aged(&cache, "models/1234567890abcdef1234/model.rs", 64, 2 * DAY);
+    let mixed_model_tla = write_aged(
+        &cache,
+        "models/1234567890abcdef1234/Bounds.tla",
+        32,
+        2 * DAY,
+    );
+
+    let counter = t.path().join("Counter.tla");
+    std::fs::write(
+        &counter,
+        "---- MODULE Counter ----\nEXTENDS Integers, Bounds\nVARIABLE x\nInit == x = 0\nNext == IF x < Limit THEN x' = x + 1 ELSE UNCHANGED x\n====\n",
+    )
+    .unwrap();
+    std::fs::write(t.path().join("Counter.cfg"), "INIT Init\nNEXT Next\n").unwrap();
+
+    // run 1 and run 2 under default 128 MiB cap, then run 3 under --cache-max 0: all match TLC (4/5/4)
+    for (label, extra_args) in [
+        ("default run 1", &[][..]),
+        ("default run 2", &[][..]),
+        ("zero cap run 3", &["--cache-max", "0"][..]),
+    ] {
+        let out = json(&run_ok(
+            check_cmd(&counter, &cache)
+                .arg("--lib")
+                .arg(&lib)
+                .args(extra_args),
+        ));
+        assert_eq!(out["result"], "ok", "{label}: {out}");
+        assert_eq!(counts(&out), (4, 5, 4), "{label}: {out}");
+        assert!(bounds.is_file(), "{label}: Bounds.tla in targets/ deleted");
+    }
+
+    // prune --max-bytes 0 and clean --all must also leave every foreign/mixed tree intact
+    prune_json(&cache, false);
+    run_ok(bare(&["cache", "clean", "--all", "--json", "--cache-dir"]).arg(&cache));
+    for kept in [
+        &bounds,
+        &mixed_target,
+        &mixed_target_tla,
+        &mixed_oxide,
+        &mixed_oxide_tla,
+        &mixed_runtime,
+        &mixed_runtime_tla,
+        &mixed_bundled,
+        &mixed_bundled_tla,
+        &mixed_model,
+        &mixed_model_tla,
+    ] {
+        assert!(
+            kept.exists(),
+            "foreign or mixed cache tree was deleted: {}",
+            kept.display()
+        );
+    }
+}
+
+/// Regression for PR #149 r4 P1 (`release-lock.py`): an older `warpspec` (v0.2.1) does not take
+/// `cache.lock`; it holds `build.lock` / `runtime-<hash>.lock` / `code/write.lock` during builds
+/// and installs, and leaves fresh (<1h) trees of its own version when between locks. Neither a
+/// default-cap check nor a tight-cap check may delete its live directories
+#[test]
+fn legacy_locks_and_recent_other_version_entries_protect_concurrent_older_binary() {
+    // part 1: holding build.lock without cache.lock defers trim even for aged entries
+    for lock_rel in [
+        "build.lock",
+        "runtime-0000000000000000.lock",
+        "code/write.lock",
+    ] {
+        let t = tempfile::tempdir().unwrap();
+        let cache = t.path().join("cache");
+        let stale_runtime = plant_runtime(&cache, "0000000000000000", 4096, DAY);
+        let stale_target = plant_host_target(&cache, "0000000000000000", 8192, DAY);
+        let old_model = write_aged(
+            &cache,
+            "models/aaaaaaaaaaaaaaaaaaaa/model.rs",
+            4096,
+            2 * DAY,
+        );
+        if let Some(parent) = cache.join(lock_rel).parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        let legacy_lock = File::options()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(cache.join(lock_rel))
+            .unwrap();
+        legacy_lock.lock().unwrap();
+
+        let s = spec(t.path(), "BesideLegacyLock", 4);
+        let mut cmd = check_cmd(&s, &cache);
+        cmd.args(["--cache-max", "0"]);
+        if lock_rel == "code/write.lock" {
+            // disable writing to code/ so this check doesn't block on the lock we're holding,
+            // while still writing inputs/ and models/ to trigger session-end trim
+            cmd.env("WARPSPEC_CODE_CACHE_MAX", "0");
+        }
+        let out = json(&run_ok(&mut cmd));
+        assert_eq!(counts(&out).0, 4);
+        assert!(
+            stale_runtime.exists(),
+            "{lock_rel}: runtime deleted while legacy lock held"
+        );
+        assert!(
+            stale_target.exists(),
+            "{lock_rel}: target deleted while legacy lock held"
+        );
+        assert!(
+            old_model.exists(),
+            "{lock_rel}: model deleted while legacy lock held"
+        );
+        drop(legacy_lock);
+    }
+
+    // part 2: brand-new (<1h) entries from another warpspec version (no locks held at all, e.g.
+    // v0.2.1 running a check or between locks) survive BOTH default 128 MiB cap and --cache-max 0,
+    // while genuinely old (>1h) entries are still evicted
+    let t = tempfile::tempdir().unwrap();
+    let cache = t.path().join("cache");
+    let fresh_runtime = plant_runtime(&cache, "0000000000000000", 4096, Duration::ZERO);
+    let fresh_bundled = plant_bundled(&cache, "0000000000000000", 4096, Duration::ZERO);
+    let fresh_target = plant_host_target(&cache, "0000000000000000", 8192, Duration::ZERO);
+    let fresh_code = write_aged(
+        &cache,
+        &format!("code/0000000000000000-{}.wscode", "a".repeat(40)),
+        4096,
+        Duration::ZERO,
+    );
+    let fresh_model = write_aged(
+        &cache,
+        "models/bbbbbbbbbbbbbbbbbbbb/model.rs",
+        4096,
+        Duration::ZERO,
+    );
+    let old_model = write_aged(
+        &cache,
+        "models/cccccccccccccccccccc/model.rs",
+        4096,
+        2 * DAY,
+    );
+    let live_partial_model = write_aged(
+        &cache,
+        "models/dddddddddddddddddddd/model.rs",
+        4096,
+        2 * DAY,
+    );
+    let _live_partial = write_aged(
+        &cache,
+        "models/dddddddddddddddddddd/runner.partial-99999",
+        1024,
+        Duration::ZERO,
+    );
+
+    let s1 = spec(t.path(), "BesideFreshDefault", 4);
+    assert_eq!(counts(&json(&run_ok(&mut check_cmd(&s1, &cache)))).0, 4);
+    let s2 = spec(t.path(), "BesideFreshZeroCap", 5);
+    assert_eq!(
+        counts(&json(&run_ok(
+            check_cmd(&s2, &cache).args(["--cache-max", "0"])
+        )))
+        .0,
+        5
+    );
+
+    for kept in [
+        &fresh_runtime,
+        &fresh_bundled,
+        &fresh_target,
+        &fresh_code,
+        &fresh_model,
+        &live_partial_model,
+    ] {
+        assert!(
+            kept.exists(),
+            "fresh concurrent/other-version entry was evicted: {}",
+            kept.display()
+        );
+    }
+    assert!(
+        !old_model.exists(),
+        "aged (>1h) model should still be evicted under --cache-max 0"
+    );
+}
+
+/// Regression for PR #149 r4 P2 (`symlink-probe`): symlinked intermediate cache directories
+/// (`models/`, `inputs/`, `digests/`, `code/`, `ptx/`, `cuda/`) never let warpspec read, touch,
+/// write or delete files outside the cache
+#[cfg(unix)]
+#[test]
+fn symlinked_cache_area_directories_never_read_touch_or_mutate_outside_files() {
+    use std::os::unix::fs::symlink;
+
+    let t = tempfile::tempdir().unwrap();
+    let warm = t.path().join("warm");
+    let tla = spec(t.path(), "SymArea", 4);
+    run_ok(&mut check_cmd(&tla, &warm));
+
+    // copy warmed records/digests/code into an external directory and age them past 1 hour
+    let external = t.path().join("external");
+    for area in ["inputs", "digests", "code"] {
+        let src_dir = warm.join(area);
+        let dst_dir = external.join(area);
+        std::fs::create_dir_all(&dst_dir).unwrap();
+        for entry in std::fs::read_dir(&src_dir).unwrap() {
+            let entry = entry.unwrap();
+            if entry.file_type().unwrap().is_file() {
+                let dst = dst_dir.join(entry.file_name());
+                std::fs::copy(entry.path(), &dst).unwrap();
+                set_age(&dst, 2 * DAY);
+            }
+        }
+    }
+    let before: Vec<(PathBuf, SystemTime)> = ["inputs", "digests", "code"]
+        .into_iter()
+        .flat_map(|area| {
+            std::fs::read_dir(external.join(area))
+                .unwrap()
+                .map(|e| {
+                    let p = e.unwrap().path();
+                    let m = mtime(&p);
+                    (p, m)
+                })
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    assert!(!before.is_empty());
+
+    // plant symlinks for inputs/, digests/, and code/ pointing into external/
+    let cache = t.path().join("cache");
+    std::fs::create_dir_all(&cache).unwrap();
+    for area in ["inputs", "digests", "code"] {
+        symlink(external.join(area), cache.join(area)).unwrap();
+    }
+
+    // run a check: because inputs/ is a symlink, recording fails or skips, and NO external file
+    // may be read as a hit, touched, overwritten or deleted
+    let _ = check_cmd(&tla, &cache).output().unwrap();
+    for (path, old_mtime) in &before {
+        assert!(
+            path.is_file(),
+            "external file was deleted through symlinked area dir: {}",
+            path.display()
+        );
+        assert_eq!(
+            mtime(path),
+            *old_mtime,
+            "external file mtime was mutated through symlinked area dir: {}",
+            path.display()
+        );
     }
 }

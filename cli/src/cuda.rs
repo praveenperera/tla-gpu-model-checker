@@ -480,7 +480,7 @@ fn compile_ptx(
     model: &Model,
     cache: &Cache,
 ) -> Result<Result<Compiled, Blocker>, Stop> {
-    let cache_dir = (!opts.no_cache).then(|| cache.ptx_dir());
+    let cache_dir = (!opts.no_cache).then(|| cache.ptx_cache_dir());
     if opts.progress {
         eprintln!(
             "warpspec: writing the model's kernels for {} as PTX",
@@ -504,10 +504,10 @@ fn compile_ptx(
                     &src,
                     program(opts),
                     &tc.arch,
-                    cache_dir.as_deref(),
+                    cache_dir.as_ref(),
                 )?;
                 let live = cuda_live::needed(opts, &model.meta)
-                    .then(|| cuda_live::compile(model, &src, tc, cache_dir.as_deref()));
+                    .then(|| cuda_live::compile(model, &src, tc, cache_dir.as_ref()));
                 Ok((kernels, live))
             })
             .map(|h| h.join())
@@ -517,12 +517,12 @@ fn compile_ptx(
             // protect and note any file actually written before returning a liveness refusal
             // or compile error, so a search PTX write still counts toward the session's trim
             if let Some(dir) = &cache_dir {
-                cache.protect(&dir.join(format!("{}.ptx", kernels.key())));
+                cache.protect(&dir.path().join(format!("{}.ptx", kernels.key())));
             }
             let live_written = match &live {
                 Some(Ok(Ok(l))) => {
                     if let Some(dir) = &cache_dir {
-                        cache.protect(&dir.join(format!("{}.ptx", l.key)));
+                        cache.protect(&dir.path().join(format!("{}.ptx", l.key)));
                     }
                     l.cache_written
                 }
@@ -539,7 +539,7 @@ fn compile_ptx(
             Ok(Ok(Compiled {
                 kernels,
                 live,
-                cache_dir,
+                cache_dir: cache_dir.map(|d| d.path()),
                 library: String::new(),
             }))
         }
@@ -565,7 +565,7 @@ fn compile_nvrtc(
     model: &Model,
     cache: &Cache,
 ) -> Result<Result<Compiled, Blocker>, Stop> {
-    let cache_dir = (!opts.no_cache).then(|| cache.cuda_dir());
+    let cache_dir = (!opts.no_cache).then(|| cache.cuda_cache_dir());
     if opts.progress {
         eprintln!("warpspec: compiling the model for {} with NVRTC", tc.arch);
     }
@@ -575,7 +575,7 @@ fn compile_nvrtc(
         model,
         program(opts),
         &tc.arch,
-        cache_dir.as_deref(),
+        cache_dir.as_ref(),
     ) {
         Ok(k) => k,
         Err(e @ CompileError::UnsupportedArch { .. }) => {
@@ -621,8 +621,9 @@ fn compile_nvrtc(
         Err(e) => return Err(Stop::new(StopKind::Build, e.to_string())),
     };
     if let Some(dir) = &cache_dir {
-        cache.protect(&dir.join(format!("{}.cubin", kernels.key())));
-        cache.protect(&dir.join(format!("{}.ptx", kernels.key())));
+        let path = dir.path();
+        cache.protect(&path.join(format!("{}.cubin", kernels.key())));
+        cache.protect(&path.join(format!("{}.ptx", kernels.key())));
         if kernels.cache_written() {
             cache.note_write();
         }
@@ -630,7 +631,7 @@ fn compile_nvrtc(
     Ok(Ok(Compiled {
         kernels,
         live: None,
-        cache_dir,
+        cache_dir: cache_dir.map(|d| d.path()),
         library: format!(" ({library})"),
     }))
 }
@@ -1384,11 +1385,12 @@ mod tests {
             cu: low.code,
         };
         let dir = tempfile::tempdir().expect("a cache");
+        let cache = warpspec_cachefile::CacheDir::root(dir.path());
         let compiled = || Compiled {
-            kernels: warpspec_cuda::compile_direct(&model, &src, "sm_89", Some(dir.path()))
+            kernels: warpspec_cuda::compile_direct(&model, &src, "sm_89", Some(&cache))
                 .expect("the search's kernels"),
             live: Some(
-                warpspec_cuda::live::compile_direct_live(&model, &src, "sm_89", Some(dir.path()))
+                warpspec_cuda::live::compile_direct_live(&model, &src, "sm_89", Some(&cache))
                     .expect("the liveness kernels"),
             ),
             cache_dir: Some(dir.path().to_path_buf()),

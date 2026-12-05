@@ -60,6 +60,13 @@ impl Bundled {
     }
 }
 
+/// Whether `name` is a bundled TLA+ module embedded under `gen/modules/`
+pub fn is_bundled_module(name: &str) -> bool {
+    FILES
+        .iter()
+        .any(|(rel, _)| rel.strip_prefix("gen/modules/") == Some(name))
+}
+
 /// Whether the shared tree holds the embedded file `rel`
 fn shared_file(rel: &str) -> bool {
     !rel.starts_with("kernels/")

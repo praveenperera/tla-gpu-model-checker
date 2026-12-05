@@ -897,8 +897,8 @@ pub(crate) fn prepare(
     // the CPU one only to reconstruct the trace of a violation it found, with its verdict in
     // hand
     #[cfg(all(feature = "metal", target_os = "macos"))]
-    let pipelines =
-        (!opts.no_cache).then(|| cache.model_dir(&crate::metal::cache_key(&generated.digest)));
+    let pipelines = (!opts.no_cache)
+        .then(|| cache.model_cache_dir(&crate::metal::cache_key(&generated.digest)));
     #[cfg(all(feature = "metal", target_os = "macos"))]
     let (backend, metal_found) = match crate::metal::stage(
         opts, &files.msl, &model_src, pipelines, report, backend, &cache,
