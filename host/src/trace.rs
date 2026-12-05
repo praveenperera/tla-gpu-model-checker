@@ -751,19 +751,18 @@ pub fn overflow_fault<P: Spec>(threads: usize, checks: PrunedChecks) -> Option<F
     None
 }
 
-/// What TLC meets first in the first level where a successor overflows or fails to evaluate,
-/// judged from each of its states' own expansion, which TLC stops at the first failure it meets
+/// What TLC meets first in the first level where a successor overflows or fails to evaluate:
+/// TLC's one worker takes the level's states in the order the search found them, the order
+/// `expand` keeps, and stops at the first failure it meets in the order each state's slots
+/// build its successors
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LevelFirst {
-    /// Every state that fails meets a successor failing an invariant first
+    /// A new successor that fails an invariant
     Invariant,
-    /// Every state that fails meets an error TLC raises too first, such as a false Assert,
-    /// which every layout raises
+    /// An error TLC raises too, such as a false Assert, which every layout raises
     Error,
-    /// A state meets a value outside the state encoding first, which a wider layout may hold,
-    /// or its states disagree, so which TLC meets first depends on the order it takes them in;
-    /// also every state meeting the invariant first under SYMMETRY or VIEW, where TLC may check
-    /// another state of the level in place of the one that fails
+    /// A value outside the state encoding, which a wider layout may hold and TLC carries on
+    /// past, or a failure the level's ranking does not weigh, so a wider run settles it
     Unsettled,
 }
 
@@ -783,6 +782,9 @@ struct FirstMet<'a, P: Spec> {
     checks: PrunedChecks,
     /// The states of the levels before, whose invariants TLC does not check again
     seen: &'a FpSet,
+    /// The successors the level's states built so far, which TLC checks once, as it finds
+    /// them, so under SYMMETRY or VIEW an alike state built later is not checked
+    here: &'a mut FpSet,
     spec: std::marker::PhantomData<P>,
 }
 
@@ -796,7 +798,9 @@ impl<P: Spec> GenSink<P::St> for FirstMet<'_, P> {
     fn generated(&mut self) {}
 
     fn emit(&mut self, t: &P::St) {
-        if self.met.is_none() && P::invariants_hold(t) != 0 && !self.seen.contains(&P::fingerprint(t)) {
+        let fp = P::fingerprint(t);
+        let new = !self.seen.contains(&fp) && self.here.insert(fp);
+        if new && P::invariants_hold(t) != 0 {
             self.meet(Met::Invariant);
         }
     }
@@ -818,8 +822,8 @@ impl<P: Spec> GenSink<P::St> for FirstMet<'_, P> {
 }
 
 /// What TLC meets first in the first level where a successor overflows or fails to evaluate
-/// ([`LevelFirst`]): a run that stops on an invariant with such a successor beside it settles
-/// with no wider layout when no state of the level leaves the encoding first. None when the
+/// ([`LevelFirst`]), so a run that stops on an invariant with such a successor beside it
+/// settles with no wider layout unless that is a value outside the encoding. None when the
 /// search never reaches such a level
 pub fn level_first<P: Spec>(threads: usize, checks: PrunedChecks) -> Option<LevelFirst> {
     let in_order = P::meta().runtime.is_some_and(|r| r.one_worker);
@@ -833,7 +837,7 @@ pub fn level_first<P: Spec>(threads: usize, checks: PrunedChecks) -> Option<Leve
         let mut regs = Vec::new();
         let expanded = if in_order { expand_in_order::<P>(&level, &seen, usize::MAX, true, &[], &mut regs) } else { expand::<P>(&level, &seen, threads, usize::MAX, true, &[]) };
         if expanded.chunks.iter().any(|o| o.over.is_some()) {
-            let (mut invariant, mut error) = (false, false);
+            let mut here = FpSet::default();
             for (i, (s, _)) in level.iter().enumerate() {
                 // each state's slots read the registers the search expanded it with
                 let restore = || {
@@ -843,30 +847,23 @@ pub fn level_first<P: Spec>(threads: usize, checks: PrunedChecks) -> Option<Leve
                     crate::rt::expand_begin();
                 };
                 restore();
-                let mut first = FirstMet::<P> { met: None, checks, seen: &seen, spec: std::marker::PhantomData };
+                let mut first = FirstMet::<P> { met: None, checks, seen: &seen, here: &mut here, spec: std::marker::PhantomData };
                 P::successors(s, false, &mut first);
                 match first.met {
                     None => {}
-                    Some(Met::Invariant) => invariant = true,
+                    Some(Met::Invariant) => return Some(LevelFirst::Invariant),
                     Some(Met::Other) => return Some(LevelFirst::Unsettled),
                     Some(Met::Fault) => {
                         restore();
                         // the first slot that fails is the one its first fault came from
-                        match P::overflow_action(s, checks).and_then(|a| a.failed()) {
-                            Some(f) if f.fault != Fault::Overflow => error = true,
-                            _ => return Some(LevelFirst::Unsettled),
-                        }
+                        return Some(match P::overflow_action(s, checks).and_then(|a| a.failed()) {
+                            Some(f) if f.fault != Fault::Overflow => LevelFirst::Error,
+                            _ => LevelFirst::Unsettled,
+                        });
                     }
                 }
             }
-            // under SYMMETRY or VIEW a successor that fails may share its fingerprint with one
-            // another state of the level built first, which TLC checks in its place
-            let alike = P::meta().symmetry || P::meta().view;
-            return Some(match (invariant, error) {
-                (true, false) if !alike => LevelFirst::Invariant,
-                (false, true) => LevelFirst::Error,
-                _ => LevelFirst::Unsettled,
-            });
+            return Some(LevelFirst::Unsettled);
         }
         let mut next = Vec::new();
         for o in expanded.chunks {

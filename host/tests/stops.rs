@@ -1,7 +1,7 @@
 //! What a run stops on, the same in every CPU search: the plain one on one thread and on
 //! several, the compact set, and the compact set with every spill path forced. A level's
-//! deadlock outranks a failed invariant one deeper, which outranks an error computing a
-//! successor; `--no-deadlock` drops deadlocks without a rebuild; and an error in Next
+//! deadlock outranks a failed invariant one deeper, and an error computing a successor in
+//! the invariant's level stops the run only when TLC meets it first; `--no-deadlock` drops deadlocks without a rebuild; and an error in Next
 //! prints its trace. A full level table in the spilling search ranks below them all
 
 use std::path::PathBuf;
@@ -91,15 +91,19 @@ fn error_in_next_prints_its_trace() {
         let (ok, stdout, stderr) = run("trace_overflow", &mode, &[]);
         assert!(!ok, "{name}");
         assert_eq!(error(&stderr).as_deref(), Some("encoding overflow"), "{name}: {stderr}");
-        assert!(stderr.contains("Error: Encoding overflow computing a successor of state 3 with action Div.\nError: The behavior up to this point is:\n"), "{name}: {stderr}");
+        // a division by zero is an error TLC raises too, which the trace names as TLC does
+        assert!(stderr.contains("Error: Evaluating action Div failed computing a successor of state 3.\nError: The behavior up to this point is:\n"), "{name}: {stderr}");
         let t = trace(&stdout);
-        assert_eq!(t["violation"], serde_json::json!({"kind": "encoding overflow", "name": "Div"}), "{name}");
+        assert_eq!(t["violation"], serde_json::json!({"kind": "evaluation error", "name": "Div", "site": 0}), "{name}");
         let xs: Vec<i64> = t["trace"].as_array().unwrap().iter().map(|s| s["vars"]["x"].as_i64().unwrap()).collect();
         assert_eq!(xs, [0, 1, 2], "{name}");
 
         let (ok, stdout, _) = run("trace_overflow", &mode, &["--no-trace"]);
         assert!(!ok, "{name}");
-        assert!(trace(&stdout).is_null(), "{name}: {stdout}");
+        // the run still says how the successor failed, with no trace
+        let t = trace(&stdout);
+        assert!(t["trace"].is_null(), "{name}: {stdout}");
+        assert_eq!(t["violation"]["kind"], "evaluation error", "{name}: {stdout}");
     }
 }
 
