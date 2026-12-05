@@ -161,6 +161,9 @@ pub struct Report {
 pub enum Stop {
     /// The search passed a limit
     Limit(String),
+    /// The spec met a possible TLC evaluation error in an operation whose eagerness or order
+    /// TLC may defer, so a handoff must not silently accept a compiled pass
+    MaybeEval(String),
     /// The spec needs what the interpreter does not evaluate
     Unsupported(String),
     /// SANY rejects the spec, with its messages
@@ -176,7 +179,11 @@ impl Stop {
     /// What it says
     pub fn message(&self) -> &str {
         match self {
-            Stop::Limit(m) | Stop::Unsupported(m) | Stop::Spec(m) | Stop::Config(m) => m,
+            Stop::Limit(m)
+            | Stop::MaybeEval(m)
+            | Stop::Unsupported(m)
+            | Stop::Spec(m)
+            | Stop::Config(m) => m,
             Stop::TableFull => "table full",
         }
     }
@@ -256,7 +263,7 @@ pub fn run(prog: &Program, limits: Limits) -> Result<Report, Stop> {
     let m = Machine::with_deadline(prog, limits.max_elapsed.map(|d| Instant::now() + d));
     // evaluation that gives up at the deadline passed the limit, whatever it was evaluating
     let (verdict, stats, trace) = run_with(&m, prog, limits).map_err(|e| match e {
-        Stop::Unsupported(_) if m.expired() => Stop::Limit(format!(
+        Stop::Unsupported(_) | Stop::MaybeEval(_) if m.expired() => Stop::Limit(format!(
             "longer than {} ms",
             limits.max_elapsed.unwrap_or_default().as_millis()
         )),
@@ -276,9 +283,10 @@ type Found = (Verdict, Stats, Option<Trace>);
 /// An error outside the search's own handling: one the interpreter cannot rank as TLC does
 fn stop(f: Fault) -> Stop {
     match f {
+        Fault::MaybeEval(w) => Stop::MaybeEval(w),
         Fault::Unsupported(w) => Stop::Unsupported(w),
         Fault::Eval(w) | Fault::Assert(w) => {
-            Stop::Unsupported(format!("an evaluation error outside a state: {w}"))
+            Stop::MaybeEval(format!("an evaluation error outside a state: {w}"))
         }
     }
 }
@@ -310,6 +318,7 @@ fn run_with(m: &Machine<'_>, prog: &Program, limits: Limits) -> Result<Found, St
     for &id in &prog.startup {
         match m.call_global(id, &[], &None, &Ctx::CONSTANT) {
             Err(Fault::Unsupported(w)) => return Err(Stop::Unsupported(w)),
+            Err(Fault::MaybeEval(w)) => return Err(Stop::MaybeEval(w)),
             _ => continue,
         }
     }
@@ -827,6 +836,7 @@ impl<'m, 'p> Search<'m, 'p> {
                 if let Err(f) = res {
                     let (message, cause) = match (f.fault, &f.partial) {
                         (Fault::Unsupported(w), _) => return Err(Fault::Unsupported(w)),
+                        (Fault::MaybeEval(w), _) => return Err(Fault::MaybeEval(w)),
                         (Fault::Eval(why), Some(_)) => (why, NextCause::Incomplete),
                         (Fault::Eval(why), None) => (why, NextCause::Eval),
                         (Fault::Assert(why), _) => (why, NextCause::Assert),

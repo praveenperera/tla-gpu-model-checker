@@ -262,7 +262,7 @@ pub enum Effects {
 }
 
 /// How many evaluation steps pass between looks at the clock
-const TICKS_PER_CLOCK: u32 = 4096;
+pub(crate) const TICKS_PER_CLOCK: u32 = 4096;
 
 /// Looks a slot up: its binding and the frame holding it
 pub(crate) fn lookup<'e, 'p>(env: &'e Env<'p>, s: Slot) -> (&'e Binding<'p>, &'e Rc<Frame<'p>>) {
@@ -302,6 +302,16 @@ impl<'p> Machine<'p> {
             deadline,
             ..Machine::new(prog)
         }
+    }
+
+    /// Time and set-size limits for this machine
+    pub(crate) fn budget(&self) -> value::Budget<'_> {
+        value::Budget::new(
+            self.deadline,
+            &self.ticks,
+            &self.expired,
+            self.prog.max_set_size,
+        )
     }
 
     /// Whether evaluation gave up at the deadline, rather than for what the spec needs
@@ -474,10 +484,14 @@ impl<'p> Machine<'p> {
             }
             Expr::Choose(b, body) => {
                 let set = self.eval(&b.set, env, cx)?;
-                for x in set_members(&set)?.iter() {
-                    let env2 = push(env, bind_slots(b, x)?);
+                let budget = self.budget();
+                let members = Members::of_with(&set, budget)?;
+                for i in 0..members.len() {
+                    budget.tick()?;
+                    let x = members.get(i);
+                    let env2 = push(env, bind_slots(b, &x)?);
                     if self.bool(body, &env2, cx)? {
-                        return Ok(x.clone());
+                        return Ok(x);
                     }
                 }
                 Err(Fault::eval(format!(
@@ -485,32 +499,41 @@ impl<'p> Machine<'p> {
                 )))
             }
             Expr::SetEnum(xs) => {
-                let vs = xs
-                    .iter()
-                    .map(|x| self.eval(x, env, cx))
-                    .collect::<R<Vec<_>>>()?;
-                Value::set(vs)
+                let budget = self.budget();
+                let mut vs = Vec::with_capacity(xs.len());
+                for x in xs {
+                    budget.tick()?;
+                    vs.push(self.eval(x, env, cx)?);
+                }
+                Value::set_with(vs, budget, false)
             }
             Expr::SetFilter(b, body) => {
                 let set = self.eval(&b.set, env, cx)?;
+                let budget = self.budget();
+                let members = Members::of_with(&set, budget)?;
                 let mut out = Vec::new();
-                for x in set_members(&set)?.iter() {
-                    let env2 = push(env, bind_slots(b, x)?);
+                for i in 0..members.len() {
+                    budget.tick()?;
+                    let x = members.get(i);
+                    let env2 = push(env, bind_slots(b, &x)?);
                     if lazily(self.bool(body, &env2, cx), "{x \\in S : P}'s P")? {
-                        out.push(x.clone());
+                        out.push(x);
+                        budget.check_set_size(out.len() as u64)?;
                     }
                 }
                 // a subset of a sorted set stays sorted
-                Ok(Value::set_sorted(out))
+                Value::set_sorted_with(out, budget)
             }
             Expr::SetMap(body, binds) => {
                 let sets = self.bind_sets(binds, env, cx)?;
+                let budget = self.budget();
                 let mut out = Vec::new();
                 self.each_binding(binds, &sets, env, &mut |env| {
+                    budget.tick()?;
                     out.push(self.eval(body, env, cx)?);
                     Ok(true)
                 })?;
-                Value::set(out)
+                Value::set_with(out, budget, false)
             }
             Expr::FuncCons(binds, body) => {
                 let sets = self.bind_sets(binds, env, cx)?;
@@ -538,8 +561,7 @@ impl<'p> Machine<'p> {
             Expr::FuncSet(d, r) => {
                 let d = self.eval(d, env, cx)?;
                 let r = self.eval(r, env, cx)?;
-                check_set(&d)?;
-                check_set(&r)?;
+                // TLC checks that domain and range are sets only when an operation inspects them
                 Ok(Value::Lazy(Rc::new(Lazy::FunSet(d, r))))
             }
             Expr::Record(fs) => {
@@ -550,15 +572,11 @@ impl<'p> Machine<'p> {
                 Value::rec(fs)
             }
             Expr::RecordSet(fs) => {
-                let mut fs = fs
+                // keep written field order and defer set checks, as TLC's SetOfRcdsValue does
+                let fs = fs
                     .iter()
-                    .map(|(a, x)| {
-                        let s = self.eval(x, env, cx)?;
-                        check_set(&s)?;
-                        Ok((a.clone(), s))
-                    })
+                    .map(|(a, x)| Ok((a.clone(), self.eval(x, env, cx)?)))
                     .collect::<R<Vec<_>>>()?;
-                fs.sort_by(|a, b| a.0.cmp(&b.0));
                 Ok(Value::Lazy(Rc::new(Lazy::RecSet(fs))))
             }
             Expr::Except(f, ups) => {
@@ -626,13 +644,10 @@ impl<'p> Machine<'p> {
                     .collect::<R<Vec<_>>>()?,
             ),
             Expr::Product(xs) => {
+                // TLC checks that each factor is a set only when an operation inspects it
                 let ss = xs
                     .iter()
-                    .map(|x| {
-                        let s = self.eval(x, env, cx)?;
-                        check_set(&s)?;
-                        Ok(s)
-                    })
+                    .map(|x| self.eval(x, env, cx))
                     .collect::<R<Vec<_>>>()?;
                 Ok(Value::Lazy(Rc::new(Lazy::Product(ss))))
             }
@@ -956,12 +971,17 @@ impl<'p> Machine<'p> {
         env: &Env<'p>,
         f: &mut dyn FnMut(&Env<'p>) -> R<bool>,
     ) -> R<bool> {
-        let dims: Vec<Members> = sets.iter().map(Members::of).collect::<R<_>>()?;
+        let budget = self.budget();
+        let dims: Vec<Members> = sets
+            .iter()
+            .map(|s| Members::of_with(s, budget))
+            .collect::<R<_>>()?;
         if dims.iter().any(|d| d.len() == 0) {
             return Ok(true);
         }
         let mut at = vec![0; dims.len()];
         loop {
+            budget.tick()?;
             let mut inner = env.clone();
             for ((b, d), &i) in binds.iter().zip(&dims).zip(&at) {
                 inner = push(&inner, bind_slots(b, &d.get(i))?);
@@ -1008,17 +1028,20 @@ impl<'p> Machine<'p> {
                 keys.pop();
                 Ok(more)
             };
+        let budget = self.budget();
         if let Value::Lazy(l) = set
             && let Lazy::Interval(a, z) = &**l
         {
             for i in *a..=*z {
+                budget.tick()?;
                 if !go(&Value::Int(i), keys, f)? {
                     return Ok(false);
                 }
             }
             return Ok(true);
         }
-        for x in set_members(set)?.iter() {
+        for x in set.members_with(budget)?.iter() {
+            budget.tick()?;
             if !go(x, keys, f)? {
                 return Ok(false);
             }
@@ -1154,10 +1177,6 @@ impl<'p> Machine<'p> {
 }
 
 /// The members of a set value, listed
-pub(crate) fn set_members(s: &Value) -> R<Rc<[Value]>> {
-    s.members()
-}
-
 /// The members of a bound's set, an interval kept as its ends
 pub(crate) enum Members {
     Interval(i64, usize),
@@ -1169,6 +1188,10 @@ pub(crate) enum Members {
 
 impl Members {
     pub(crate) fn of(set: &Value) -> R<Self> {
+        Self::of_with(set, value::Budget::DEFAULT)
+    }
+
+    pub(crate) fn of_with(set: &Value, budget: value::Budget<'_>) -> R<Self> {
         if let Value::Lazy(l) = set {
             match &**l {
                 Lazy::Interval(a, z) => {
@@ -1176,7 +1199,7 @@ impl Members {
                     return Ok(Self::Interval(*a, len));
                 }
                 Lazy::Subset(s) => {
-                    let base = set_members(s)?;
+                    let base = s.members_with(budget)?;
                     // a larger one is refused as listing it would be
                     if base.len() < 63 && 1u64 << base.len() <= value::LIST_LIMIT {
                         let len = 1usize << base.len();
@@ -1186,7 +1209,7 @@ impl Members {
                 _ => {}
             }
         }
-        Ok(Self::Listed(set_members(set)?))
+        Ok(Self::Listed(set.members_with(budget)?))
     }
 
     pub(crate) fn len(&self) -> usize {
@@ -1202,17 +1225,6 @@ impl Members {
             Self::Subset(base, _) => value::subset_at(base, i as u64),
             Self::Listed(xs) => xs[i].clone(),
         }
-    }
-}
-
-fn check_set(s: &Value) -> R<()> {
-    if s.is_set() {
-        Ok(())
-    } else {
-        Err(Fault::eval(format!(
-            "Attempted to use {} {s} as a set",
-            s.describe()
-        )))
     }
 }
 

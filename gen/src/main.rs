@@ -101,6 +101,9 @@ struct Args {
     /// under -nowarning, rather than evaluate them as a Boolean, as it does by default
     #[arg(long)]
     walk_assigned: bool,
+    /// TLC's -maxSetSize bound on constructed enumerated sets (default 1,000,000)
+    #[arg(long, default_value_t = cv::DEFAULT_MAX_SET_SIZE, value_name = "N")]
+    max_set_size: u64,
     /// Also lower the model to MSL for the Metal backend: writes this .metal file and its
     /// metadata beside it as .json, unless the lowering refuses the model, which
     /// --gpu-eligibility then says why
@@ -2835,6 +2838,7 @@ fn new_gen<'a>(
         startup: Vec::new(),
         tlc_ints: false,
         walk_assigned: false,
+        max_set_size: cv::DEFAULT_MAX_SET_SIZE,
     }
 }
 
@@ -2873,6 +2877,7 @@ fn compile_staged(
     );
     g.tlc_ints = args.tlc_ints;
     g.walk_assigned = args.walk_assigned;
+    g.max_set_size = args.max_set_size.max(1);
     check_constants(&modules, &g.defs, &cfg)?;
     if let Some(n) = modules.iter().find_map(|m| let_register_write(m, &g.defs)) {
         bail!(

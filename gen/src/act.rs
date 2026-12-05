@@ -905,7 +905,7 @@ impl<'a> Gen<'a> {
             // tuples, lists its left operand first
             if b0.witness {
                 if self.normalized_set(env, rhs) {
-                    dom = Self::tlc_sorted(dom);
+                    dom = self.tlc_sorted(dom);
                 } else if let Some(order) = self.lazy_order(&b0, env, rhs) {
                     dom.sort_by_key(|(x, _)| {
                         order.iter().position(|y| y == x).unwrap_or(usize::MAX)

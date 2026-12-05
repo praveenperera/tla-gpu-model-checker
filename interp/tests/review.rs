@@ -461,7 +461,10 @@ fn a_function_built_in_full_runs_no_effect() {
 #[test]
 fn an_unlisted_set_is_compared_only_as_tlc_compares_it() {
     // TLC fails to list Nat \ Nat to compare it with {} (exit 75)
-    let m = refused("InfiniteEq");
+    let m = match run("InfiniteEq") {
+        Err(Stop::MaybeEval(m)) => m,
+        other => panic!("expected InfiniteEq MaybeEval, got {other:?}"),
+    };
     assert!(m.contains("which TLC fails to compare or list"), "{m}");
 }
 
@@ -905,11 +908,15 @@ fn non_enumerable_subseteq_left_operands_are_refused() {
 fn seq_empty_stays_non_enumerable_while_keeping_membership_and_finiteness() {
     // TLC exits 75 on enumerating `Seq({})`, `Cardinality(Seq({}))`, and `Seq({}) = {<<>>}`,
     // while accepting `\in`, `IsFiniteSet`, `Seq(S) = Seq(T)`, and finite interval `\subseteq`
-    for name in ["SeqEmptyInit", "SeqEmptyCard", "SeqEmptyEq"] {
+    assert!(
+        matches!(run("SeqEmptyInit"), Err(Stop::Unsupported(_))),
+        "SeqEmptyInit: expected Unsupported"
+    );
+    for name in ["SeqEmptyCard", "SeqEmptyEq"] {
         let got = run(name);
         assert!(
-            matches!(got, Err(Stop::Unsupported(_))),
-            "{name}: expected Unsupported, got {got:?}"
+            matches!(got, Err(Stop::MaybeEval(_))),
+            "{name}: expected MaybeEval, got {got:?}"
         );
     }
     assert_eq!(passed("SeqEmptyCompat"), (1, 2, 1));
@@ -1066,5 +1073,143 @@ fn membership_in_a_set_written_out_compares_its_members_in_order() {
         matches!(&r.verdict, Verdict::InvariantError { invariant, initial: true, .. } if invariant == "Inv"),
         "{:?}",
         r.verdict
+    );
+}
+
+#[test]
+fn enabled_primed_level_uses_current_state_level() {
+    // inside ENABLED, TLCGet("level")' reads the current state's level (1 at Init), not 2
+    let r = run("EnabledPrimedLevel");
+    assert_eq!(violated(r), "Inv");
+    assert_eq!(passed("EnabledNestedLevel"), (1, 2, 1));
+    // outside ENABLED, ordinary priming in Next still reads level + 1 (= 2)
+    let r = run("NextPrimedLevel").expect("NextPrimedLevel checks");
+    assert_eq!(
+        r.verdict,
+        Verdict::Violated {
+            invariant: "Inv".into()
+        }
+    );
+    assert_eq!(trace_states(&r), ["x=0", "x=1"]);
+    assert_eq!(totals(&r), (Some((1, 1)), 2, 2, 0, 2));
+}
+
+#[test]
+fn function_set_finiteness_and_cardinality_handle_singleton_ranges() {
+    // [Nat -> {1}] is finite with cardinality 1; [Nat -> {1, 2}] is infinite
+    assert_eq!(violated(run("FiniteSingletonRange")), "Inv");
+    assert_eq!(passed("FiniteSingletonRangeCard"), (1, 2, 1));
+}
+
+#[test]
+fn set_construction_enforces_max_set_size_and_mixed_kind_unions() {
+    // default 1,000,000 bound rejects (1..500001) \cup (500002..1000001), matching TLC exit 75
+    let r = run("UnionLimitOutput").expect("UnionLimitOutput checks");
+    assert!(
+        matches!(&r.verdict, Verdict::InvariantError { invariant, initial: true, .. } if invariant == "Inv"),
+        "{:?}",
+        r.verdict
+    );
+    assert_eq!(totals(&r), (None, 1, 1, 1, 1));
+    // raising max_set_size lets it pass, and standalone Cardinality(1..1000001) passes by default
+    let raised = check(
+        &spec("UnionLimitOutput"),
+        &cfg("UnionLimitOutput"),
+        &Options {
+            max_set_size: 1_100_000,
+            ..Options::default()
+        },
+        Limits::default(),
+    )
+    .expect("raised max_set_size passes");
+    assert_eq!(raised.verdict, Verdict::Passed);
+    assert_eq!(passed("IntervalCardOverLimit"), (1, 2, 1));
+    // (1..4000000) \cup (5000000..9000000) stops immediately without allocating millions
+    let start = Instant::now();
+    let r = run("UnionLeftLarge").expect("UnionLeftLarge checks");
+    assert!(
+        matches!(&r.verdict, Verdict::InvariantError { invariant, initial: true, .. } if invariant == "Inv"),
+        "{:?}",
+        r.verdict
+    );
+    assert!(
+        start.elapsed() < Duration::from_millis(250),
+        "UnionLeftLarge took {:?}",
+        start.elapsed()
+    );
+    // 1 \in ({1} \cup {TRUE}) raises TLC's mixed-kind comparison error (exit 75)
+    let r = run("UnionMixedHit").expect("UnionMixedHit checks");
+    assert!(
+        matches!(&r.verdict, Verdict::InvariantError { invariant, initial: true, .. } if invariant == "Inv"),
+        "{:?}",
+        r.verdict
+    );
+    assert_eq!(totals(&r), (None, 1, 1, 1, 1));
+}
+
+#[test]
+fn lazy_set_constructors_defer_operand_checks_like_tlc() {
+    for name in [
+        "FinitenessUnknownEmpty",
+        "ProductBadSide",
+        "RecordBadField",
+        "FuncSetBadRange",
+        "SeqInBadBase",
+    ] {
+        assert_eq!(passed(name), (1, 2, 1), "{name}");
+    }
+    // matching nonempty and reversed-order controls still raise TLC's evaluation error
+    let dir = std::env::temp_dir().join(format!("warpspec-interp-r13-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("create temp dir");
+    let controls = [
+        ("ProdBadFirst", "Cardinality(7 \\X {}) = 0"),
+        ("ProdNonEmptyBad", "Cardinality({1} \\X 7) = 0"),
+        ("RecBadFirst", "Cardinality([b : 7, a : {}]) = 0"),
+        ("RecNonEmptyBad", "Cardinality([a : {1}, b : 7]) = 0"),
+        ("FuncBadDom", "Cardinality([7 -> {}]) = 0"),
+        ("FuncNonEmptyBad", "Cardinality([{1} -> 7]) = 1"),
+        ("SeqNonEmptyBad", "<<1>> \\in Seq(1)"),
+        ("FinDiffSingleton", "IsFiniteSet([(Nat \\ Nat) -> {1}])"),
+    ];
+    for (name, expr) in controls {
+        let p = dir.join(format!("{name}.tla"));
+        let c = dir.join(format!("{name}.cfg"));
+        std::fs::write(
+            &p,
+            format!(
+                "---- MODULE {name} ----\nEXTENDS Integers, Sequences, FiniteSets\nVARIABLE x\nInit == x = 0\nNext == UNCHANGED x\nInv == ({expr})\n====\n"
+            ),
+        )
+        .expect("write spec");
+        std::fs::write(&c, "INIT Init\nNEXT Next\nINVARIANT Inv\n").expect("write cfg");
+        let r = check(&p, &c, &Options::default(), Limits::default())
+            .unwrap_or_else(|e| panic!("{name}: unexpected stop {e:?}"));
+        assert!(
+            matches!(&r.verdict, Verdict::InvariantError { invariant, initial: true, .. } if invariant == "Inv"),
+            "{name}: {:?}",
+            r.verdict
+        );
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn promotion_deadline_bounds_large_set_construction() {
+    let limits = Limits {
+        max_distinct: None,
+        max_elapsed: Some(Duration::from_millis(5)),
+    };
+    let start = Instant::now();
+    let r = check(
+        &spec("BenchInterrupt"),
+        &cfg("BenchInterrupt"),
+        &Options::default(),
+        limits,
+    );
+    assert!(matches!(r, Err(Stop::Limit(_))), "{r:?}");
+    assert!(
+        start.elapsed() < Duration::from_millis(100),
+        "5 ms budget ran for {:?}",
+        start.elapsed()
     );
 }

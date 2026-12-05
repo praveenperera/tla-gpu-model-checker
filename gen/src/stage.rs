@@ -649,6 +649,8 @@ pub struct Gen<'a> {
     /// `--walk-assigned`: Next keeps walking its conjuncts as an action once every variable
     /// is assigned, as TLC does under -nowarning, rather than evaluate them as a Boolean
     pub walk_assigned: bool,
+    /// TLC's `-maxSetSize` bound on constructed enumerated sets (default 1,000,000)
+    pub max_set_size: u64,
 }
 
 /// TLC's text for an operation whose result leaves its 32-bit integers, as its
@@ -2291,6 +2293,27 @@ fn classes<'c>(
     by.into_iter().collect()
 }
 
+/// Whether `c` contains a nonempty contiguous integer `CV::Set`, which TLC prints as `a..b`
+/// or `{a, ..., b}` depending on whether it was built as an interval or a set literal
+fn has_contiguous_int_set(c: &CV) -> bool {
+    match c {
+        CV::Set(xs) => {
+            let contiguous = !xs.is_empty()
+                && xs.iter().all(|e| matches!(e, CV::Int(_)))
+                && xs
+                    .windows(2)
+                    .all(|w| matches!(w, [CV::Int(a), CV::Int(b)] if a.checked_add(1) == Some(*b)));
+            contiguous || xs.iter().any(has_contiguous_int_set)
+        }
+        CV::Tup(xs) => xs.iter().any(has_contiguous_int_set),
+        CV::Rec(fs) => fs.iter().any(|(_, v)| has_contiguous_int_set(v)),
+        CV::Fun(kv) => kv
+            .iter()
+            .any(|(k, v)| has_contiguous_int_set(k) || has_contiguous_int_set(v)),
+        _ => false,
+    }
+}
+
 /// Pairs of two classes of values whose signatures leave it to their values whether TLC
 /// stops are checked one by one up to this many
 const PAIRWISE: usize = 1 << 16;
@@ -2387,6 +2410,7 @@ fn sym_tlc_eq(x: &CV, y: &CV, ord: &TlcOrder) -> R<bool> {
                 return all(&xs, &ys);
             }
             (Sym::Subset(p), Sym::Subset(q)) => return cv_tlc_eq(p, q, ord),
+            (Sym::Interval(a, b), Sym::Interval(c, d)) => return Ok(a == c && b == d),
             _ => {}
         }
     }
@@ -2454,6 +2478,7 @@ fn set_empty(c: &CV, ord: &TlcOrder) -> R<bool> {
             }
             Sym::Product(xs) => any_empty(xs.iter(), ord)?,
             Sym::Subset(_) | Sym::Nat | Sym::Int | Sym::Str | Sym::Seq(_) => false,
+            Sym::Interval(lo, hi) => hi < lo,
             // TLC's Any refuses the question, with its own message
             Sym::Any => {
                 return Err(eval_error("Shouldn't call isEmpty() on value ANY".into()));
@@ -5074,10 +5099,12 @@ impl<'a> Gen<'a> {
                 }
                 SetX::FuncSet(a, b) => {
                     let fa = self.is_finite_v(a)?;
+                    if fa && matches!(a, V::C(c) if c.count() == Some(0)) {
+                        return Ok(true);
+                    }
                     let fb = self.is_finite_v(b)?;
                     if (fa && fb)
-                        || matches!(a, V::C(CV::Set(s)) if s.is_empty())
-                        || matches!(b, V::C(CV::Set(s)) if s.len() <= 1)
+                        || (fb && matches!(b, V::C(c) if c.count().is_some_and(|n| n <= 1)))
                     {
                         Ok(true)
                     } else if !matches!(a, V::C(_)) || !matches!(b, V::C(_)) {
@@ -5091,6 +5118,127 @@ impl<'a> Gen<'a> {
         }
     }
 
+    /// Rejects a constructed enumerated set past `self.max_set_size`, as TLC's `-maxSetSize`
+    /// (`TLCGlobals.setBound`) does
+    fn check_set_size(&self, n: usize) -> R<()> {
+        if (n as u64) > self.max_set_size {
+            return Err(crate::cv::eval_error(format!(
+                "Attempted to construct a set with too many elements (>{}).",
+                self.max_set_size
+            )));
+        }
+        Ok(())
+    }
+
+    /// Constant `\cup`, `\cap`, or `\` when at least one side is a large `Sym::Interval`
+    fn interval_set_op(&self, op: &str, x: &CV, y: &CV) -> R<CV> {
+        let as_iv = |c: &CV| match c {
+            CV::Sym(s) if let Sym::Interval(lo, hi) = **s => Some((lo, hi)),
+            _ => None,
+        };
+        let over = || {
+            eval_error(format!(
+                "Attempted to construct a set with too many elements (>{}).",
+                self.max_set_size
+            ))
+        };
+        match op {
+            "\\cup" => {
+                if !x.finite()? || !y.finite()? {
+                    return CV::cup(x.clone(), y.clone());
+                }
+                Err(over())
+            }
+            "\\cap" => match (as_iv(x), as_iv(y)) {
+                (Some((a, b)), Some((c, d))) => {
+                    let (lo, hi) = (a.max(c), b.min(d));
+                    if hi < lo {
+                        return Ok(CV::Set(vec![]));
+                    }
+                    let n = (hi as i128 - lo as i128 + 1) as u128;
+                    if n > self.max_set_size as u128 {
+                        return Err(over());
+                    }
+                    Ok(CV::Set((lo..=hi).map(CV::Int).collect()))
+                }
+                (Some((lo, hi)), None) | (None, Some((lo, hi))) => {
+                    let other = if as_iv(x).is_some() { y } else { x };
+                    let iv = CV::Sym(Box::new(Sym::Interval(lo, hi)));
+                    let mut out = Vec::new();
+                    for e in other.elems()? {
+                        if e.member(&iv)? {
+                            out.push(e);
+                        }
+                    }
+                    self.check_set_size(out.len())?;
+                    Ok(CV::set(out))
+                }
+                (None, None) => unreachable!(),
+            },
+            _ => match (as_iv(x), as_iv(y)) {
+                (Some((a, b)), Some((c, d))) => {
+                    let left_hi = b.min(c.saturating_sub(1));
+                    let right_lo = a.max(d.saturating_add(1));
+                    let left_n = if left_hi >= a {
+                        (left_hi as i128 - a as i128 + 1) as u128
+                    } else {
+                        0
+                    };
+                    let right_n = if b >= right_lo {
+                        (b as i128 - right_lo as i128 + 1) as u128
+                    } else {
+                        0
+                    };
+                    if left_n + right_n > self.max_set_size as u128 {
+                        return Err(over());
+                    }
+                    let mut out = Vec::with_capacity((left_n + right_n) as usize);
+                    if left_n > 0 {
+                        out.extend((a..=left_hi).map(CV::Int));
+                    }
+                    if right_n > 0 {
+                        out.extend((right_lo..=b).map(CV::Int));
+                    }
+                    Ok(CV::Set(out))
+                }
+                (Some((lo, hi)), None) => {
+                    let iv = CV::Sym(Box::new(Sym::Interval(lo, hi)));
+                    let mut removed = std::collections::BTreeSet::new();
+                    for e in y.elems()? {
+                        if e.member(&iv)?
+                            && let CV::Int(i) = e
+                        {
+                            removed.insert(i);
+                        }
+                    }
+                    let total = (hi as i128 - lo as i128 + 1) as u128;
+                    let keep = total - removed.len() as u128;
+                    if keep > self.max_set_size as u128 {
+                        return Err(over());
+                    }
+                    Ok(CV::Set(
+                        (lo..=hi)
+                            .filter(|i| !removed.contains(i))
+                            .map(CV::Int)
+                            .collect(),
+                    ))
+                }
+                (None, Some((lo, hi))) => {
+                    let iv = CV::Sym(Box::new(Sym::Interval(lo, hi)));
+                    let mut out = Vec::new();
+                    for e in x.elems()? {
+                        if !e.member(&iv)? {
+                            out.push(e);
+                        }
+                    }
+                    self.check_set_size(out.len())?;
+                    Ok(CV::set(out))
+                }
+                (None, None) => unreachable!(),
+            },
+        }
+    }
+
     /// Cardinality(s)
     pub fn card(&self, cx: &mut Cx, s: &V) -> R<V> {
         if let V::H(h) = s {
@@ -5098,15 +5246,23 @@ impl<'a> Gen<'a> {
             return Ok(self.ti(cx, n, Some((0, i32::MAX as i64))));
         }
         match s {
-            // Permutations(S) past what is listed: |S|!, which TLC's 32-bit Cardinality holds
-            // only up to 12 elements
-            V::C(CV::Sym(sym)) if matches!(**sym, Sym::Perms(_)) => {
-                let n = CV::Sym(sym.clone())
-                    .count()
-                    .and_then(|n| i32::try_from(n).ok())
-                    .ok_or_else(|| {
-                        eval_error(format!("Cardinality of {s:?} overflows TLC's integers"))
-                    })?;
+            // symbolic finite sets counted without listing: `[Nat -> {1}]`, `1..1000001`,
+            // `Permutations(S)`, `SUBSET`, products, record sets
+            V::C(c @ CV::Sym(_)) if let Some(n) = c.count() => {
+                let n = i32::try_from(n).ok().ok_or_else(|| {
+                    eval_error(format!("Cardinality of {s:?} overflows TLC's integers"))
+                })?;
+                Ok(V::C(CV::Int(n as i64)))
+            }
+            V::C(CV::Set(xs)) => {
+                if sort_stops(xs, &self.order) {
+                    return Err(eval_error(
+                        "Cardinality of a set with incomparable elements".into(),
+                    ));
+                }
+                let n = i32::try_from(xs.len()).ok().ok_or_else(|| {
+                    eval_error(format!("Cardinality of {s:?} overflows TLC's integers"))
+                })?;
                 Ok(V::C(CV::Int(n as i64)))
             }
             V::C(c) => Ok(V::C(CV::Int(c.elems()?.len() as i64))),
@@ -5308,6 +5464,11 @@ impl<'a> Gen<'a> {
             _ => (a, b),
         };
         if let (V::C(x), V::C(y)) = (&a, &b) {
+            if matches!(x, CV::Sym(s) if matches!(**s, Sym::Interval(..)))
+                || matches!(y, CV::Sym(s) if matches!(**s, Sym::Interval(..)))
+            {
+                return self.interval_set_op(op, x, y).map(V::C);
+            }
             if op == "\\cup" && (x.elems().is_err() || y.elems().is_err()) {
                 return Ok(V::C(CV::cup(x.clone(), y.clone())?));
             }
@@ -5315,11 +5476,31 @@ impl<'a> Gen<'a> {
                 return Ok(V::C(CV::Sym(Box::new(Sym::Diff(x.clone(), y.clone())))));
             }
             let (x, y) = (x.elems()?, y.elems()?);
-            return Ok(V::C(CV::set(match op {
+            // TLC compares elements across nonempty sides of \cup, \cap and \
+            if !x.is_empty()
+                && !y.is_empty()
+                && !stop_rows(
+                    x.iter().enumerate(),
+                    y.iter().enumerate(),
+                    &x,
+                    &y,
+                    &self.order,
+                )
+                .is_empty()
+            {
+                return Err(eval_error(format!(
+                    "cannot compare elements of mixed kinds in {op}"
+                )));
+            }
+            let res = CV::set(match op {
                 "\\cup" => x.into_iter().chain(y).collect(),
                 "\\cap" => x.into_iter().filter(|e| y.contains(e)).collect(),
                 _ => x.into_iter().filter(|e| !y.contains(e)).collect(),
-            })));
+            });
+            if let CV::Set(ref xs) = res {
+                self.check_set_size(xs.len())?;
+            }
+            return Ok(V::C(res));
         }
         // a universe holding the constant elements of either side, so `Nodes \ DOMAIN f`
         // keeps model values the runtime side's universe of integers lacks
@@ -5903,13 +6084,17 @@ impl<'a> Gen<'a> {
                     .collect(),
             )))
         } else if picked.iter().all(|(v, g)| is_const(v) && is_const(g)) {
-            C(CV::set(
+            let res = CV::set(
                 picked
                     .into_iter()
                     .filter(|(_, g)| matches!(g, C(CV::Bool(true))))
                     .map(|(v, _)| if let C(c) = v { c } else { unreachable!() })
                     .collect(),
-            ))
+            );
+            if let CV::Set(ref xs) = res {
+                self.check_set_size(xs.len())?;
+            }
+            C(res)
         } else if picked.iter().all(|(v, _)| is_const(v)) {
             // constant images of runtime members: a bitset over the images
             let CV::Set(list) = CV::set(
@@ -6027,13 +6212,14 @@ impl<'a> Gen<'a> {
     fn union_of(&self, cx: &mut Cx, v: V) -> R<V> {
         match v {
             V::H(h) => Ok(V::H(self.h_call(cx, "u32", "big_union", &h))),
-            // a member that is infinite keeps the union described
+            // a member that is infinite keeps the union described; reuse set_op so
+            // cross-kind comparisons, Sym::Interval and max_set_size are all enforced
             V::C(c) => {
-                let mut acc = CV::Set(vec![]);
+                let mut acc = V::C(CV::Set(vec![]));
                 for s in c.elems()? {
-                    acc = CV::cup(acc, s)?;
+                    acc = self.set_op(cx, "\\cup", acc, V::C(s))?;
                 }
-                Ok(V::C(acc))
+                Ok(acc)
             }
             V::Elems(xs) => {
                 let mut acc = V::C(CV::Set(vec![]));
@@ -6094,7 +6280,8 @@ impl<'a> Gen<'a> {
             | Sym::Str
             | Sym::Seq(_)
             | Sym::Subset(_)
-            | Sym::Product(_),
+            | Sym::Product(_)
+            | Sym::Interval(..),
         ) = (x, sym)
         {
             return Err(format!(
@@ -6120,6 +6307,20 @@ impl<'a> Gen<'a> {
                 I(c) if *sym == Sym::Nat => B(self.t(cx, "bool", format!("{c} >= 0"))),
                 I(_) => C(CV::Bool(*sym == Sym::Int)),
                 // an enum is in Int or Nat when its value is one of the universe's members that is
+                E(u, _) => {
+                    let s = CV::Sym(Box::new(sym.clone()));
+                    let sub: Vec<CV> = u
+                        .list
+                        .iter()
+                        .filter(|v| v.member(&s).unwrap_or(false))
+                        .cloned()
+                        .collect();
+                    return self.mem(cx, x, &C(CV::set(sub)));
+                }
+                _ => C(CV::Bool(false)),
+            },
+            Sym::Interval(lo, hi) => match x {
+                I(c) => B(self.t(cx, "bool", format!("({c} >= {lo}) && ({c} <= {hi})"))),
                 E(u, _) => {
                     let s = CV::Sym(Box::new(sym.clone()));
                     let sub: Vec<CV> = u
@@ -9500,6 +9701,73 @@ impl<'a> Gen<'a> {
             // is generated; one it makes for each state is not, and is noted
             // the argument is evaluated even where nothing is printed, as TLC evaluates it, so
             // a write or a refusal inside it still acts
+            "ToString" if args.len() == 1 => {
+                let v = self.ev(cx, env, &args[0])?;
+                if self.interval_set(env, &args[0])
+                    && let V::C(ref c) = v
+                {
+                    let s = match c {
+                        CV::Set(xs) if xs.is_empty() => "{}".to_string(),
+                        CV::Set(xs)
+                            if let (Some(CV::Int(lo)), Some(CV::Int(hi))) =
+                                (xs.first(), xs.last()) =>
+                        {
+                            format!("{lo}..{hi}")
+                        }
+                        CV::Sym(sym) if let Sym::Interval(lo, hi) = **sym => {
+                            if hi < lo {
+                                "{}".to_string()
+                            } else {
+                                format!("{lo}..{hi}")
+                            }
+                        }
+                        _ => self.builtins.tlc_string(c),
+                    };
+                    if self.builtins.evaluates_once() {
+                        self.order.intern(&s);
+                    }
+                    return Ok(V::C(CV::Str(s)));
+                }
+                return match v {
+                    V::C(c) => {
+                        let top_listed = matches!(&args[0], Ast::SetEnum(_))
+                            || matches!(&args[0], Ast::Apply(op, _) if op.strip_prefix(STANDARD).unwrap_or(op) == "TLCEval");
+                        let ambiguous = match &c {
+                            CV::Set(xs) if top_listed => xs.iter().any(has_contiguous_int_set),
+                            _ => has_contiguous_int_set(&c),
+                        };
+                        if ambiguous {
+                            return Err(
+                                "ToString of an integer set, which TLC prints as a..b or {a, ..., b} depending on how it was built"
+                                    .into(),
+                            );
+                        }
+                        self.builtins
+                            .tlc("ToString", &[c])
+                            .expect("ToString is a TLC builtin")
+                            .map(V::C)
+                    }
+                    x if let Some(vals) = self.ty_of(&x).as_ref().and_then(Self::values_of) => {
+                        if vals.iter().any(has_contiguous_int_set) {
+                            return Err(
+                                "ToString of a runtime integer set, which TLC prints as a..b or {a, ..., b} depending on how it was built"
+                                    .into(),
+                            );
+                        }
+                        let table = CV::fun(
+                            vals.into_iter()
+                                .map(|v| {
+                                    let s = self.builtins.tlc_string(&v);
+                                    (v, CV::Str(s))
+                                })
+                                .collect(),
+                        );
+                        self.apply(cx, &V::C(table), &x)
+                    }
+                    _ => Err(crate::const_eval::Builtins::runtime_refusal("ToString")
+                        .unwrap_or_else(|| "unsupported operator ToString".into())),
+                };
+            }
             "PrintT" if args.len() == 1 => {
                 let v = self.ev(cx, env, &args[0])?;
                 if !self.builtins.prints_here() {
@@ -9916,22 +10184,6 @@ impl<'a> Gen<'a> {
                 ))
             }
             ("TLCEval", [x]) => Ok(x.clone()),
-            // ToString of a runtime scalar: the string of each value it may take, looked up
-            // by its value
-            ("ToString", [x])
-                if !matches!(x, V::C(_))
-                    && let Some(vals) = self.ty_of(x).as_ref().and_then(Self::values_of) =>
-            {
-                let table = CV::fun(
-                    vals.into_iter()
-                        .map(|v| {
-                            let s = self.builtins.tlc_string(&v);
-                            (v, CV::Str(s))
-                        })
-                        .collect(),
-                );
-                self.apply(cx, &V::C(table), x)
-            }
             // TLCSet("exit", TRUE) for a state stops TLC's search, and stops the run here;
             // any other value leaves the search going
             ("TLCSet", [V::C(CV::Str(k)), v]) if k == "exit" && !self.builtins.in_assume() => {
@@ -9969,8 +10221,14 @@ impl<'a> Gen<'a> {
 
     // ---- sets as domains --------------------------------------------------------
 
-    /// `dom` in the order TLC enumerates a set it builds as a value, which is value order
-    pub fn tlc_sorted(mut dom: Vec<(CV, V)>) -> Vec<(CV, V)> {
+    /// `dom` in the order TLC enumerates a set it builds as a value: `self.order`'s TLC
+    /// intern order when known for every member, else value order
+    pub fn tlc_sorted(&self, mut dom: Vec<(CV, V)>) -> Vec<(CV, V)> {
+        let keys: Vec<&CV> = dom.iter().map(|(c, _)| c).collect();
+        if let Some(order) = self.order.members(&keys) {
+            let mut slots: Vec<Option<(CV, V)>> = dom.into_iter().map(Some).collect();
+            return order.into_iter().filter_map(|i| slots[i].take()).collect();
+        }
         dom.sort_by(|a, b| a.0.cmp(&b.0));
         dom
     }
@@ -10017,7 +10275,7 @@ impl<'a> Gen<'a> {
         }
         let mut dom = self.domain_of(cx, s)?;
         if search {
-            dom = Self::tlc_sorted(dom);
+            dom = self.tlc_sorted(dom);
         }
         Ok(dom.into_iter().map(|(x, g)| (V::C(x), g)).collect())
     }
@@ -12341,7 +12599,11 @@ impl<'a> Gen<'a> {
                 for x in xs {
                     vs.push(self.ev(cx, env, x)?);
                 }
-                norm(V::Elems(vs))
+                let res = norm(V::Elems(vs));
+                if let V::C(CV::Set(ref elems)) = res {
+                    self.check_set_size(elems.len())?;
+                }
+                res
             }
             Ast::SetFilter(b, pred) => {
                 if let Some(v) = self.subset_filter(cx, env, b, pred)? {
@@ -13150,13 +13412,17 @@ impl<'a> Gen<'a> {
     /// A set from a per-element condition over the elements of `s`
     fn set_from_bits(&self, cx: &mut Cx, s: &V, picked: Vec<(CV, V)>) -> R<V> {
         if picked.iter().all(|(_, g)| is_const(g)) {
-            return Ok(V::C(CV::set(
+            let res = CV::set(
                 picked
                     .into_iter()
                     .filter(|(_, g)| matches!(g, V::C(CV::Bool(true))))
                     .map(|(x, _)| x)
                     .collect(),
-            )));
+            );
+            if let CV::Set(ref xs) = res {
+                self.check_set_size(xs.len())?;
+            }
+            return Ok(V::C(res));
         }
         let list: Vec<CV> = match s {
             V::Set(u, _) => u.list.clone(),
@@ -13469,6 +13735,9 @@ impl<'a> Gen<'a> {
             }
         }
         if let (C(CV::Int(lo)), C(CV::Int(hi))) = (x, y) {
+            if hi >= lo && (*hi as i128 - *lo as i128 + 1) > self.max_set_size as i128 {
+                return Ok(C(CV::Sym(Box::new(Sym::Interval(*lo, *hi)))));
+            }
             return Ok(C(CV::set((*lo..=*hi).map(CV::Int).collect())));
         }
         self.runtime_range(cx, x, y)

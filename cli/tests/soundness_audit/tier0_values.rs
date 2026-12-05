@@ -70,3 +70,72 @@ fn a_cold_check_never_passes_a_spec_whose_evaluation_error_tier0_found() {
         assert_eq!(v["tier0"]["outcome"], "declined", "{module}: {v}");
     }
 }
+
+#[test]
+fn enabled_level_singleton_range_set_limits_and_warm_parity_match_tlc() {
+    let init = [json!({ "x": 0 })];
+    let step = [json!({ "x": 0 }), json!({ "x": 1 })];
+    let tier0_only = |want| Expect {
+        tier0: want,
+        compiled: Tlc::Refused,
+        compact: Tlc::Refused,
+    };
+    // ENABLED primed level reads the current state's level; ordinary Next reads level + 1
+    assert_every_run(
+        "EnabledPrimedLevel",
+        &[],
+        &tier0_only(Tlc::Violated("Inv", &init)),
+    );
+    assert_every_run(
+        "EnabledNestedLevel",
+        &[],
+        &tier0_only(Tlc::Passed((1, 2, 1))),
+    );
+    assert_every_run(
+        "NextPrimedLevel",
+        &[],
+        &Expect::everywhere(Tlc::Violated("Inv", &step)),
+    );
+    // [Nat -> {1}] is finite with cardinality 1 across every backend and storage mode
+    assert_every_run(
+        "FiniteSingletonRange",
+        &[],
+        &Expect::everywhere(Tlc::Violated("Inv", &init)),
+    );
+    assert_every_run(
+        "FiniteSingletonRangeCard",
+        &[],
+        &Expect::everywhere(Tlc::Passed((1, 2, 1))),
+    );
+    // TLC's default 1,000,000 set construction bound and mixed-kind union error hold everywhere
+    assert_every_run(
+        "UnionLimitOutput",
+        &[],
+        &Expect::everywhere(Tlc::Evaluation),
+    );
+    assert_every_run(
+        "IntervalCardOverLimit",
+        &[],
+        &Expect::everywhere(Tlc::Passed((1, 2, 1))),
+    );
+    assert_every_run("UnionMixedHit", &[], &Expect::everywhere(Tlc::Evaluation));
+    assert_every_run("UnionLeftLarge", &[], &Expect::everywhere(Tlc::Evaluation));
+    // deferred operand checks match TLC passes everywhere (tier0_only where gen refuses)
+    for module in ["FinitenessUnknownEmpty", "ProductBadSide", "RecordBadField"] {
+        assert_every_run(module, &[], &tier0_only(Tlc::Passed((1, 2, 1))));
+    }
+    for module in ["FuncSetBadRange", "SeqInBadBase"] {
+        assert_every_run(module, &[], &Expect::everywhere(Tlc::Passed((1, 2, 1))));
+    }
+    // warm and cold auto agree with TLC on ToString(1..3) and CHOOSE over strings
+    assert_every_run(
+        "ToStringInterval",
+        &[],
+        &Expect::everywhere(Tlc::Passed((1, 2, 1))),
+    );
+    assert_every_run(
+        "StringBoundInFunc",
+        &[],
+        &Expect::everywhere(Tlc::Violated("Inv", &init)),
+    );
+}

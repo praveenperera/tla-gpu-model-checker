@@ -94,6 +94,8 @@ pub struct Program {
     pub(crate) slots: Option<u64>,
     /// What Next does with its conjuncts once every variable is assigned
     pub(crate) after_assigned: AfterAssigned,
+    /// TLC's `-maxSetSize` bound on constructed enumerated sets (default 1,000,000)
+    pub(crate) max_set_size: u64,
     /// Why each PROPERTY is checked as it is, as the generator words it
     pub(crate) notes: Vec<String>,
 }
@@ -165,8 +167,11 @@ enum Part<'a> {
     Opaque,
 }
 
+/// TLC's default `-maxSetSize` limit (`TLCGlobals.setBound`) on constructed sets
+pub const DEFAULT_MAX_SET_SIZE: u64 = 1_000_000;
+
 /// How to load and check a spec, beyond the spec and cfg themselves
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct Options {
     /// Directories searched for modules before the spec's own, in order, as TLC searches its
     /// working directory first
@@ -183,6 +188,22 @@ pub struct Options {
     pub slots: Option<u64>,
     /// What Next does with its conjuncts once every variable is assigned
     pub after_assigned: AfterAssigned,
+    /// TLC's `-maxSetSize` bound on constructed enumerated sets (default 1,000,000)
+    pub max_set_size: u64,
+}
+
+impl Default for Options {
+    fn default() -> Self {
+        Self {
+            lib_first: Vec::new(),
+            libs: Vec::new(),
+            skip_liveness: false,
+            no_deadlock: false,
+            slots: None,
+            after_assigned: AfterAssigned::default(),
+            max_set_size: DEFAULT_MAX_SET_SIZE,
+        }
+    }
 }
 
 /// What TLC's successor walk does with the conjuncts left once every variable is assigned,
@@ -1291,6 +1312,7 @@ impl<'a> Loader<'a> {
             check_deadlock: cfg.check_deadlock() && !opts.no_deadlock,
             slots: opts.slots,
             after_assigned: opts.after_assigned,
+            max_set_size: opts.max_set_size,
             notes,
         })
     }

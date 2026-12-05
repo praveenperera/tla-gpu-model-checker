@@ -88,7 +88,8 @@ Options:
                       given once per format
   -difftrace          print each counterexample state after the first with only the
                       variables that changed
-  -cleanup, -terse, -gzip, -fp N, -fpbits N, -fpmem X, -maxSetSize N, -noGenerateSpecTE,
+  -maxSetSize N       maximum size of a constructed enumerated set [default: 1000000]
+  -cleanup, -terse, -gzip, -fp N, -fpbits N, -fpmem X, -noGenerateSpecTE,
   -teSpecOutDir DIR, -lncheck WHEN, -aril N, -view
                       accepted and ignored with a warning: they tune TLC itself
   -generateSpecTE, -userFile, -debugger, -postcondition
@@ -162,14 +163,6 @@ const IGNORED: &[(&str, Takes, &str)] = &[
         "warpspec sizes its fingerprint table itself",
     ),
     (
-        "-maxSetSize",
-        Takes::Integer {
-            min: 1,
-            max: i32::MAX as i64,
-        },
-        "warpspec has no limit on the sets it enumerates",
-    ),
-    (
         "-teSpecOutDir",
         Takes::Text,
         "warpspec writes no trace-exploration spec",
@@ -230,6 +223,8 @@ pub struct Invocation {
     pub dump: Option<StateDump>,
     /// `-difftrace` and `-dumpTrace`
     pub trace_output: TraceOutput,
+    /// `-maxSetSize N`: maximum size of a constructed enumerated set (default 1,000,000)
+    pub max_set_size: Option<u64>,
     /// The options accepted with no effect, with why, which a warning names
     pub ignored: Vec<(String, &'static str)>,
     /// Directories searched for EXTENDS and INSTANCE modules before the spec's own, as TLC
@@ -314,6 +309,7 @@ pub fn parse(args: &[OsString]) -> Result<Invocation, ArgError> {
         coverage: false,
         dump: None,
         trace_output: TraceOutput::default(),
+        max_set_size: None,
         ignored: Vec::new(),
         lib_first: Vec::new(),
         libs: Vec::new(),
@@ -376,6 +372,21 @@ pub fn parse(args: &[OsString]) -> Result<Invocation, ArgError> {
             // double-dashed, as no TLC option is, so it cannot collide with one TLC adds
             "--sound-symmetry-liveness" => inv.sound_symmetry_liveness = true,
             "-difftrace" => inv.trace_output.diff = true,
+            "-maxSetSize" => {
+                let v = value("-maxSetSize")?;
+                let n = v
+                    .parse::<i64>()
+                    .ok()
+                    .filter(|n| (1..=i32::MAX as i64).contains(n))
+                    .ok_or_else(|| {
+                        bad(
+                            "-maxSetSize",
+                            &v,
+                            format!("expected an integer from 1 to {}", i32::MAX),
+                        )
+                    })?;
+                inv.max_set_size = Some(n as u64);
+            }
             "-coverage" => {
                 // TLC reports every MIN minutes and once more at the end; warpspec at the end
                 let v = value("-coverage")?;
@@ -697,6 +708,7 @@ impl Invocation {
                     true => AfterAssigned::Walk,
                     false => AfterAssigned::Test,
                 },
+                max_set_size: self.max_set_size,
                 ..GenFlags::default()
             },
             dfid: self.dfid,
@@ -1434,6 +1446,7 @@ fn lines(out: &mut Lines, report: &Report, inv: &Invocation, clock: &Clock, live
             out,
             v,
             draft.trace_text.as_deref(),
+            draft.trace.as_ref(),
             dfid,
             report.overflow_cause(),
             &draft.notes,
@@ -1689,6 +1702,7 @@ fn found_failure(
         out,
         &f.failure.verdict(),
         f.trace_text.as_deref(),
+        f.trace.as_ref(),
         dfid,
         cause,
         notes,
@@ -1708,6 +1722,7 @@ fn failure(
     out: &mut Lines,
     v: &Verdict,
     trace_text: Option<&str>,
+    trace: Option<&serde_json::Value>,
     dfid: bool,
     cause: Option<&crate::widen::Cause>,
     notes: &[String],
@@ -1895,6 +1910,16 @@ fn failure(
                 Msg::new(2216, Class::State, format!("{n}:\n{vars}\n"))
             }
             Step::State { n, label, vars } => {
+                let label = if label.starts_with('<')
+                    && label.ends_with('>')
+                    && label != "<Initial predicate>"
+                {
+                    step_call(trace, n)
+                        .map(|call| format!("<{call}>"))
+                        .unwrap_or(label)
+                } else {
+                    label
+                };
                 Msg::new(2217, Class::State, format!("{n}: {label}\n{vars}\n"))
             }
             Step::Stuttering { n } => Msg::new(2218, Class::State, format!("{n}: Stuttering")),
@@ -1904,6 +1929,16 @@ fn failure(
             },
         });
     }
+}
+
+/// The parameterized action call (`A(1)`) recorded on step `state` of the JSON trace, if any
+fn step_call(trace: Option<&serde_json::Value>, state: u64) -> Option<&str> {
+    trace?
+        .as_array()?
+        .iter()
+        .find(|s| s.get("state").and_then(|v| v.as_u64()) == Some(state))?
+        .get("call")?
+        .as_str()
 }
 
 /// One step of a TLC-format trace
@@ -2265,8 +2300,6 @@ mod tests {
             ("-fpbits", "0"),
             ("-fpbits", "30"),
             ("-fp", "130"),
-            ("-maxSetSize", "1"),
-            ("-maxSetSize", "2147483647"),
             ("-aril", "-1"),
             ("-aril", "2147483648"),
             ("-fpmem", "0"),
@@ -2275,6 +2308,11 @@ mod tests {
         for (flag, v) in accepted {
             let inv = parsed(&[flag, v, "S"]).unwrap_or_else(|e| panic!("{flag} {v}: {e}"));
             assert_eq!(inv.ignored[0].0, flag);
+        }
+        for (v, expected) in [("1", 1), ("2147483647", i32::MAX as u64)] {
+            let inv = parsed(&["-maxSetSize", v, "S"]).unwrap_or_else(|e| panic!("{v}: {e}"));
+            assert_eq!(inv.max_set_size, Some(expected));
+            assert!(inv.ignored.is_empty(), "{:?}", inv.ignored);
         }
         for v in ["0", "2147483647"] {
             assert!(

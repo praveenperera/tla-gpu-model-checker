@@ -970,6 +970,11 @@ impl Builtins {
                     }
                     Ok(CV::fun(domain.into_iter().zip(xs).collect()))
                 }
+                Sym::Interval(lo, hi) if hi >= lo => {
+                    let span = (*hi as i128 - *lo as i128 + 1) as u64;
+                    Ok(CV::Int(*lo + self.below(span) as i64))
+                }
+                Sym::Interval(..) => Err(eval_error("RandomElement of the empty set".into())),
                 _ => Err(eval_error(format!("RandomElement of the infinite set {s}"))),
             },
             _ => Err(eval_error(format!("RandomElement of a non-set {s}"))),
@@ -3109,6 +3114,10 @@ fn write_sym(o: &mut String, s: &Sym, ord: Option<&Printer>) {
             o.push_str("Permutations(");
             write_tlc(o, b, ord);
             o.push(')');
+        }
+        Sym::Interval(lo, hi) if hi < lo => o.push_str("{}"),
+        Sym::Interval(lo, hi) => {
+            let _ = write!(o, "{lo}..{hi}");
         }
     }
 }

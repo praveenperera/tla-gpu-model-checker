@@ -2324,3 +2324,46 @@ fn tier0_closes_a_failure_with_tlcs_totals_where_it_stopped() {
         assert_eq!(msg(2199).zip(msg(2194)), closing, "{module}: {text}");
     }
 }
+
+#[test]
+fn tool_trace_includes_action_call_and_honors_max_set_size() {
+    // GeneratedLabel: TLC -tool state 2 carries the parameterized call `<A(1)>`
+    let out = tlc(&[
+        "-tool",
+        "-workers",
+        "1",
+        "interp/tests/specs/GeneratedLabel",
+    ]);
+    let text = stdout(&out);
+    assert_eq!(out.status.code(), Some(12), "{text}");
+    let f = frames(&text);
+    assert!(
+        f.iter()
+            .any(|(c, class, t)| (*c, *class) == (2217, 4) && t == "2: <A(1)>\nx = 1\n"),
+        "{f:#?}"
+    );
+    // UnionLimitOutput: default 1,000,000 limit exits 75; `-maxSetSize 1100000` exits 0
+    let over = tlc(&[
+        "-tool",
+        "-workers",
+        "1",
+        "interp/tests/specs/UnionLimitOutput",
+    ]);
+    assert_eq!(over.status.code(), Some(75), "{}", stdout(&over));
+    let raised = tlc(&[
+        "-tool",
+        "-workers",
+        "1",
+        "-maxSetSize",
+        "1100000",
+        "interp/tests/specs/UnionLimitOutput",
+    ]);
+    let text = stdout(&raised);
+    assert_eq!(raised.status.code(), Some(0), "{text}");
+    let f = frames(&text);
+    assert!(
+        f.iter().any(|(c, _, t)| *c == 2199
+            && t == "2 states generated, 1 distinct states found, 0 states left on queue."),
+        "{f:#?}"
+    );
+}

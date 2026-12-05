@@ -55,9 +55,16 @@ pub enum Sym {
     Perms(CV),
     /// TLC's `Any`, which every value is a member of and which is never enumerated
     Any,
+    /// A large constant integer interval `lo..hi` (`hi >= lo`, length past `max_set_size`),
+    /// kept symbolic so `Cardinality`, `IsFiniteSet` and `\in` work without listing it while
+    /// keeping `CV::Set` strictly disjoint in size
+    Interval(i64, i64),
 }
 
 pub type R<T> = Result<T, String>;
+
+/// TLC's default `-maxSetSize` bound (`TLCGlobals.setBound`) on constructed enumerated sets
+pub const DEFAULT_MAX_SET_SIZE: u64 = 1_000_000;
 
 /// The most elements a set may have for its SUBSET to be listed
 pub const MAX_SUBSET_BASE: usize = 20;
@@ -118,6 +125,24 @@ impl CV {
         }
     }
 
+    /// Whether a constant set is known to have at least one member without listing it
+    pub fn is_nonempty(&self) -> bool {
+        match self {
+            CV::Set(xs) => !xs.is_empty(),
+            CV::Sym(s) => match &**s {
+                Sym::Nat | Sym::Int | Sym::Str | Sym::Subset(_) | Sym::Seq(_) | Sym::Any => true,
+                Sym::Interval(lo, hi) => lo <= hi,
+                Sym::Product(ss) => ss.iter().all(CV::is_nonempty),
+                Sym::RecSet(fs) => fs.iter().all(|(_, s)| s.is_nonempty()),
+                Sym::FuncSet(d, c) => d.count() == Some(0) || c.is_nonempty(),
+                Sym::Cup(ss) => ss.iter().any(CV::is_nonempty),
+                Sym::Perms(_) => true,
+                Sym::Diff(..) => false,
+            },
+            _ => false,
+        }
+    }
+
     /// How many members a finite set has, counted from its description without listing it;
     /// none for an infinite set or a count past `u128`
     pub fn count(&self) -> Option<u128> {
@@ -127,10 +152,25 @@ impl CV {
         match self {
             CV::Set(xs) => Some(xs.len() as u128),
             CV::Sym(s) => match &**s {
-                // the one function on an empty domain, whatever the codomain
-                Sym::FuncSet(d, c) => match d.count()? {
-                    0 => Some(1),
-                    n => c.count()?.checked_pow(u32::try_from(n).ok()?),
+                Sym::Interval(lo, hi) => Some(if hi < lo {
+                    0
+                } else {
+                    (*hi as i128 - *lo as i128 + 1) as u128
+                }),
+                // the one function on an empty domain, whatever the codomain; a singleton
+                // codomain also has cardinality 1 regardless of domain size
+                Sym::FuncSet(d, c) => match d.count() {
+                    Some(0) => Some(1),
+                    Some(n) => match c.count()? {
+                        0 => Some(0),
+                        1 => Some(1),
+                        m => m.checked_pow(u32::try_from(n).ok()?),
+                    },
+                    None => match c.count()? {
+                        0 if d.is_nonempty() => Some(0),
+                        1 => Some(1),
+                        _ => None,
+                    },
                 },
                 Sym::RecSet(fs) => product(fs.iter().map(|(_, s)| s)),
                 Sym::Product(ss) => product(ss.iter()),
@@ -428,6 +468,9 @@ impl CV {
                 }
                 // TLC stops on any use of Any that lists it, such as its emptiness
                 Sym::Any => Err(eval_error("Shouldn't enumerate the value ANY".into())),
+                Sym::Interval(..) => Err(eval_error(
+                    "Attempted to construct a set with too many elements.".into(),
+                )),
             },
             _ => Err(format!("expected a set, got {self}")),
         }
@@ -444,11 +487,19 @@ impl CV {
             CV::Set(_) => true,
             CV::Sym(sym) => match &**sym {
                 Sym::Nat | Sym::Int | Sym::Str | Sym::Any => false,
+                Sym::Interval(..) => true,
                 // only <<>> is a sequence over the empty set
                 Sym::Seq(e) => e.elems().is_ok_and(|x| x.is_empty()),
                 Sym::FuncSet(d, c) => {
-                    let empty = |x: &CV| x.elems().is_ok_and(|x| x.is_empty());
-                    empty(d) || empty(c) || (d.finite()? && c.finite()?)
+                    let fd = d.finite()?;
+                    if fd && d.count() == Some(0) {
+                        return Ok(true);
+                    }
+                    let fc = c.finite()?;
+                    if fc && c.count().is_some_and(|n| n <= 1) {
+                        return Ok(true);
+                    }
+                    fd && fc
                 }
                 Sym::Subset(b) => b.finite()?,
                 Sym::RecSet(fs) => {
@@ -499,6 +550,13 @@ impl CV {
             CV::Set(xs) => Ok(xs.binary_search(self).is_ok()),
             CV::Sym(sym) => match &**sym {
                 Sym::Any => Ok(true),
+                Sym::Interval(lo, hi) => match self {
+                    CV::Int(i) => Ok(*lo <= *i && *i <= *hi),
+                    CV::Model(m) if model_type(m).is_none() => Ok(false),
+                    _ => Err(eval_error(format!(
+                        "{self} compared with the members of {s}"
+                    ))),
+                },
                 // TLC compares a model value with anything, and stops on any other value of
                 // the wrong kind
                 Sym::Nat | Sym::Int | Sym::Str => match (&**sym, self) {

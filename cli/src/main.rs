@@ -675,6 +675,7 @@ fn main() -> ExitCode {
                 skip_liveness: args.generator.skip_liveness,
                 all_init: false,
                 after_assigned: warpspec_interp::AfterAssigned::Test,
+                max_set_size: None,
             };
             match check::gen_only(
                 &args.spec,
@@ -972,6 +973,7 @@ fn check_options(args: CheckArgs, cpu_backend: CpuBackendChoice) -> CheckOptions
             skip_liveness: args.generator.skip_liveness,
             all_init: false,
             after_assigned: warpspec_interp::AfterAssigned::Test,
+            max_set_size: None,
         },
         dfid: args.dfid,
         no_deadlock: args.no_deadlock,
@@ -1017,6 +1019,7 @@ fn run_conform(args: ConformArgs) -> ExitCode {
                 skip_liveness: args.generator.skip_liveness,
                 all_init: true,
                 after_assigned: warpspec_interp::AfterAssigned::Test,
+                max_set_size: None,
             },
             cache_dir: args.cache_dir,
             no_cache: args.no_cache,

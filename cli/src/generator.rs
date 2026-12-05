@@ -56,6 +56,9 @@ pub struct GenFlags {
     /// What Next does with its conjuncts once every variable is assigned: TLC's Boolean test,
     /// or under `warpspec tlc -nowarning` its walk (`--walk-assigned`)
     pub after_assigned: AfterAssigned,
+    /// TLC's `-maxSetSize` bound on constructed enumerated sets (`--max-set-size`); `None`
+    /// uses TLC's default 1,000,000
+    pub max_set_size: Option<u64>,
 }
 
 /// What one generator run does with the effects of evaluating the constants: TLC's prints, the
@@ -407,6 +410,11 @@ fn run(
     }
     if flags.after_assigned == AfterAssigned::Walk {
         cmd.arg("--walk-assigned");
+    }
+    if let Some(n) = flags.max_set_size
+        && n != warpspec_interp::DEFAULT_MAX_SET_SIZE
+    {
+        cmd.arg("--max-set-size").arg(n.to_string());
     }
     let record = match effects {
         EffectMode::Perform => None,
@@ -771,15 +779,19 @@ pub fn input_key(
     part(spec.as_os_str().as_encoded_bytes());
     part(cfg.as_os_str().as_encoded_bytes());
     part(&read(cfg)?);
+    let max_set_size = flags
+        .max_set_size
+        .unwrap_or(warpspec_interp::DEFAULT_MAX_SET_SIZE);
     part(
         format!(
-            "{:?} {:?} {} {} {} {:?}",
+            "{:?} {:?} {} {} {} {:?} {}",
             flags.ints,
             flags.seq_words,
             flags.seq_cap_room,
             flags.skip_liveness,
             flags.all_init,
-            flags.after_assigned
+            flags.after_assigned,
+            max_set_size,
         )
         .as_bytes(),
     );

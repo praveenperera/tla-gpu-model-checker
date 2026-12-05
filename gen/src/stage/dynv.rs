@@ -716,7 +716,9 @@ impl Gen<'_> {
     fn tests_lazily(&self, c: &CV) -> R<bool> {
         match c {
             // listing a described set only to learn it is listable can exhaust memory
-            CV::Sym(s) if !matches!(&**s, Sym::Diff(..) | Sym::Perms(_)) => Ok(true),
+            CV::Sym(s) if !matches!(&**s, Sym::Diff(..) | Sym::Perms(_) | Sym::Interval(..)) => {
+                Ok(true)
+            }
             _ => Ok(c.elems().is_err() || !c.finite()?),
         }
     }
@@ -793,7 +795,7 @@ impl Gen<'_> {
                     }
                     acc
                 }
-                Sym::Diff(..) | Sym::Perms(_) => {
+                Sym::Diff(..) | Sym::Perms(_) | Sym::Interval(..) => {
                     return Err(format!(
                         "membership of an interned value in {c}, which the generator does not test lazily"
                     ));

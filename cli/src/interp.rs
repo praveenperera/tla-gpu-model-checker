@@ -423,6 +423,10 @@ fn run(
         no_deadlock: opts.no_deadlock,
         slots: opts.slots,
         after_assigned: opts.generator.after_assigned,
+        max_set_size: opts
+            .generator
+            .max_set_size
+            .unwrap_or(warpspec_interp::DEFAULT_MAX_SET_SIZE),
     };
     let res = warpspec_interp::check(&inputs.spec, &inputs.cfg, &iopts, limits);
     let seconds = start.elapsed().as_secs_f64();
@@ -459,6 +463,22 @@ fn run(
         (Err(warpspec_interp::Stop::Config(m)), Use::Only | Use::Fallback) => {
             report.tier0 = Some(tier0(Outcome::Checked, None));
             return Err(Stop::new(StopKind::Config, m));
+        }
+        (Err(warpspec_interp::Stop::MaybeEval(why)), Use::Only) => {
+            return Err(Stop::new(
+                StopKind::Generation,
+                format!("unsupported by the tier-0 interpreter: {why}"),
+            )
+            .with_hint(
+                "use --cpu-backend auto, which compiles what the interpreter does not evaluate",
+            ));
+        }
+        (Err(warpspec_interp::Stop::MaybeEval(why)), Use::Cold) => {
+            declined(report, Outcome::Declined, why.clone())?;
+            if let Some(t) = report.tier0.as_mut() {
+                t.handed_error = Some(why);
+            }
+            return Ok(None);
         }
         (Err(warpspec_interp::Stop::Unsupported(why)), Use::Only) => {
             return Err(Stop::new(

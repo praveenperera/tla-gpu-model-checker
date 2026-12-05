@@ -3,7 +3,7 @@
 use std::rc::Rc;
 
 use crate::error::{Fault, R};
-use crate::eval::{Binding, Closure, Ctx, Effects, Env, Machine, lookup};
+use crate::eval::{Binding, Closure, Ctx, Effects, Env, Machine, Members, lookup};
 use crate::ir::{Bi, Expr};
 use crate::value::{self, Lazy, Value, is_unlisted, lazy_len};
 
@@ -171,9 +171,23 @@ impl<'p> Machine<'p> {
                 if (unlisted(&a) && b.is_set()) || (unlisted(&b) && a.is_set()) {
                     return Ok(Value::Lazy(Rc::new(Lazy::Cup(a, b))));
                 }
-                let mut xs = a.members()?.to_vec();
-                xs.extend(b.members()?.iter().cloned());
-                Value::set(xs)
+                let budget = self.budget();
+                let ma = Members::of_with(&a, budget)?;
+                let mb = Members::of_with(&b, budget)?;
+                // union's distinct count is at least max(|a|, |b|), so reject huge sides early
+                budget.check_set_size(ma.len() as u64)?;
+                budget.check_set_size(mb.len() as u64)?;
+                let strict_cmp = ma.len() > 0 && mb.len() > 0;
+                let mut xs = Vec::with_capacity(ma.len().saturating_add(mb.len()).min(16_384));
+                for i in 0..ma.len() {
+                    budget.tick()?;
+                    xs.push(ma.get(i));
+                }
+                for i in 0..mb.len() {
+                    budget.tick()?;
+                    xs.push(mb.get(i));
+                }
+                Value::set_with(xs, budget, strict_cmp)
             }
             Bi::Intersect => {
                 let (a, b) = (ev(0)?, ev(1)?);
@@ -181,13 +195,18 @@ impl<'p> Machine<'p> {
                     (Value::Lazy(l), _) if is_unlisted(l) => (b.clone(), a.clone()),
                     _ => (a.clone(), b.clone()),
                 };
+                let budget = self.budget();
+                let ms = Members::of_with(&small, budget)?;
                 let mut out = Vec::new();
-                for x in small.members()?.iter() {
-                    if value::member(x, &other)? {
-                        out.push(x.clone());
+                for i in 0..ms.len() {
+                    budget.tick()?;
+                    let x = ms.get(i);
+                    if value::member(&x, &other)? {
+                        out.push(x);
+                        budget.check_set_size(out.len() as u64)?;
                     }
                 }
-                Ok(Value::set_sorted(out))
+                Value::set_sorted_with(out, budget)
             }
             Bi::SetMinus => {
                 let (a, b) = (ev(0)?, ev(1)?);
@@ -197,13 +216,18 @@ impl<'p> Machine<'p> {
                 if matches!(&a, Value::Lazy(l) if is_unlisted(l)) {
                     return Ok(Value::Lazy(Rc::new(Lazy::Diff(a, b))));
                 }
+                let budget = self.budget();
+                let ma = Members::of_with(&a, budget)?;
                 let mut out = Vec::new();
-                for x in a.members()?.iter() {
-                    if !value::member(x, &b)? {
-                        out.push(x.clone());
+                for i in 0..ma.len() {
+                    budget.tick()?;
+                    let x = ma.get(i);
+                    if !value::member(&x, &b)? {
+                        out.push(x);
+                        budget.check_set_size(out.len() as u64)?;
                     }
                 }
-                Ok(Value::set_sorted(out))
+                Value::set_sorted_with(out, budget)
             }
             Bi::Subseteq => Ok(Value::Bool(value::subseteq(&ev(0)?, &ev(1)?)?)),
             Bi::Subset => {
@@ -218,19 +242,29 @@ impl<'p> Machine<'p> {
             }
             Bi::BigUnion => {
                 let s = ev(0)?;
+                let budget = self.budget();
+                let ms = Members::of_with(&s, budget)?;
                 let mut xs = Vec::new();
-                for m in s.members()?.iter() {
-                    xs.extend(m.members()?.iter().cloned());
+                let mut nonempty_sets = 0usize;
+                for i in 0..ms.len() {
+                    budget.tick()?;
+                    let m = ms.get(i);
+                    let mm = Members::of_with(&m, budget)?;
+                    budget.check_set_size(mm.len() as u64)?;
+                    if mm.len() > 0 {
+                        nonempty_sets += 1;
+                    }
+                    for j in 0..mm.len() {
+                        budget.tick()?;
+                        xs.push(mm.get(j));
+                    }
                 }
-                Value::set(xs)
+                Value::set_with(xs, budget, nonempty_sets >= 2)
             }
             Bi::Domain => ev(0)?.domain(),
             Bi::Seq => {
-                let s = ev(0)?;
-                if !s.is_set() {
-                    return Err(Fault::eval(format!("Attempted to use {s} as a set")));
-                }
-                Ok(Value::Lazy(Rc::new(Lazy::Seq(s))))
+                // TLC checks that the base is a set only when an operation inspects it
+                Ok(Value::Lazy(Rc::new(Lazy::Seq(ev(0)?))))
             }
             // TLC's Len, Tail and SubSeq take a string as the sequence of its characters, in
             // Java's UTF-16 units, and the others refuse one
@@ -332,7 +366,7 @@ impl<'p> Machine<'p> {
                 Value::Set(xs) => count(xs.len() as u64, "Cardinality"),
                 Value::Lazy(l) => match lazy_len(&l)? {
                     Some(n) => count(n, "Cardinality"),
-                    None if is_unlisted(&l) => Err(Fault::unsupported(format!(
+                    None if is_unlisted(&l) => Err(Fault::maybe_eval(format!(
                         "computing Cardinality of the non-enumerable set {}",
                         Value::Lazy(l.clone())
                     ))),
@@ -371,9 +405,10 @@ impl<'p> Machine<'p> {
                 Value::Int(i) => self.regs.borrow().get(&i).cloned().ok_or_else(|| {
                     Fault::eval(format!("TLCGet({i}) reads a register TLCSet never set"))
                 }),
-                // primed, it is the level of the successor, one more than the state's
+                // primed, it is the level of the successor, one more than the state's, except
+                // inside ENABLED where TLC evaluates TLCGet("level")' at the current state's level
                 Value::Str(s) if s.as_str() == "level" => int(
-                    (self.level.get() + u64::from(cx.primed)) as i64,
+                    (self.level.get() + u64::from(cx.primed && !cx.enabled)) as i64,
                     "TLCGet(\"level\")",
                 ),
                 v => Err(Fault::unsupported(format!("TLCGet({v})"))),
