@@ -253,9 +253,6 @@ struct RunnerArgs {
     /// The warpspec cache whose code cache holds the model compiled, or files it once compiled
     #[arg(long, value_name = "DIR", requires = "model")]
     code_cache: Option<PathBuf>,
-    /// Maximum total size of managed cache areas (overrides $WARPSPEC_CACHE_MAX)
-    #[arg(long, value_name = "BYTES|unlimited", allow_hyphen_values = true, value_parser = cache::parse_limit)]
-    cache_max: Option<cache::CacheLimit>,
     /// The runner's command line
     #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
     args: Vec<OsString>,
@@ -666,8 +663,7 @@ fn main() -> ExitCode {
         Cmd::Conform(args) => run_conform(*args),
         Cmd::Runner(args) => {
             let cache = args.code_cache.clone();
-            let cache_max = args.cache_max;
-            zero_rustc::runner_main(args.installed(), cache, cache_max, args.args)
+            zero_rustc::runner_main(args.installed(), cache, args.args)
         }
         Cmd::Tlc(args) => tlc::main(&args.args, &java::ModulePath::default()),
         // clap drops a `--`, which SANY's command line and java's pass on, so these two read

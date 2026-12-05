@@ -1,9 +1,7 @@
 //! The host driver, shared model and kernel sources embedded at build time (build.rs),
 //! written out under the cache so `warpspec` needs no repository checkout to compile a runner
 
-use std::fs::File;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 
 use color_eyre::eyre::{Result, WrapErr, eyre};
 
@@ -35,12 +33,10 @@ impl Tree {
 }
 
 /// The shared tree under `runtime/<hash>/`: the embedded files except the GPU kernels,
-/// which only a GPU build reads, from its own full copy (`write_into`). Holds a shared lock on
-/// `runtime-<hash>.lock` until dropped so no concurrent warpspec of another version evicts it
+/// which only a GPU build reads, from its own full copy (`write_into`)
 #[derive(Clone, Debug)]
 pub struct SharedTree {
     pub root: PathBuf,
-    _lock: Arc<File>,
 }
 
 impl SharedTree {
@@ -50,12 +46,10 @@ impl SharedTree {
 }
 
 /// The generator's bundled modules (TLC's Bags) under `bundled/<hash>/`, apart from the shared
-/// tree so a check that builds no runner with rustc writes only them. Holds a shared lock on
-/// `runtime-<hash>.lock` until dropped so no concurrent warpspec of another version evicts them
+/// tree so a check that builds no runner with rustc writes only them
 #[derive(Clone, Debug)]
 pub struct Bundled {
     pub root: PathBuf,
-    _lock: Arc<File>,
 }
 
 impl Bundled {
@@ -86,45 +80,35 @@ pub fn shared_host_dir(cache: &Cache) -> PathBuf {
 pub fn shared(cache: &Cache) -> Result<SharedTree> {
     let hash = hash();
     let root = cache.runtime_dir(hash);
-    let lock = ensure_tree(cache, &root, hash, shared_file)?;
-    Ok(SharedTree { root, _lock: lock })
+    ensure_tree(cache, &root, hash, shared_file)?;
+    Ok(SharedTree { root })
 }
 
 /// The generator's bundled modules under `bundled/<hash>/`, written once
 pub fn bundled(cache: &Cache) -> Result<Bundled> {
     let hash = hash();
     let root = cache.bundled_dir(hash);
-    let lock = ensure_tree(cache, &root, hash, bundled_file)?;
-    Ok(Bundled { root, _lock: lock })
+    ensure_tree(cache, &root, hash, bundled_file)?;
+    Ok(Bundled { root })
 }
 
-/// Ensures the tree at `root` is complete while holding `runtime-<hash>.lock` shared so no
-/// other warpspec version can evict `runtime/<hash>/` or `bundled/<hash>/` while the caller
-/// uses the returned guard. Concurrent repairs of one hash serialize on
-/// `runtime-<hash>.install.lock`, separate from the long-lived shared use lock so installing
-/// `runtime/<hash>/` never deadlocks or blocks behind a process reading `bundled/<hash>/`
-fn ensure_tree(
-    cache: &Cache,
-    root: &Path,
-    hash: &str,
-    keep: impl Fn(&str) -> bool,
-) -> Result<Arc<File>> {
-    let use_lock = cache.runtime_use_lock(hash)?;
+/// Installs the tree at `root` unless it is complete, marking it used by this session so its
+/// own trim keeps it, and noting the write when it installed one. Under `--no-cache` the
+/// session never trims, so installing a shared dependency there evicts nothing
+fn ensure_tree(cache: &Cache, root: &Path, hash: &str, keep: impl Fn(&str) -> bool) -> Result<()> {
+    cache.protect(root);
     if is_complete(root) {
-        cache.protect(root);
-        return Ok(Arc::new(use_lock));
+        return Ok(());
     }
 
     // serialize concurrent repairs of one runtime hash so a process that saw a pruned tree
     // before another finished installing it never moves the new tree aside. std locks with
     // flock on Linux and macOS and LockFileEx on Windows, each held per open file, so threads
     // of one process that each open the lock exclude each other too
-    let install_lock = cache.runtime_install_lock(hash)?;
+    let _lock = cache.runtime_lock(hash)?;
     install(cache, root, hash, keep, |_| {})?;
-    drop(install_lock);
-    cache.protect(root);
-    cache.evict();
-    Ok(Arc::new(use_lock))
+    cache.note_write();
+    Ok(())
 }
 
 /// Whether `root` holds a finished tree: one only ever arrives whole, by rename
@@ -364,23 +348,17 @@ mod tests {
     fn the_runtime_lock_excludes_threads_of_one_process_per_cache() {
         let one = tempfile::tempdir().expect("a temporary directory");
         let two = tempfile::tempdir().expect("a temporary directory");
-        let held = cache(one.path())
-            .runtime_install_lock(hash())
-            .expect("the lock");
+        let held = cache(one.path()).runtime_lock(hash()).expect("the lock");
 
         let (other_tx, other_rx) = mpsc::channel();
         let (same_tx, same_rx) = mpsc::channel();
         std::thread::scope(|s| {
             s.spawn(|| {
-                let _lock = cache(two.path())
-                    .runtime_install_lock(hash())
-                    .expect("the lock");
+                let _lock = cache(two.path()).runtime_lock(hash()).expect("the lock");
                 other_tx.send(()).expect("send");
             });
             s.spawn(|| {
-                let _lock = cache(one.path())
-                    .runtime_install_lock(hash())
-                    .expect("the lock");
+                let _lock = cache(one.path()).runtime_lock(hash()).expect("the lock");
                 same_tx.send(()).expect("send");
             });
 
@@ -418,41 +396,5 @@ mod tests {
         let s = shared(&cache).unwrap();
         assert!(s.host_dir().join("Cargo.toml").is_file());
         assert!(!s.root.join("kernels").exists());
-    }
-
-    /// Holding a `Bundled` handle keeps `runtime-<hash>.lock` held shared so another version's
-    /// exclusive eviction lock is blocked, while installing `shared` for the same hash still
-    /// succeeds without self-deadlock
-    #[test]
-    fn bundled_holds_runtime_use_lock_shared_without_blocking_shared_install() {
-        let dir = tempfile::tempdir().unwrap();
-        let cache = Cache::for_test(dir.path().to_path_buf());
-        let b = bundled(&cache).unwrap();
-
-        // exclusive lock on runtime-<hash>.lock must fail while Bundled is alive
-        let lock_path = cache.root.join(crate::cache::runtime_lock_name(hash()));
-        let probe = std::fs::File::options()
-            .write(true)
-            .open(&lock_path)
-            .unwrap();
-        assert!(
-            matches!(probe.try_lock(), Err(std::fs::TryLockError::WouldBlock)),
-            "Bundled failed to hold runtime-<hash>.lock shared"
-        );
-
-        // installing runtime/<hash>/ in the same process while Bundled is held must not deadlock
-        let s = shared(&cache).unwrap();
-        assert!(s.host_dir().join("Cargo.toml").is_file());
-        assert!(
-            matches!(probe.try_lock(), Err(std::fs::TryLockError::WouldBlock)),
-            "SharedTree failed to hold runtime-<hash>.lock shared"
-        );
-
-        // dropping both handles releases the shared use lock
-        drop(b);
-        drop(s);
-        probe
-            .try_lock()
-            .expect("exclusive lock should succeed once all runtime guards drop");
     }
 }

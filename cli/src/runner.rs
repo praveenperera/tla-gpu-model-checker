@@ -235,7 +235,7 @@ pub fn ensure(plan: &BuildPlan) -> Result<Runner, BuildError> {
 
     let io =
         |what: &str, e: color_eyre::Report| Stop::new(StopKind::Build, format!("{what}: {e:#}"));
-    let lock = plan
+    let _lock = plan
         .cache
         .build_lock(|| {
             if plan.progress {
@@ -257,21 +257,15 @@ pub fn ensure(plan: &BuildPlan) -> Result<Runner, BuildError> {
     }
     let start = Instant::now();
     let model = plan.model_dir.join("model.rs");
-    let _shared;
     let (host_dir, features) = match plan.gpu {
-        // the shared tree is written the first time a runner is built from it, and its
-        // shared runtime lock stays held through the build
-        None => {
-            let tree = crate::runtime::shared(plan.cache)
-                .map_err(|e| io("write the runtime sources", e))?;
-            let dir = tree.host_dir();
-            _shared = Some(tree);
-            (dir, "sweep,lean")
-        }
-        Some(tc) => {
-            _shared = None;
-            (gpu_build::tree(plan, tc, &model)?.host_dir(), "gpu,sweep")
-        }
+        // the shared tree is written the first time a runner is built from it
+        None => (
+            crate::runtime::shared(plan.cache)
+                .map_err(|e| io("write the runtime sources", e))?
+                .host_dir(),
+            "sweep,lean",
+        ),
+        Some(tc) => (gpu_build::tree(plan, tc, &model)?.host_dir(), "gpu,sweep"),
     };
 
     let list = plan.model_dir.join("models.rs");
@@ -346,9 +340,7 @@ pub fn ensure(plan: &BuildPlan) -> Result<Runner, BuildError> {
     if let Some(tc) = plan.gpu {
         plan.cache.protect(&plan.cache.oxide_target_dir(&tc.arch));
     }
-    // release build.lock before evicting so eviction can take its non-blocking shared guard
-    drop(lock);
-    plan.cache.evict();
+    plan.cache.note_write();
     Ok(Runner {
         path: bin,
         cached: false,
@@ -618,13 +610,7 @@ pub fn run(exe: &Exe, plan: &RunPlan) -> Result<RunOutput, Stop> {
 /// run there: not for a search that saves checkpoints, which pauses on Ctrl-C and so keeps a
 /// process of its own. None when the run is the child's, or the output could not be captured
 fn run_in_process(exe: &Exe, plan: &RunPlan, cmd: &Command) -> Option<RunOutput> {
-    let Exe::Zero {
-        model,
-        cache,
-        cache_max,
-        ..
-    } = exe
-    else {
+    let Exe::Zero { model, cache, .. } = exe else {
         return None;
     };
     let checkpointing = matches!(&plan.search, Search::Bfs(b) if b.checkpoint.is_some());
@@ -644,7 +630,7 @@ fn run_in_process(exe: &Exe, plan: &RunPlan, cmd: &Command) -> Option<RunOutput>
         _ => Vec::new(),
     };
     let pid = std::process::id();
-    let run = || crate::zero_rustc::inproc::run(model, cache.as_deref(), *cache_max, args);
+    let run = || crate::zero_rustc::inproc::run(model, cache.as_deref(), args);
     let out = if spills.is_empty() {
         run()
     } else {
@@ -776,7 +762,6 @@ pub enum Exe {
         warpspec: PathBuf,
         model: ZeroModel,
         cache: Option<PathBuf>,
-        cache_max: Option<cache::CacheLimit>,
     },
 }
 
@@ -799,7 +784,6 @@ impl Exe {
                 warpspec,
                 model,
                 cache,
-                cache_max,
             } => {
                 let mut lead = vec![
                     "__runner".into(),
@@ -810,9 +794,6 @@ impl Exe {
                 ];
                 if let Some(c) = cache {
                     lead.extend(["--code-cache".into(), c.clone().into_os_string()]);
-                }
-                if let Some(m) = cache_max {
-                    lead.extend(["--cache-max".into(), m.as_arg().into()]);
                 }
                 lead.push("--".into());
                 (warpspec, lead, vec!["--installed".into()])

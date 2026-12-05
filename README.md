@@ -91,7 +91,7 @@ warpspec pcal -wf -termination Spec.tla
 warpspec conform Spec.tla Spec.cfg run.jsonl
 ```
 
-`warpspec cache status`, `clean` and `prune` report and trim the cache of generated models, compiled code and GPU kernels (auto-evicted on write to 128 MiB by default via `WARPSPEC_CACHE_MAX`; downloaded `nvrtc/` is never evicted). See [docs/cli.md](docs/cli.md) for all of these.
+`warpspec cache status`, `clean` and `prune` report and trim the cache of generated models, compiled code and GPU kernels (kept to 128 MiB by default via `WARPSPEC_CACHE_MAX`, trimmed when a check that wrote to it finishes; downloaded `nvrtc/` is never evicted). See [docs/cli.md](docs/cli.md) for all of these.
 
 ## Benchmarks
 

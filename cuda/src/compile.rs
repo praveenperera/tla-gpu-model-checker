@@ -8,10 +8,9 @@
 //! simulation's too
 
 use std::fmt;
-use std::fs::File;
 use std::io::Read;
 use std::path::Path;
-use std::time::{Duration, Instant, SystemTime};
+use std::time::Instant;
 
 use sha2::{Digest, Sha256};
 
@@ -393,9 +392,6 @@ fn capability(arch: &str) -> Option<u32> {
     rest[..digits].parse().ok()
 }
 
-/// How old a cached kernel file's modification time may grow before a warm hit refreshes it
-const TOUCH_AFTER: Duration = Duration::from_secs(3600);
-
 type Cached = (Option<Vec<u8>>, Option<String>);
 
 /// The cached CUBIN and PTX under `key`, when there is at least one. An empty CUBIN, or PTX
@@ -421,40 +417,29 @@ pub(crate) fn read_cached_with_prefix(
     (cubin.is_some() || ptx.is_some()).then_some((cubin, ptx))
 }
 
+/// The cached file at `path` when it is a regular file of the cache and `valid`, read and
+/// refreshed through one handle that never follows a symlink out of the cache
 fn read_valid_bytes(path: &Path, valid: impl FnOnce(&[u8]) -> bool) -> Option<Vec<u8>> {
-    let mut file = File::open(path).ok()?;
-    let modified = file.metadata().and_then(|m| m.modified()).ok();
+    let mut file = warpspec_cachefile::open_regular(path).ok()?;
     let mut bytes = Vec::new();
     file.read_to_end(&mut bytes).ok()?;
     if !valid(&bytes) {
         return None;
     }
-    touch_if_stale(path, modified);
+    warpspec_cachefile::touch_if_stale(&file);
     Some(bytes)
 }
 
+/// Like [`read_valid_bytes`], for a text file
 fn read_valid_string(path: &Path, valid: impl FnOnce(&str) -> bool) -> Option<String> {
-    let mut file = File::open(path).ok()?;
-    let modified = file.metadata().and_then(|m| m.modified()).ok();
+    let mut file = warpspec_cachefile::open_regular(path).ok()?;
     let mut text = String::new();
     file.read_to_string(&mut text).ok()?;
     if !valid(&text) {
         return None;
     }
-    touch_if_stale(path, modified);
+    warpspec_cachefile::touch_if_stale(&file);
     Some(text)
-}
-
-fn touch_if_stale(path: &Path, modified: Option<SystemTime>) {
-    let stale = modified
-        .and_then(|m| SystemTime::now().duration_since(m).ok())
-        .is_some_and(|age| age > TOUCH_AFTER);
-    if stale {
-        let _ = File::options()
-            .write(true)
-            .open(path)
-            .and_then(|f| f.set_modified(SystemTime::now()));
-    }
 }
 
 /// Stores what NVRTC made under `key`; each file goes in under a temporary name and is
@@ -482,6 +467,9 @@ pub(crate) fn write_cached(
 
 #[cfg(test)]
 mod tests {
+    use std::fs::File;
+    use std::time::{Duration, SystemTime};
+
     use super::*;
 
     #[test]

@@ -21,7 +21,7 @@
 - `warpspec pcal` translates PlusCal as pcal.trans 1.12 does, byte for byte, with no Java. See [docs/pcal.md](docs/pcal.md).
 - `warpspec sany` checks specs as SANY does, and `warpspec java` stands in for `java` when scripts run `tlc2.TLC`, `tla2sany.SANY` or `pcal.trans`.
 - `warpspec doctor` reports whether this machine can check specs, and `warpspec cache status|clean|prune` manages the cache.
-- Managed cache areas (models, compiled code, inputs, GPU kernels, build directories, digests and stale runtimes) now auto-evict on write to stay within 128 MiB by default (`WARPSPEC_CACHE_MAX` or `--cache-max`, including `unlimited`), without touching downloaded `nvrtc/` or slowing warm hits; `warpspec cache status` and `prune` cover all managed areas.
+- Managed cache areas (models, compiled code, inputs, GPU kernels, build directories, digests and stale runtimes) now stay within 128 MiB by default (`WARPSPEC_CACHE_MAX` or `--cache-max`, including `unlimited`): a check that wrote to the cache trims it when it finishes and no other warpspec, of any version, is using it. Downloaded `nvrtc/` is never trimmed, warm hits and `--no-cache` never evict, and `warpspec cache status` and `prune` cover all managed areas.
 - `warpspec check` shows a long search's progress on stderr (`--quiet` turns it off), and `warpspec tlc` prints TLC's progress reports. `--json` reports carry a `schema_version`, with a JSON Schema in [docs/schema/check-v1.json](docs/schema/check-v1.json).
 - `--tlc-ints` uses TLC's 32-bit integers and reports overflow as TLC does; `warpspec tlc` always uses it.
 - `--unsafe-symmetry-liveness` checks liveness over the symmetry-reduced graph, as TLC does. `warpspec tlc` does this by default, and `--sound-symmetry-liveness` checks every state.

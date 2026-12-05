@@ -8,20 +8,19 @@
 //! the model's generated Rust, its IR and its description. The file is stamped with the whole
 //! name, so one renamed, cut short or corrupted is refused and replaced
 //!
-//! `code/` is part of the unified managed cache (`WARPSPEC_CACHE_MAX`, default 128 MiB) and
-//! also honors an optional per-area budget `WARPSPEC_CODE_CACHE_MAX` (`0` turns the code cache
-//! off). Only a write tidies: a hit reads its one file and nothing else, touching its time at
-//! most once an hour so the least recently used order holds
+//! `code/` is part of the unified managed cache (`WARPSPEC_CACHE_MAX`, default 128 MiB), which
+//! the check's session trims when it ends, and also honors an optional per-area budget
+//! `WARPSPEC_CODE_CACHE_MAX` (`0` turns the code cache off) that a write tidies to. A hit reads
+//! its one file and nothing else, touching its time at most once an hour so the least recently
+//! used order holds
 
-use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
 
 use sha2::{Digest, Sha256};
 use warpspec_cranelift::wscode::{Artifact, FORMAT};
 
-use crate::cache::{self, ActiveVersions, CacheLimit, CachePolicy, FileKind, PARTIAL_AGE};
+use crate::cache::{self, Cache, CacheLimit, CachePolicy, FileKind, PARTIAL_AGE};
 
 include!(concat!(env!("OUT_DIR"), "/code_build.rs"));
 
@@ -29,21 +28,24 @@ include!(concat!(env!("OUT_DIR"), "/code_build.rs"));
 /// `unlimited`, or `0` to turn the code cache off
 pub const ENV_MAX: &str = "WARPSPEC_CODE_CACHE_MAX";
 const SUFFIX: &str = ".wscode";
-/// The lock in `code/` a write holds while it files its model and tidies, so two writers never
-/// both count the other's new file over the budget and evict it
+/// The lock in `code/` a write holds while it files its model and tidies to
+/// `WARPSPEC_CODE_CACHE_MAX`, so two writers never both count the other's new file over the
+/// budget and evict it
 pub const LOCK: &str = "write.lock";
 /// The largest file the cache writes or reads, whatever the budget: a compiled model is
 /// kilobytes to a few megabytes, so a larger file is a damaged one, which a hit must not
 /// allocate for
 const MAX_FILE: u64 = 256 << 20;
 
-/// The `code/` directory of a cache and the policy it keeps to
+/// The `code/` directory of a cache and the budget it keeps to
 #[derive(Clone, Debug)]
 pub struct CodeCache {
-    root: PathBuf,
     dir: PathBuf,
-    policy: CachePolicy,
-    active: Arc<Mutex<BTreeSet<PathBuf>>>,
+    /// `WARPSPEC_CODE_CACHE_MAX`, None when unset
+    budget: Option<CacheLimit>,
+    /// The session of the check that uses it, which keeps what it reads and trims the cache
+    /// after it writes; None in a runner process, which only reads what its check compiled
+    session: Option<Cache>,
 }
 
 /// What a file of the cache is named by
@@ -117,39 +119,22 @@ pub struct Tidied {
 }
 
 impl CodeCache {
-    /// The code cache of the cache at `root`, keeping to the policy resolved from `total_flag`
-    /// and the environment
-    pub fn new(root: &Path, total_flag: Option<CacheLimit>) -> Result<Self, String> {
-        let policy = CachePolicy::resolve(total_flag)?;
-        Ok(Self::with_shared(
-            root.to_path_buf(),
-            policy,
-            Arc::new(Mutex::new(BTreeSet::new())),
-        ))
+    /// The code cache of the cache at `root` in a runner process, keeping to the `code/` budget
+    /// the environment sets; its check's session owns the cache and trims it
+    pub fn new(root: &Path) -> Result<Self, String> {
+        Ok(Self {
+            dir: root.join(cache::CODE),
+            budget: CachePolicy::resolve_code()?,
+            session: None,
+        })
     }
 
-    /// Shares the parent [`cache::Cache`]'s root, policy and active-entry protection set
-    pub fn with_shared(
-        root: PathBuf,
-        policy: CachePolicy,
-        active: Arc<Mutex<BTreeSet<PathBuf>>>,
-    ) -> Self {
-        let dir = root.join(cache::CODE);
+    /// The code cache of `session`, which keeps what it reads and trims after it writes
+    pub(crate) fn of_session(session: Cache) -> Self {
         Self {
-            root,
-            dir,
-            policy,
-            active,
-        }
-    }
-
-    /// Marks the cache entry containing `path` as protected during write-time eviction
-    pub fn protect(&self, path: &Path) {
-        if let Some(entry_root) = cache::entry_root(&self.root, path) {
-            self.active
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .insert(entry_root);
+            dir: session.root.join(cache::CODE),
+            budget: session.policy().code,
+            session: Some(session),
         }
     }
 
@@ -158,13 +143,13 @@ impl CodeCache {
     }
 
     fn is_disabled(&self) -> bool {
-        self.policy.code == Some(CacheLimit::Bytes(0))
+        self.budget == Some(CacheLimit::Bytes(0))
     }
 
     /// The largest `.wscode` file this cache writes and reads: capped by `MAX_FILE`, and by
     /// `WARPSPEC_CODE_CACHE_MAX` when explicitly set to a byte count
     fn file_limit(&self) -> u64 {
-        match self.policy.code {
+        match self.budget {
             Some(CacheLimit::Bytes(n)) => n.min(MAX_FILE),
             None | Some(CacheLimit::Unlimited) => MAX_FILE,
         }
@@ -178,12 +163,12 @@ impl CodeCache {
             return None;
         }
         let path = self.path(key);
-        let file = std::fs::File::open(&path).ok()?;
+        let file = warpspec_cachefile::open_regular(&path).ok()?;
         let meta = file.metadata().ok()?;
         let limit = self.file_limit();
         // one past the limit, so a file that grew since its metadata was read is caught too
         let mut bytes = Vec::with_capacity(meta.len().min(limit) as usize);
-        std::io::Read::read_to_end(&mut std::io::Read::take(file, limit + 1), &mut bytes).ok()?;
+        std::io::Read::read_to_end(&mut std::io::Read::take(&file, limit + 1), &mut bytes).ok()?;
         let decoded = match bytes.len() as u64 > limit {
             true => Err("a file larger than any this cache writes".to_string()),
             // SAFETY: a file named for this key was written by `put` in a warpspec of this
@@ -193,8 +178,10 @@ impl CodeCache {
         };
         match decoded {
             Ok(a) => {
-                cache::touch_if_stale(&path, meta.modified().ok());
-                self.protect(&path);
+                warpspec_cachefile::touch_if_stale(&file);
+                if let Some(session) = &self.session {
+                    session.protect(&path);
+                }
                 Some(a)
             }
             Err(_) => {
@@ -204,9 +191,9 @@ impl CodeCache {
         }
     }
 
-    /// Files `artifact` under `key`, then runs bounded write-time eviction across `code/` (when
-    /// `WARPSPEC_CODE_CACHE_MAX` is set) and across all managed cache areas (under
-    /// `WARPSPEC_CACHE_MAX`), holding `evict.lock` then `code/write.lock`
+    /// Files `artifact` under `key`, then tidies `code/` to `WARPSPEC_CODE_CACHE_MAX` when it is
+    /// set, holding [`LOCK`] for both; a file larger than the budget is not kept. The session's
+    /// trim keeps the whole cache to `WARPSPEC_CACHE_MAX` when it ends
     pub fn put(&self, key: &Key, artifact: &Artifact) -> Result<Tidied, String> {
         if self.is_disabled() {
             return Ok(Tidied::default());
@@ -223,14 +210,8 @@ impl CodeCache {
             .dir
             .join(format!("{name}.partial-{}", std::process::id()));
         std::fs::write(&tmp, &bytes).map_err(|e| format!("write {}: {e}", tmp.display()))?;
-
-        // strict lock order: evict.lock before code/write.lock
-        let evict_lock = cache::evict::lock_evict(&self.root).map_err(|e| {
-            let _ = std::fs::remove_file(&tmp);
-            format!("lock {}: {e}", self.root.join(cache::EVICT_LOCK).display())
-        })?;
         let lock_path = self.dir.join(LOCK);
-        let code_lock = std::fs::File::options()
+        let lock = std::fs::File::options()
             .create(true)
             .truncate(false)
             .write(true)
@@ -248,34 +229,15 @@ impl CodeCache {
                 path.display()
             ));
         }
-        self.protect(&path);
-
-        let mut tidied = if let Some(CacheLimit::Bytes(code_max)) = self.policy.code {
-            self.tidy_code(&name, code_max)
-        } else {
-            Tidied::default()
-        };
-
-        if let CacheLimit::Bytes(total_max) = self.policy.total {
-            let protected = self
-                .active
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .clone();
-            let ev = cache::evict::evict_locked(
-                &self.root,
-                total_max,
-                &protected,
-                &ActiveVersions::current(),
-                true,
-            );
-            tidied.stale = tidied.stale.saturating_add(ev.stale);
-            tidied.evicted = tidied.evicted.saturating_add(ev.lru);
-            tidied.freed_bytes = tidied.freed_bytes.saturating_add(ev.freed_bytes);
+        if let Some(session) = &self.session {
+            session.protect(&path);
+            session.note_write();
         }
-
-        drop(code_lock);
-        drop(evict_lock);
+        let tidied = match self.budget {
+            Some(CacheLimit::Bytes(code_max)) => self.tidy_code(&name, code_max),
+            _ => Tidied::default(),
+        };
+        drop(lock);
         Ok(tidied)
     }
 

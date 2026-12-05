@@ -514,8 +514,8 @@ fn compile_ptx(
     });
     match compiled {
         Ok(Ok(Ok((kernels, live)))) => {
-            // protect and evict for any file actually written before returning a liveness
-            // refusal or compile error, so a search PTX write still enforces the cache cap
+            // protect and note any file actually written before returning a liveness refusal
+            // or compile error, so a search PTX write still counts toward the session's trim
             if let Some(dir) = &cache_dir {
                 cache.protect(&dir.join(format!("{}.ptx", kernels.key())));
             }
@@ -529,7 +529,7 @@ fn compile_ptx(
                 _ => false,
             };
             if cache_dir.is_some() && (kernels.cache_written() || live_written) {
-                cache.evict();
+                cache.note_write();
             }
             // the liveness kernels go with the search's, refused as one
             let live = match live.transpose()?.transpose() {
@@ -624,7 +624,7 @@ fn compile_nvrtc(
         cache.protect(&dir.join(format!("{}.cubin", kernels.key())));
         cache.protect(&dir.join(format!("{}.ptx", kernels.key())));
         if kernels.cache_written() {
-            cache.evict();
+            cache.note_write();
         }
     }
     Ok(Ok(Compiled {

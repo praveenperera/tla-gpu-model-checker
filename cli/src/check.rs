@@ -8,7 +8,7 @@ use warpspec_lir::gpu::{Blocker, Kind, SubjectKind};
 
 use crate::alias::AliasRun;
 use crate::backend::{Backend, BackendChoice, GpuSetup, NoGpu};
-use crate::cache::{self, Cache};
+use crate::cache::{self, Cache, CacheHit, CacheUse};
 use crate::cpu_backend::{CpuBackend, CpuBackendChoice};
 use crate::download;
 use crate::eligibility::{self, Gpu};
@@ -701,17 +701,14 @@ pub(crate) fn prepare(
         return Err(usage(format!("--lib {} is not a directory", dir.display())));
     }
     let gen_bin = generator::locate()?;
-    let cache = Cache::locate_with(opts.cache_dir.as_deref(), opts.cache_max)
+    // --no-cache keeps nothing it builds, and so never trims what earlier checks cached
+    let use_ = if opts.no_cache {
+        CacheUse::Bypass
+    } else {
+        CacheUse::Reuse
+    };
+    let cache = Cache::locate_with(opts.cache_dir.as_deref(), opts.cache_max, use_)
         .map_err(|e| usage(format!("{e:#}")))?;
-    // protect the active runtime's rustc build target before early cache writes (`bundled/`,
-    // `digests/`, `inputs/`, `models/`) whenever this check may compile a rustc runner, so
-    // incremental builds reuse compiled dependencies instead of evicting them right before
-    // `runner::ensure`; released once a non-rustc backend (JIT / direct GPU) takes the check
-    let planned_target = (!opts.no_cache && opts.cpu_backend != CpuBackendChoice::Jit)
-        .then(|| cache.target_dir(runtime::hash()));
-    if let Some(target) = &planned_target {
-        cache.protect(target);
-    }
     let bundled =
         runtime::bundled(&cache).map_err(|e| Stop::new(StopKind::Build, format!("{e:#}")))?;
     *after = Some(AfterCheck {
@@ -906,12 +903,7 @@ pub(crate) fn prepare(
     let (backend, metal_found) = match crate::metal::stage(
         opts, &files.msl, &model_src, pipelines, report, backend, &cache,
     )? {
-        crate::metal::Stage::Done(v) => {
-            if let Some(target) = &planned_target {
-                cache.unprotect(target);
-            }
-            return Ok(Prep::Done(v));
-        }
+        crate::metal::Stage::Done(v) => return Ok(Prep::Done(v)),
         crate::metal::Stage::Then(b) => (b, None),
         crate::metal::Stage::Trace(f) => (Backend::Cpu, Some(f)),
     };
@@ -920,12 +912,7 @@ pub(crate) fn prepare(
     // a GPU's failure stands through the CPU rerun that traces it, whichever GPU found it
     let (backend, cuda_found) =
         match crate::cuda::stage(opts, &files.cu, &model_src, report, backend, &cache)? {
-            crate::cuda::Stage::Done(v) => {
-                if let Some(target) = &planned_target {
-                    cache.unprotect(target);
-                }
-                return Ok(Prep::Done(v));
-            }
+            crate::cuda::Stage::Done(v) => return Ok(Prep::Done(v)),
             crate::cuda::Stage::Then(b, f) => (b, f.or(metal_found)),
         };
 
@@ -955,22 +942,12 @@ pub(crate) fn prepare(
         {
             cache.protect(&cache.oxide_target_dir(&tc.arch));
         }
-        let mut wrote_model = false;
         if !opts.no_cache {
-            // the model's lock comes before its directory, so no other check evicts it
-            // while it is written or used
-            let stored = cache
-                .claim_model(&model_dir)
-                .map_err(|e| {
-                    let lock = cache::model_lock::path_for(&model_dir);
-                    Stop::new(StopKind::Build, format!("lock {}: {e}", lock.display()))
-                })
-                .and_then(|()| store_model(&model_dir, &model_src, &inputs));
-            match stored {
+            cache.protect(&model_dir);
+            match store_model(&model_dir, &model_src, &inputs) {
                 Ok(wrote) => {
-                    wrote_model = wrote;
                     if wrote {
-                        cache.evict();
+                        cache.note_write();
                     }
                 }
                 Err(stop) => {
@@ -1003,17 +980,7 @@ pub(crate) fn prepare(
                 }
             };
             match stage {
-                ZeroStage::Run(p) => {
-                    // rustc will not run for this check; release the planned target protection
-                    // and enforce the cap if this run wrote new cache entries while it was held
-                    if let Some(target) = &planned_target {
-                        cache.unprotect(target);
-                        if !p.cached || wrote_model || !inputs_hit {
-                            cache.evict();
-                        }
-                    }
-                    break (p, key, model_dir);
-                }
+                ZeroStage::Run(p) => break (p, key, model_dir),
                 ZeroStage::Rustc(why) => why_rustc = why,
             }
         }
@@ -1112,15 +1079,24 @@ struct GenFiles {
     eligible: PathBuf,
 }
 
+/// What the generator digest a generation was keyed on still owes the cache once the run is
+/// selected
+enum PendingDigest {
+    /// Nothing: no record is keyed on it, or the check's own run settled it already
+    Settled,
+    /// Remembered under `digests/`, whose memo the selected run refreshes and protects
+    Remembered(CacheHit),
+    /// Hashed in memory, which the selected run remembers under `digests/`
+    Computed(cache::ComputedDigest),
+}
+
 /// Cache writes and hits a speculative generation defers until the CPU path is selected
-#[derive(Default)]
 struct PendingPublish {
-    /// Executable digest computed in memory, to be written under `digests/` once selected
-    digest: Option<cache::ComputedDigest>,
+    digest: PendingDigest,
     /// Input record key to publish under `inputs/` once selected
     input_record: Option<String>,
-    /// Recorded input key that hit read-only during speculative lookup, to claim/touch once selected
-    recorded_hit: Option<String>,
+    /// The input record a lookup hit, refreshed and protected once selected
+    recorded_hit: Option<CacheHit>,
 }
 
 /// A model generated for a backend, by the generator or recorded from an earlier check
@@ -1174,8 +1150,9 @@ impl Drop for Speculative {
     }
 }
 
-/// Publishes the deferred cache writes of an accepted speculative generation on the selected
-/// CPU path, or re-verifies and claims a speculative `inputs/` hit under its model lock
+/// Settles an accepted speculative generation on the selected CPU path: re-verifies a
+/// speculative `inputs/` hit's model and protects it, then publishes the deferred cache writes
+/// and refreshes the digest memo and input record the speculative lookup read
 fn adopt_speculative(
     mut g: Generation,
     plan: &GenPlan,
@@ -1183,15 +1160,14 @@ fn adopt_speculative(
     zero: bool,
 ) -> Option<Generation> {
     if g.inputs_hit {
-        let hit_key = g.pending.recorded_hit.take()?;
         let dir = plan.cache.model_dir(&runner::cache_key(
             &recorded_arch(backend, &g.generated)?,
             &g.generated.digest,
             &runtime::shared_host_dir(&plan.cache),
         ));
-        // claim the model before reusing it; if another process evicted it while the GPU probe
-        // was pending, discard the speculative hit and regenerate cleanly
-        plan.cache.claim_model(&dir).ok()?;
+        // a model missing now, as `cache clean` from before the probe began can leave it, means
+        // the speculative hit is discarded and the check generates cleanly
+        plan.cache.protect(&dir);
         let model = dir.join("model.rs");
         let lowered = |hash: &str| zero_rustc::ModelFiles::cached(&dir, hash).holds(hash);
         let usable = model.is_file()
@@ -1202,30 +1178,27 @@ fn adopt_speculative(
         if !usable {
             return None;
         }
-        // refresh/protect the recorded input now that this warm hit is selected
-        let _ = plan.cache.recorded(&hit_key);
-        return Some(g);
     }
     publish_generation_cache(&plan.cache, &g.generated, &mut g.pending);
     Some(g)
 }
 
-/// Writes any deferred digest memo and input record to `cache`, running write-time eviction
-/// at most once if either actually wrote a file
+/// Settles what a selected generation owes `cache`: refreshes and protects the digest memo and
+/// input record it read, and writes the digest memo and input record it computed. A record
+/// only saves the next check the generator run, so failing to write one fails nothing
 fn publish_generation_cache(cache: &Cache, generated: &Generated, pending: &mut PendingPublish) {
-    let mut wrote = false;
-    if let Some(computed) = pending.digest.take()
-        && cache.publish_exe_digest(&computed)
-    {
-        wrote = true;
+    match std::mem::replace(&mut pending.digest, PendingDigest::Settled) {
+        PendingDigest::Settled => {}
+        PendingDigest::Remembered(hit) => cache.adopt(&hit),
+        PendingDigest::Computed(computed) => {
+            cache.publish_exe_digest(&computed);
+        }
     }
-    if let Some(input_key) = pending.input_record.take()
-        && cache.record_without_evict(&input_key, generated).is_ok()
-    {
-        wrote = true;
+    if let Some(hit) = pending.recorded_hit.take() {
+        cache.adopt(&hit);
     }
-    if wrote {
-        cache.evict();
+    if let Some(input_key) = pending.input_record.take() {
+        let _ = cache.record(&input_key, generated);
     }
 }
 
@@ -1277,38 +1250,27 @@ fn generate_for(
         .flatten();
     // the generator's digest names the record: remembered (or hashed now where the platform
     // remembers none), or, the first time this cache meets the generator, hashed in memory on
-    // a thread while the generator runs so speculative runs never write to the cache or wait
-    // on `evict.lock`
-    let known_digest = before.as_ref().and_then(|_| {
-        if speculative {
-            cache.known_exe_digest_readonly(&plan.gen_bin)
-        } else {
-            cache.known_exe_digest(&plan.gen_bin)
-        }
-    });
+    // a thread while the generator runs. Lookups have no side effects: the run that is
+    // selected refreshes what they read (`publish_generation_cache`)
+    let known_digest = before
+        .as_ref()
+        .and_then(|_| cache.known_exe_digest(&plan.gen_bin));
     let digest_task = (before.is_some() && known_digest.is_none()).then(|| {
         let (cache, bin) = (cache.clone(), plan.gen_bin.clone());
         std::thread::spawn(move || cache.compute_exe_digest(&bin))
     });
     let recorded = before
         .as_ref()
-        .zip(known_digest.as_deref())
+        .zip(known_digest.as_ref())
         .and_then(|(k, d)| {
-            let full_key = k.key(d);
-            let g = if speculative {
-                cache.recorded_readonly(&full_key)?
-            } else {
-                cache.recorded(&full_key)?
-            };
+            let (g, hit) = cache.recorded(&k.key(&d.digest))?;
             let dir = cache.model_dir(&runner::cache_key(
                 &recorded_arch(backend, &g)?,
                 &g.digest,
                 &runtime::shared_host_dir(cache),
             ));
             if !speculative {
-                // held before the model is looked at, so no other check evicts it between this
-                // look and the check's use of it
-                cache.claim_model(&dir).ok()?;
+                cache.protect(&dir);
             }
             let model = dir.join("model.rs");
             // a lowering the record says succeeded must be in the model's directory
@@ -1318,19 +1280,25 @@ fn generate_for(
                     || g.gpu_blockers.as_ref().is_some_and(|b| {
                         !b.is_empty() || g.lowered.as_deref().is_some_and(lowered)
                     }));
-            usable.then_some((g, model, full_key))
+            usable.then_some((g, model, hit))
         });
-    if let Some((generated, model_src, full_key)) = recorded {
+    if let Some((generated, model_src, hit)) = recorded {
+        let mut pending = PendingPublish {
+            digest: known_digest
+                .and_then(|k| k.memo)
+                .map_or(PendingDigest::Settled, PendingDigest::Remembered),
+            input_record: None,
+            recorded_hit: Some(hit),
+        };
+        if !speculative {
+            publish_generation_cache(cache, &generated, &mut pending);
+        }
         return Ok(Generation {
             files,
             generated,
             model_src,
             inputs_hit: true,
-            pending: PendingPublish {
-                digest: None,
-                input_record: None,
-                recorded_hit: speculative.then_some(full_key),
-            },
+            pending,
         });
     }
     let (effects, cancel) = match run {
@@ -1361,7 +1329,8 @@ fn generate_for(
     // on the next check, as TLC does all of that each time it starts
     let computed_digest = digest_task.and_then(|t| t.join().ok().flatten());
     let digest = known_digest
-        .as_deref()
+        .as_ref()
+        .map(|k| k.digest.as_str())
         .or_else(|| computed_digest.as_ref().map(|d| d.digest.as_str()));
     let input_record = before
         .as_ref()
@@ -1369,8 +1338,13 @@ fn generate_for(
         .zip(digest)
         .filter(|(k, _)| input_key().as_ref() == Some(*k))
         .map(|(k, d)| k.key(d));
+    let digest = match (known_digest.and_then(|k| k.memo), computed_digest) {
+        (Some(memo), _) => PendingDigest::Remembered(memo),
+        (None, Some(computed)) => PendingDigest::Computed(computed),
+        (None, None) => PendingDigest::Settled,
+    };
     let mut pending = PendingPublish {
-        digest: computed_digest,
+        digest,
         input_record,
         recorded_hit: None,
     };
@@ -1561,9 +1535,7 @@ fn zero_rustc_stage(
         }
         cache::copy_atomic(&lowered.description, &files.description)
             .map_err(|e| build(format!("{e:#}")))?;
-        if !opts.no_cache {
-            cache.evict();
-        }
+        cache.note_write();
     }
     let warpspec = match std::env::current_exe() {
         Ok(p) => p,
@@ -1591,7 +1563,6 @@ fn zero_rustc_stage(
                     description: files.description.clone(),
                 },
                 cache: code.is_some().then(|| cache.root.clone()),
-                cache_max: opts.cache_max,
             },
             cached,
             build_seconds: seconds,

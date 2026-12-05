@@ -333,8 +333,6 @@ pub fn status(root: &Root) -> io::Result<Status> {
         a.2 = a.2.saturating_add(1);
         let top = if e.area == Area::Locks && e.top.starts_with("runtime-") {
             cache::RUNTIME_LOCKS.to_string()
-        } else if e.area == Area::Locks && e.top == cache::MODELS {
-            cache::MODEL_LOCKS.to_string()
         } else {
             e.top.clone()
         };
@@ -589,10 +587,6 @@ pub fn clean(root: &Root, areas: &[Area]) -> io::Result<Clean> {
     for e in scan(root)?.into_iter().filter(|e| areas.contains(&e.area)) {
         remove(&e, &mut out.removed, &mut out.failed);
     }
-    // sweep orphan model locks only when models are actually in scope
-    if areas.contains(&Area::Models) {
-        cache::model_lock::sweep_orphans(dir);
-    }
     // the area directories go too once nothing else is left in them
     for top in areas.iter().flat_map(|a| a.dirs()) {
         let _ = std::fs::remove_dir(dir.join(top));
@@ -750,7 +744,7 @@ pub fn prune(root: &Root, limit: Limit, dry_run: bool, now: SystemTime) -> io::R
         Root::Dir(dir) => cache::evict::managed_entries(dir, now, &ActiveVersions::current()),
         Root::Missing(_) => Vec::new(),
     };
-    // every managed entry counts toward the cap, as `cache status` and write-time eviction
+    // every managed entry counts toward the cap, as `cache status` and the trim after a check
     // count it, but only the prunable ones are ever removed
     let mut total = cache::evict::total_bytes(&entries);
     let mut candidates: Vec<(Retention, Entry)> = Vec::new();
@@ -796,11 +790,6 @@ pub fn prune(root: &Root, limit: Limit, dry_run: bool, now: SystemTime) -> io::R
             out.remaining_count = out.remaining_count.saturating_add(1);
             out.remaining_bytes = out.remaining_bytes.saturating_add(e.bytes);
         }
-    }
-    if let Root::Dir(dir) = root
-        && !dry_run
-    {
-        cache::model_lock::sweep_orphans(dir);
     }
     out.removed_count = out.removed.len() as u64;
     out.freed_bytes = out

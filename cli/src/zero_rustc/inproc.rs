@@ -62,7 +62,6 @@ pub unsafe fn take_runner_env() {
 pub fn run(
     model: &ZeroModel,
     cache: Option<&Path>,
-    cache_max: Option<crate::cache::CacheLimit>,
     args: Vec<OsString>,
 ) -> std::io::Result<Captured> {
     let capture = capture::Capture::start()?;
@@ -73,7 +72,7 @@ pub fn run(
         .name("runner".into())
         // as a runner's main thread has, and more: the drivers recurse as the model nests
         .stack_size(64 << 20)
-        .spawn(move || drivers(&model, cache.as_deref(), cache_max, args))
+        .spawn(move || drivers(&model, cache.as_deref(), args))
         .and_then(|t| {
             t.join()
                 .map_err(|_| std::io::Error::other("the runner thread panicked"))
@@ -120,12 +119,7 @@ pub fn own_stderr() -> Box<dyn Write> {
 
 /// Installs the model and runs the drivers, printing an error or a panic as the runner
 /// process does; whether the run passed
-fn drivers(
-    model: &ZeroModel,
-    cache: Option<&Path>,
-    cache_max: Option<crate::cache::CacheLimit>,
-    args: Vec<OsString>,
-) -> bool {
+fn drivers(model: &ZeroModel, cache: Option<&Path>, args: Vec<OsString>) -> bool {
     let (panic_hook, eyre_hook) = color_eyre::config::HookBuilder::default().into_hooks();
     // the first run installs it; it only formats reports, which nothing else in `warpspec`
     // prints with `{:?}`
@@ -135,11 +129,7 @@ fn drivers(
     let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(
         || -> color_eyre::Result<u8> {
             let code = cache
-                .map(|root| {
-                    let c = CodeCache::new(root, cache_max)?;
-                    c.protect(&model.model);
-                    Ok::<_, String>(c)
-                })
+                .map(CodeCache::new)
                 .transpose()
                 .map_err(|e| color_eyre::eyre::eyre!(e))?;
             let installing = std::time::Instant::now();

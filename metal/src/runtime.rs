@@ -12,11 +12,10 @@
 //! writes a buffer's contents directly, and only ever while no queued command can touch it
 
 use std::cell::Cell;
-use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, Instant, SystemTime};
+use std::time::Instant;
 
 use eyre::{Result, bail, eyre};
 use objc2::rc::Retained;
@@ -157,12 +156,9 @@ const SAVE_NOW_S: f64 = 0.1;
 /// Numbers this process's temporary archive files, so two libraries never share one
 static WRITES: AtomicU64 = AtomicU64::new(0);
 
-/// Counts successful binary-archive writes in this process so callers can trigger write-time
-/// cache eviction only when an archive file was actually written, with no directory listing
+/// Counts successful binary-archive writes in this process so callers can tell the cache
+/// session it wrote only when an archive file was actually written, with no directory listing
 static SAVED_WRITES: AtomicU64 = AtomicU64::new(0);
-
-/// How old a cached binary archive's modification time may grow before a warm hit refreshes it
-const TOUCH_AFTER: Duration = Duration::from_secs(3600);
 
 /// How many binary-archive files this process has written into a pipeline cache
 pub fn archive_writes() -> u64 {
@@ -228,18 +224,17 @@ impl Archive {
             d.setUrl(url);
             device.newBinaryArchiveWithDescriptor_error(&d).ok()
         };
-        let modified = std::fs::metadata(&path).and_then(|m| m.modified()).ok();
-        let found = path
-            .is_file()
-            .then(|| {
-                load(Some(&NSURL::fileURLWithPath(&NSString::from_str(
-                    &path.to_string_lossy(),
-                ))))
-            })
-            .flatten();
+        // only a regular file in a real directory is loaded, and its time refreshed through the
+        // same handle, so a symlink in the cache never leads a hit to a file outside it
+        let owned = warpspec_cachefile::open_regular(&path).ok();
+        let found = owned.as_ref().and_then(|_| {
+            load(Some(&NSURL::fileURLWithPath(&NSString::from_str(
+                &path.to_string_lossy(),
+            ))))
+        });
         let loaded = found.is_some();
-        if loaded {
-            touch_if_stale(&path, modified);
+        if let Some(file) = owned.as_ref().filter(|_| loaded) {
+            warpspec_cachefile::touch_if_stale(file);
         } else {
             // a file Metal refuses, truncated or from another driver the key missed, goes now, so
             // any file there when this archive is written is another run's good one
@@ -281,18 +276,6 @@ impl Archive {
         let _ = std::fs::remove_file(&tmp);
         self.status
             .set(if ok { Status::Saved } else { Status::ReadOnly });
-    }
-}
-
-fn touch_if_stale(path: &Path, modified: Option<SystemTime>) {
-    let stale = modified
-        .and_then(|m| SystemTime::now().duration_since(m).ok())
-        .is_some_and(|age| age > TOUCH_AFTER);
-    if stale {
-        let _ = File::options()
-            .write(true)
-            .open(path)
-            .and_then(|f| f.set_modified(SystemTime::now()));
     }
 }
 

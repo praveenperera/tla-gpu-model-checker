@@ -1005,15 +1005,16 @@ pub fn cache_key(digest: &str) -> String {
     crate::cache::hash_parts([b"metal-pipelines".as_slice(), digest.as_bytes()])[..20].to_string()
 }
 
-struct ArchiveEvictGuard<'a> {
+/// Notes a write to the session once the Metal search ends, when it wrote a pipeline archive
+struct ArchiveWriteGuard<'a> {
     cache: &'a crate::cache::Cache,
     before: u64,
 }
 
-impl Drop for ArchiveEvictGuard<'_> {
+impl Drop for ArchiveWriteGuard<'_> {
     fn drop(&mut self) {
         if warpspec_metal::runtime::archive_writes() != self.before {
-            self.cache.evict();
+            self.cache.note_write();
         }
     }
 }
@@ -1035,11 +1036,11 @@ pub fn stage(
     if !backend.is_metal() {
         return Ok(Stage::Then(backend));
     }
-    // the archive's model directory is claimed like a CPU model's, so no concurrent check
-    // evicts it while its pipelines are written or read; a model that cannot be claimed is
-    // searched without the pipeline cache
-    let pipelines = pipelines.filter(|dir| cache.claim_model(dir).is_ok());
-    let _archive_guard = pipelines.is_some().then(|| ArchiveEvictGuard {
+    // the archive's model directory is used like a CPU model's, so this session's trim keeps it
+    if let Some(dir) = &pipelines {
+        cache.protect(dir);
+    }
+    let _archive_guard = pipelines.is_some().then(|| ArchiveWriteGuard {
         cache,
         before: warpspec_metal::runtime::archive_writes(),
     });
