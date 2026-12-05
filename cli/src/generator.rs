@@ -46,6 +46,9 @@ pub struct GenFlags {
     pub skip_liveness: bool,
     /// Keep every initial state, not one per VIEW (`--all-init`), as `warpspec conform` does
     pub all_init: bool,
+    /// Walk Next's conjuncts as actions once every variable is assigned
+    /// (`--no-assigned-shortcut`), as TLC does under -nowarning
+    pub no_assigned_shortcut: bool,
 }
 
 /// What one generator run does with the effects of evaluating the constants: TLC's prints, the
@@ -377,6 +380,9 @@ fn run(
     }
     if flags.all_init {
         cmd.arg("--all-init");
+    }
+    if flags.no_assigned_shortcut {
+        cmd.arg("--no-assigned-shortcut");
     }
     let record = match effects {
         EffectMode::Perform => None,
@@ -712,8 +718,8 @@ pub fn input_key(
     part(&read(cfg)?);
     part(
         format!(
-            "{:?} {} {}",
-            flags.ints, flags.skip_liveness, flags.all_init
+            "{:?} {} {} {}",
+            flags.ints, flags.skip_liveness, flags.all_init, flags.no_assigned_shortcut
         )
         .as_bytes(),
     );

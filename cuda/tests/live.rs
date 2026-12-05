@@ -109,11 +109,13 @@ fn state(s: &[u64]) -> Value {
     )
 }
 
-/// The successors `successors` emits
+/// The successors `successors` emits, and whether computing one failed, as a division by zero
+/// in an action does
 #[derive(Default)]
 struct Rec {
     generated: u64,
     emitted: Vec<Vec<u64>>,
+    overflowed: bool,
 }
 
 impl interp::Sink for Rec {
@@ -122,7 +124,7 @@ impl interp::Sink for Rec {
     }
 
     fn overflow(&mut self) {
-        panic!("a liveness fixture overflows its encoding");
+        self.overflowed = true;
     }
 
     fn emit(&mut self, s: Value) {
@@ -142,7 +144,8 @@ impl interp::Sink for Rec {
 }
 
 /// The safety search's counts, as the interpreter runs the model: TLC's totals, and the
-/// steps Next generated past Init
+/// steps Next generated past Init. It stops after a level where computing a successor failed,
+/// as the safety search stops on the spec
 fn safety(meta: &ModelMeta, src: &str) -> (Totals, u64) {
     let m = warpspec_lir::lower(src).expect("the module");
     let it = Interp::new(&m).expect("an interpreter");
@@ -164,10 +167,12 @@ fn safety(meta: &ModelMeta, src: &str) -> (Totals, u64) {
         tot.depth += 1;
         tot.widest = tot.widest.max(level.len() as u64);
         let mut next = Vec::new();
+        let mut stopped = false;
         for s in &level {
             let mut rec = Rec::default();
             it.call("successors", &mut [state(s)], Some(&mut rec))
                 .expect("successors");
+            stopped |= rec.overflowed;
             tot.gen_all += rec.generated;
             tot.gen_in += rec.emitted.len() as u64;
             edges += rec.emitted.len() as u64;
@@ -177,7 +182,7 @@ fn safety(meta: &ModelMeta, src: &str) -> (Totals, u64) {
                 }
             }
         }
-        level = next;
+        level = if stopped { Vec::new() } else { next };
     }
     tot.distinct = seen.len() as u64;
     (tot, edges)
@@ -321,6 +326,15 @@ fn the_other_live_models_reach_the_cpu_verdicts() {
                 "at depth 1 one step violates First and another violates Second".into(),
             ),
             3,
+            3,
+        ),
+        // a step violates Prop and another divides by zero, which TLC meets first
+        (
+            "live_pure_order",
+            Verdict::Unordered(
+                "at depth 1 one step violates Prop and another stops the search".into(),
+            ),
+            2,
             3,
         ),
     ] {

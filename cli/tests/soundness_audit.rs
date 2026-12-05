@@ -22,3 +22,9 @@ mod speculative;
 
 #[path = "soundness_audit/maps.rs"]
 mod maps;
+
+#[path = "soundness_audit/first_failure.rs"]
+mod first_failure;
+
+#[path = "soundness_audit/assigned.rs"]
+mod assigned;

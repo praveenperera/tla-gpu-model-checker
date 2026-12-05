@@ -68,6 +68,11 @@ struct Args {
     /// precedes it
     #[arg(long, conflicts_with = "int_bits")]
     tlc_ints: bool,
+    /// Walk the conjuncts of Next still to come as actions even once every variable is
+    /// assigned, as TLC does under -nowarning, which turns off its shortcut of testing them as
+    /// Booleans (Tool.java `getNextStatesAllAssigned`, `TLCGlobals.warn`)
+    #[arg(long)]
+    no_assigned_shortcut: bool,
     /// Extra directories to look for EXTENDS modules in, before the built-in CommunityModules
     #[arg(long)]
     lib: Vec<PathBuf>,
@@ -1889,7 +1894,8 @@ pub enum InitFail {
 
 /// An initial state TLC checks, as Init finds it
 enum Found {
-    /// One the CONSTRAINT keeps, from this Init branch
+    /// One the CONSTRAINT keeps, the first Init finds with its view and SYMMETRY orbit, from
+    /// this Init branch
     Kept { branch: usize, fx: usize },
     /// The next of `init_pruned`
     Pruned { fx: usize },
@@ -2798,6 +2804,7 @@ fn new_gen<'a>(
         sparse: Default::default(),
         startup: Vec::new(),
         tlc_ints: false,
+        assigned_shortcut: true,
     }
 }
 
@@ -2834,6 +2841,7 @@ fn compile_staged(
         const_eval::Builtins::new(builtins_config(args, &cfg, &scoped_values)?, order),
     );
     g.tlc_ints = args.tlc_ints;
+    g.assigned_shortcut = !args.no_assigned_shortcut;
     check_constants(&modules, &g.defs, &cfg)?;
     let e = |s: String| eyre!(s);
     // TLC refuses the conflict while it reads the cfg, before it evaluates any ASSUME
@@ -3308,8 +3316,9 @@ fn compile_staged(
         }
     };
 
-    let canon = match &cfg.symmetry {
-        None => None,
+    // the SYMMETRY's permutations other than the identity, and the source of `canon`
+    let (sym_group, canon) = match &cfg.symmetry {
+        None => (None, None),
         Some(n) => {
             let d = g
                 .defs
@@ -3323,7 +3332,8 @@ fn compile_staged(
                 "SYMMETRY {n}: fingerprints the least of each state's {} images",
                 group.len() + 1
             ));
-            Some(sym::canon_src(g.layout.as_ref().unwrap(), &group).map_err(e)?)
+            let src = sym::canon_src(g.layout.as_ref().unwrap(), &group).map_err(e)?;
+            (Some(group), Some(src))
         }
     };
 
@@ -3362,6 +3372,10 @@ fn compile_staged(
     // order first reached, so the search finds the same levels and a simulation picks each
     // initial state as often as any other
     let mut seen = HashSet::new();
+    // every image under the SYMMETRY of the kept initial states found so far, as values in
+    // layout order: TLC fingerprints a state by its orbit, so it checks only the first state
+    // of each orbit that Init finds (ModelChecker.java `DoInitFunctor`)
+    let mut orbits: HashSet<Vec<CV>> = HashSet::new();
     let lay = g.layout.as_ref().unwrap();
     // the packed views of the initial states kept so far, and whether TLC stops on the view
     // of the state after them
@@ -3558,10 +3572,33 @@ fn compile_staged(
         }
         if seen.insert(words.clone()) {
             init.push(words);
-            found.push(Found::Kept {
-                branch: i,
-                fx: start.len(),
-            });
+            let fresh = match &sym_group {
+                None => true,
+                Some(group) => {
+                    let vals: Vec<CV> = lay
+                        .vars
+                        .iter()
+                        .map(|(n, _)| match b.assigns.get(n) {
+                            Some(V::C(v)) => v.clone(),
+                            _ => unreachable!("packed above"),
+                        })
+                        .collect();
+                    let fresh = !orbits.contains(&vals);
+                    if fresh {
+                        for p in group {
+                            orbits.insert(vals.iter().map(|v| sym::apply(v, p)).collect());
+                        }
+                        orbits.insert(vals);
+                    }
+                    fresh
+                }
+            };
+            if fresh {
+                found.push(Found::Kept {
+                    branch: i,
+                    fx: start.len(),
+                });
+            }
         }
     }
     order_init_checks(

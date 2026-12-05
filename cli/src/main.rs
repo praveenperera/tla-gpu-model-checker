@@ -648,6 +648,7 @@ fn main() -> ExitCode {
                 lib_first: Vec::new(),
                 skip_liveness: args.generator.skip_liveness,
                 all_init: false,
+                no_assigned_shortcut: false,
             };
             match check::gen_only(
                 &args.spec,
@@ -942,6 +943,7 @@ fn check_options(args: CheckArgs, cpu_backend: CpuBackendChoice) -> CheckOptions
             lib_first: Vec::new(),
             skip_liveness: args.generator.skip_liveness,
             all_init: false,
+            no_assigned_shortcut: false,
         },
         dfid: args.dfid,
         no_deadlock: args.no_deadlock,
@@ -983,6 +985,7 @@ fn run_conform(args: ConformArgs) -> ExitCode {
                 lib_first: Vec::new(),
                 skip_liveness: args.generator.skip_liveness,
                 all_init: true,
+                no_assigned_shortcut: false,
             },
             cache_dir: args.cache_dir,
             no_cache: args.no_cache,

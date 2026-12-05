@@ -15,8 +15,9 @@
 //! growth and a count that differs from that search's is an error. Failures are reported in
 //! the CPU pass's order: an invariant, deadlock or encoding overflow first, then per level a
 //! `[][A]_v` conjunct, a step atom's error and a state atom's error. The GPU keeps no order
-//! within a level, so a level where two steps fail different conjuncts, or two atoms err, is
-//! [`Verdict::Unordered`], which the caller checks on the CPU instead
+//! within a level, so a level where two steps fail different conjuncts, a step fails one and
+//! the search also stops, or two atoms err, is [`Verdict::Unordered`], which the caller checks
+//! on the CPU instead
 //!
 //! The driver is generic over [`Device`], so the crate's tests run it on warpspec-ptx's host
 //! simulator with no GPU
@@ -1032,9 +1033,7 @@ fn record<D: Device>(run: &mut Run<D>, tot: &mut Totals, deadlock: bool) -> R<Op
         tot.gen_all = meta.init_generated + c[R_GEN_ALL];
         tot.gen_in = meta.init_states() as u64 + c[R_GEN_IN];
         tot.distinct = c[R_STATES];
-        if let Some(v) = stop(&c)? {
-            return Ok(Some(v));
-        }
+        let stopped = stop(&c)?;
         let depth = tot.depth;
         let unordered = |a: String, b: String| {
             Verdict::Unordered(format!("at depth {depth} one step {a} and another {b}"))
@@ -1051,6 +1050,14 @@ fn record<D: Device>(run: &mut Run<D>, tot: &mut Totals, deadlock: bool) -> R<Op
                 )
             }
         };
+        if let Some(v) = stopped {
+            // TLC stops at the first failure it meets, and a step's failed [][A]_v conjunct
+            // can come before a successor's error, failed invariant or deadlock
+            if let Some((a, _)) = failures(&c, 0) {
+                return Ok(Some(unordered(step(a), "stops the search".into())));
+            }
+            return Ok(Some(v));
+        }
         // TLC checks a [][A]_v conjunct on each transition as it generates it, before it
         // evaluates any liveness predicate on the states reached
         if let Some((a, b)) = failures(&c, 0) {

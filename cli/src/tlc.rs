@@ -75,7 +75,8 @@ Options:
   -recover DIR        resume the search a checkpoint in DIR saved
   -metadir DIR        where -checkpoint saves [default: SPEC's directory/states/TIME]
   -tool               frame each message for tools, as TLC's -tool does
-  -nowarning          print no warnings
+  -nowarning          print no warnings, and, as TLC then does, walk the conjuncts of Next
+                      left once every variable is assigned as actions, not as Booleans
   -coverage MIN       report each action's coverage once the search ends (warpspec reports
                       it once, not every MIN minutes)
   -dump FILE          write every distinct state to FILE (.dump added)
@@ -689,6 +690,8 @@ impl Invocation {
                 ints: Ints::Tlc,
                 libs: self.libs.clone(),
                 lib_first: self.lib_first.clone(),
+                // TLC takes its shortcut through assigned conjuncts only where it warns
+                no_assigned_shortcut: self.no_warning,
                 ..GenFlags::default()
             },
             dfid: self.dfid,

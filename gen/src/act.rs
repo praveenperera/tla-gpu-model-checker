@@ -670,7 +670,8 @@ impl<'a> Gen<'a> {
     /// on branch `b`: once every variable is assigned, in Next and in the first action of any
     /// composition. ENABLED's search, a property's step and Init are evaluated otherwise
     fn walks_assigned(&self, b: &Cx) -> bool {
-        b.walk == Walk::Successors
+        self.assigned_shortcut
+            && b.walk == Walk::Successors
             && !b.step
             && !b.live
             && !b.init
@@ -1595,13 +1596,22 @@ impl<'a> Gen<'a> {
         }
     }
 
-    /// The instances of an action-level \\A, conjoined
+    /// The instances of an action-level \\A, conjoined. TLC puts every instance on its list of
+    /// conjuncts still to come (Tool.java OPCODE_aa), so its successor walk tests each as a
+    /// Boolean once every variable is assigned, as it does the conjuncts after the first
     fn enumerate_all(
         &self,
         body: &'a Ast,
         combos: Vec<(Env<'a>, V, Vec<String>)>,
         b0: Cx,
     ) -> R<Vec<Cx>> {
+        let instance = |e2: &Env<'a>, b: Cx| -> R<Vec<Cx>> {
+            if self.walks_assigned(&b) {
+                Ok(self.guard_expr(b, e2, body)?.into_iter().collect())
+            } else {
+                self.enumerate(body, e2, b)
+            }
+        };
         let mut brs = vec![b0];
         for (e2, g, _) in combos {
             let mut next = Vec::new();
@@ -1611,12 +1621,12 @@ impl<'a> Gen<'a> {
                     continue;
                 }
                 match &g {
-                    V::C(CV::Bool(true)) => next.extend(self.enumerate(body, &e2, b)?),
+                    V::C(CV::Bool(true)) => next.extend(instance(&e2, b)?),
                     V::C(CV::Bool(false)) => next.push(b),
                     _ => {
                         // an element outside a runtime domain has no instance
                         if let Some(x) = self.guard(b.clone(), g.clone())? {
-                            next.extend(self.enumerate(body, &e2, x)?);
+                            next.extend(instance(&e2, x)?);
                         }
                         let mut b1 = b;
                         let used = b1.used_prime;

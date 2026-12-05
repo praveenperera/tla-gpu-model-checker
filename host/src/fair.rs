@@ -24,7 +24,7 @@ use crate::generated::{
     Fault, GenSink, LiveCheck, PrunedFail, Spec, check, first_failure, init_pruned_inv, mask_deadlock, summary,
 };
 use crate::trace::PrunedChecks;
-use crate::{ERR_ENCODING, Totals};
+use crate::{ERR_ENCODING, ERR_INVARIANT, Totals};
 
 /// Where the coloring pass runs its steps
 #[derive(clap::ValueEnum, Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -349,6 +349,12 @@ struct Firsts {
     action: Option<(usize, bool)>,
     /// What the conjunct `action` errs on raised, as `Spec::step_fault` tells it
     action_fault: Option<Fault>,
+    /// Whether a successor's error, a pruned successor's failed check or a deadlock comes
+    /// before any step fails a conjunct, which TLC then never reaches
+    stopped: bool,
+    /// The lowest code of an invariant a new state fails, which the CPU pass checks before
+    /// the steps' conjuncts
+    inv: u32,
     step: u64,
     state: u64,
 }
@@ -365,6 +371,13 @@ struct FirstSink<'a, P: Spec> {
 }
 
 impl<P: Spec> FirstSink<'_, P> {
+    /// Notes a failure that stops the search, before any step failed a conjunct or after
+    fn stop(&mut self) {
+        if self.f.action.is_none() {
+            self.f.stopped = true;
+        }
+    }
+
     fn step(&mut self, t: &P::St, real: bool) {
         self.bits.fill(0);
         let e = P::live_step(&self.cur, t, real, &mut self.bits);
@@ -399,7 +412,9 @@ impl<P: Spec> GenSink<P::St> for FirstSink<'_, P> {
         }
     }
 
-    fn overflow(&mut self) {}
+    fn overflow(&mut self) {
+        self.stop();
+    }
 
     fn pruned(&mut self, code: u32) {
         // TLC checks the [][A]_v conjuncts on the step to a pruned successor too, in the
@@ -407,10 +422,13 @@ impl<P: Spec> GenSink<P::St> for FirstSink<'_, P> {
         if self.checks == PrunedChecks::Unchecked {
             return;
         }
-        if let PrunedFail::Property { k, error, .. } = PrunedFail::parse::<P>(code)
-            && self.f.action.is_none()
-        {
-            self.f.action = Some((k, error.is_none()));
+        match PrunedFail::parse::<P>(code) {
+            PrunedFail::Property { k, error, .. } => {
+                if self.f.action.is_none() {
+                    self.f.action = Some((k, error.is_none()));
+                }
+            }
+            _ => self.stop(),
         }
     }
 }
@@ -419,7 +437,7 @@ impl<P: Spec> GenSink<P::St> for FirstSink<'_, P> {
 /// on one host thread. The sweeps record in no fixed order, so the pass replays the levels up
 /// to a failing one to report what the Tarjan pass would; this runs only when one fails.
 /// `checks` is the recording's, so the replay sees the pruned steps it saw
-fn firsts<P: Spec>(depth: u64, checks: PrunedChecks) -> Firsts {
+fn firsts<P: Spec>(depth: u64, checks: PrunedChecks, deadlock: bool) -> Firsts {
     let mut seen = HashSet::new();
     let mut level: Vec<P::St> = P::init()
         .iter()
@@ -456,10 +474,13 @@ fn firsts<P: Spec>(depth: u64, checks: PrunedChecks) -> Firsts {
             sink.cur = *s;
             // the stuttering step first, as the Tarjan pass takes it
             sink.step(s, false);
-            P::successors(s, false, &mut sink);
+            if P::successors(s, false, &mut sink) == 0 && deadlock {
+                sink.stop();
+            }
         }
         f = sink.f;
         f.state = first_state(&next, false, &mut bits).unwrap_or(0);
+        f.inv = next.iter().fold(0, |c, s| first_failure(c, P::invariants_hold(s)));
         level = next;
         if level.is_empty() {
             break;
@@ -593,7 +614,7 @@ pub fn run<P: Spec, D: Dev>(
     }
     let atom_err = match c[ctl::STATE_ERR] {
         ctl::NONE => 0,
-        _ => firsts::<P>(0, checks).state,
+        _ => firsts::<P>(0, checks, deadlock).state,
     };
     tot.distinct = c[ctl::STATES];
     // where TLC stops computing the initial states, once their invariants and properties are
@@ -612,7 +633,15 @@ pub fn run<P: Spec, D: Dev>(
         check_room(c[ctl::ERR], caps, slots)?;
         tot.gen_all = P::meta().init_generated + c[ctl::GEN_ALL];
         tot.gen_in = init.len() as u64 + c[ctl::GEN_IN];
-        check::<P>(mask_deadlock(c[ctl::ERR], deadlock), inv_code(c[ctl::INV]))?;
+        let err = mask_deadlock(c[ctl::ERR], deadlock);
+        // TLC stops at the first failure it meets, so where a step fails a [][A]_v conjunct
+        // before any successor's error, the error is never reached; the new states'
+        // invariants still come first, as the CPU pass checks them
+        let replay = (err != 0 && c[ctl::ACTION] != ctl::NONE).then(|| firsts::<P>(tot.depth, checks, deadlock));
+        match replay {
+            Some(f) if f.action.is_some() && !f.stopped => check::<P>(if f.inv == 0 { 0 } else { ERR_INVARIANT }, f.inv)?,
+            _ => check::<P>(err, inv_code(c[ctl::INV]))?,
+        }
         tot.distinct = c[ctl::STATES];
         // the sweeps tell whether the level has an action failure or an atom error, but not
         // which one a one-worker search meets first, which the Tarjan pass reports
@@ -620,7 +649,7 @@ pub fn run<P: Spec, D: Dev>(
             .iter()
             .any(|&i| c[i] != ctl::NONE)
         {
-            let f = firsts::<P>(tot.depth, checks);
+            let f = firsts::<P>(tot.depth, checks, deadlock);
             // TLC checks a [][A]_v conjunct on each transition as it generates it, before it
             // evaluates any liveness predicate on the states reached
             match f.action {
@@ -1791,7 +1820,7 @@ mod tests {
     use super::*;
     use crate::generated::{
         live_action_order, live_counter, live_counter_action, live_counter_init,
-        live_unfair, live_ewd998_atd, live_review_enabled, live_review_mixed, live_strong,
+        live_pure_order, live_unfair, live_ewd998_atd, live_review_enabled, live_review_mixed, live_strong,
         live_strong_only, live_term, live_eachdone, live_weak, pruned_seq_guard_elem,
         pruned_seq_guard_fold, pruned_seq_guard_fork, pruned_seq_prop,
     };
@@ -1868,10 +1897,29 @@ mod tests {
             failed("property_violated", "Second", 3, 3)
         );
         assert_eq!(
-            firsts::<live_action_order::Params>(1, PrunedChecks::Checked),
+            firsts::<live_action_order::Params>(1, PrunedChecks::Checked, true),
             Firsts {
                 action: Some((1, true)),
                 action_fault: None,
+                stopped: false,
+                inv: 0,
+                step: 0,
+                state: 0
+            }
+        );
+        // First's step breaks Prop before Bad's divides by zero, so TLC never reaches the
+        // error; the level's counts are the whole level's
+        assert_eq!(
+            agree::<live_pure_order::Params>(1),
+            failed("property_violated", "Prop", 2, 3)
+        );
+        assert_eq!(
+            firsts::<live_pure_order::Params>(1, PrunedChecks::Checked, true),
+            Firsts {
+                action: Some((0, true)),
+                action_fault: None,
+                stopped: false,
+                inv: 0,
                 step: 0,
                 state: 0
             }
@@ -1902,10 +1950,10 @@ mod tests {
         // steps must not name it, or it would report a failure the recording never saw
         type P = pruned_seq_prop::Params;
         let (depth, action) = (1..=16)
-            .find_map(|d| firsts::<P>(d, PrunedChecks::Checked).action.map(|a| (d, a)))
+            .find_map(|d| firsts::<P>(d, PrunedChecks::Checked, true).action.map(|a| (d, a)))
             .expect("the pruned step fails within 16 levels");
         assert_eq!(action, (0, false));
-        assert_eq!(firsts::<P>(depth, PrunedChecks::Unchecked).action, None);
+        assert_eq!(firsts::<P>(depth, PrunedChecks::Unchecked, true).action, None);
     }
 
     #[test]

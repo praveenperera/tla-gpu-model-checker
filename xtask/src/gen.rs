@@ -416,6 +416,13 @@ pub const GEN_MODELS: &[GenModel] = &[
         &[],
     ),
     m(
+        "live_pure_order",
+        "regress",
+        "LivePureOrder.tla",
+        "LivePureOrder.cfg",
+        &[],
+    ),
+    m(
         "live_ewd998_atd",
         "../corpus/examples/specifications/ewd998",
         "AsyncTerminationDetection.tla",

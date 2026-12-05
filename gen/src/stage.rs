@@ -692,6 +692,10 @@ pub struct Gen<'a> {
     /// reached, so one no guard precedes is checked as the model runs instead of stopping
     /// generation
     pub tlc_ints: bool,
+    /// Whether TLC's successor walk tests the conjuncts still to come as Booleans once every
+    /// variable is assigned, as it does unless run with -nowarning
+    /// (Tool.java `getNextStatesAllAssigned`)
+    pub assigned_shortcut: bool,
 }
 
 /// TLC's text for an operation whose result leaves its 32-bit integers, as its
