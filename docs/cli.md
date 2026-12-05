@@ -9,6 +9,7 @@
 - [`warpspec pcal` and `warpspec conform`](#warpspec-pcal-and-warpspec-conform)
 - [`warpspec doctor`](#warpspec-doctor)
 - [`warpspec cache`](#warpspec-cache)
+- [`warpspec upgrade`](#warpspec-upgrade)
 - [Exit codes](#exit-codes)
 
 ## `warpspec check`
@@ -140,6 +141,32 @@ A CPU check keeps the code Cranelift compiled for each model in `code/`, so chec
 ### Locking
 
 Every `warpspec` process that uses the cache, such as a running check or `install-nvrtc`, holds a shared lock on `cache.lock` in it. `clean` and `prune` need that lock to themselves, so while anything else holds it they delete nothing and exit 1 with a message saying the cache is in use. `clean` also skips `nvrtc/` while an NVRTC install holds `nvrtc/install.lock`, and exits 1 after cleaning the other areas.
+
+## `warpspec upgrade`
+
+```bash
+warpspec upgrade            # install the latest release over this one
+warpspec upgrade --check    # only report whether a newer release exists
+warpspec upgrade --version v0.3.0
+```
+
+`warpspec upgrade` downloads this platform's archive from the GitHub release, checks its SHA-256 against the release's `SHA256SUMS.txt` (or, for releases before 0.3, the archive's own `.sha256`), runs the new `warpspec --version`, and only then replaces `tla-gpu-gen` and `warpspec` where they are installed. Each binary is written beside the old one and renamed over it, so a failed or interrupted upgrade leaves the old command working. A checksum mismatch, or an archive the checksums do not list, stops it before anything is replaced.
+
+It asks before replacing anything when run at a terminal; `--yes` (`-y`) skips the question. Without `--version` it does nothing when the installed version is already the latest release. `--version TAG` installs that release even if it is older.
+
+An install a package manager owns is left to it, and `upgrade` prints the command to run instead: `brew upgrade warpspec` for Homebrew, `npm install -g warpspec@latest` for npm, and `cargo install --locked --force ...` for `~/.cargo/bin`, which `--force` replaces anyway.
+
+A release that no longer ships `tla-gpu-gen` leaves the old one beside `warpspec`. `--remove-legacy-gen` removes it, and at a terminal `upgrade` asks; `--yes` never removes it.
+
+`WARPSPEC_UPGRADE_API` and `WARPSPEC_UPGRADE_DOWNLOAD` point the release lookup (`{api}/releases/latest`) and the downloads (`{download}/{tag}/{asset}`) at a mirror.
+
+### Homebrew
+
+```bash
+brew install praveenperera/tap/warpspec
+```
+
+The formula installs the same release archives. `packaging/homebrew/render.sh vX.Y.Z SHA256SUMS.txt` writes it for a release from `packaging/homebrew/warpspec.rb.in`.
 
 ## Exit codes
 

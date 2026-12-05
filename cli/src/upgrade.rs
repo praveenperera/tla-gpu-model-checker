@@ -1,0 +1,839 @@
+//! `warpspec upgrade`: replaces this warpspec, and the tla-gpu-gen beside it, with a GitHub
+//! release's binaries
+//!
+//! The archive is the one `.github/workflows/release.yml` uploads for this binary's target, and
+//! nothing is extracted or replaced until its SHA-256 matches the release's `SHA256SUMS.txt`
+//! (or, for a release from before that file, the archive's own `.sha256`). Each binary is
+//! written beside the one it replaces and renamed over it, so a failed upgrade leaves the old
+//! command working. An install a package manager owns (Homebrew, cargo, npm) is left to it
+//!
+//! `WARPSPEC_UPGRADE_API` and `WARPSPEC_UPGRADE_DOWNLOAD` point the release lookup and the
+//! downloads at a mirror; with either set, plain HTTP is allowed, which the tests use to serve
+//! a release from a local server
+
+use std::cmp::Ordering;
+use std::collections::BTreeMap;
+use std::fmt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, ExitCode};
+
+use clap::Args;
+
+use crate::download;
+
+/// The repository whose releases hold the binaries
+const REPO: &str = "praveenperera/warpspec";
+
+/// Overrides the GitHub API base for the repository, `{base}/releases/latest`
+const API_ENV: &str = "WARPSPEC_UPGRADE_API";
+
+/// Overrides the download base, `{base}/{tag}/{asset}`
+const DOWNLOAD_ENV: &str = "WARPSPEC_UPGRADE_DOWNLOAD";
+
+/// The release's combined checksum file, one `sha256sum` line per archive
+const SUMS: &str = "SHA256SUMS.txt";
+
+const BIN: &str = "warpspec";
+const GEN: &str = "tla-gpu-gen";
+
+#[derive(Args)]
+pub struct UpgradeArgs {
+    /// Only report whether a newer release exists; nothing is downloaded or replaced
+    #[arg(long)]
+    check: bool,
+    /// Install this release tag, such as v0.3.0, instead of the latest; an older one is
+    /// installed too
+    #[arg(long = "version", value_name = "TAG")]
+    tag: Option<String>,
+    /// Remove a tla-gpu-gen left beside warpspec by an older release once the new release no
+    /// longer ships one; without it a terminal asks, and anything else keeps it
+    #[arg(long)]
+    remove_legacy_gen: bool,
+    /// Do not ask before replacing the binaries. Never removes tla-gpu-gen by itself
+    #[arg(long, short = 'y')]
+    yes: bool,
+    /// Replace a binary under cargo's bin directory anyway, which leaves cargo's own record of
+    /// the install stale. Homebrew and npm installs are never replaced
+    #[arg(long)]
+    force: bool,
+}
+
+/// A release target this binary can be replaced from, as release.yml names its archives
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Target {
+    LinuxX64,
+    LinuxArm64,
+    MacArm64,
+    MacX64,
+    WindowsX64,
+}
+
+impl Target {
+    /// The target this binary was built for, when a release ships one
+    fn current() -> Option<Self> {
+        if cfg!(all(
+            target_os = "linux",
+            target_arch = "x86_64",
+            target_env = "gnu"
+        )) {
+            Some(Self::LinuxX64)
+        } else if cfg!(all(
+            target_os = "linux",
+            target_arch = "aarch64",
+            target_env = "gnu"
+        )) {
+            Some(Self::LinuxArm64)
+        } else if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+            Some(Self::MacArm64)
+        } else if cfg!(all(target_os = "macos", target_arch = "x86_64")) {
+            Some(Self::MacX64)
+        } else if cfg!(all(
+            target_os = "windows",
+            target_arch = "x86_64",
+            target_env = "msvc"
+        )) {
+            Some(Self::WindowsX64)
+        } else {
+            None
+        }
+    }
+
+    fn triple(self) -> &'static str {
+        match self {
+            Self::LinuxX64 => "x86_64-unknown-linux-gnu",
+            Self::LinuxArm64 => "aarch64-unknown-linux-gnu",
+            Self::MacArm64 => "aarch64-apple-darwin",
+            Self::MacX64 => "x86_64-apple-darwin",
+            Self::WindowsX64 => "x86_64-pc-windows-msvc",
+        }
+    }
+
+    /// Windows ships a .zip, the rest a .tar.gz
+    fn archive_ext(self) -> &'static str {
+        match self {
+            Self::WindowsX64 => "zip",
+            _ => "tar.gz",
+        }
+    }
+
+    fn exe_suffix(self) -> &'static str {
+        match self {
+            Self::WindowsX64 => ".exe",
+            _ => "",
+        }
+    }
+}
+
+/// One dot-separated part of a prerelease, ordered as semver orders them: numbers below names
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum PreIdent {
+    Num(u64),
+    Name(String),
+}
+
+/// A release version, `MAJOR.MINOR.PATCH` with an optional `-PRERELEASE`
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Version {
+    core: (u64, u64, u64),
+    pre: Vec<PreIdent>,
+    text: String,
+}
+
+impl Version {
+    fn parse(text: &str) -> Result<Self, String> {
+        let bad = || format!("{text:?} is not a version such as 0.3.0 or v0.3.0");
+        let bare = text.strip_prefix('v').unwrap_or(text);
+        // build metadata never orders versions
+        let bare = bare.split_once('+').map_or(bare, |(v, _)| v);
+        let (core, pre) = bare
+            .split_once('-')
+            .map_or((bare, None), |(c, p)| (c, Some(p)));
+        let nums: Vec<u64> = core
+            .split('.')
+            .map(|n| n.parse().map_err(|_| bad()))
+            .collect::<Result<_, _>>()?;
+        let [major, minor, patch] = nums[..] else {
+            return Err(bad());
+        };
+        let pre = match pre {
+            None => Vec::new(),
+            Some(p) => p
+                .split('.')
+                .map(|id| {
+                    if id.is_empty() {
+                        Err(bad())
+                    } else if let Ok(n) = id.parse() {
+                        Ok(PreIdent::Num(n))
+                    } else {
+                        Ok(PreIdent::Name(id.to_owned()))
+                    }
+                })
+                .collect::<Result<_, _>>()?,
+        };
+        Ok(Self {
+            core: (major, minor, patch),
+            pre,
+            text: bare.to_owned(),
+        })
+    }
+
+    /// The release tag naming this version
+    fn tag(&self) -> String {
+        format!("v{}", self.text)
+    }
+}
+
+impl Ord for Version {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.core.cmp(&other.core).then_with(|| {
+            // a prerelease comes before its release
+            match (self.pre.is_empty(), other.pre.is_empty()) {
+                (true, true) => Ordering::Equal,
+                (true, false) => Ordering::Greater,
+                (false, true) => Ordering::Less,
+                (false, false) => self.pre.cmp(&other.pre),
+            }
+        })
+    }
+}
+
+impl PartialOrd for Version {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl fmt::Display for Version {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.text)
+    }
+}
+
+/// A SHA-256 digest, parsed from 64 hex digits
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Digest([u8; 32]);
+
+impl Digest {
+    fn parse_hex(hex: &str) -> Option<Self> {
+        if hex.len() != 64 || !hex.is_ascii() {
+            return None;
+        }
+        let mut out = [0u8; 32];
+        for (i, byte) in out.iter_mut().enumerate() {
+            *byte = u8::from_str_radix(&hex[2 * i..2 * i + 2], 16).ok()?;
+        }
+        Some(Self(out))
+    }
+}
+
+impl fmt::Display for Digest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.iter().try_for_each(|b| write!(f, "{b:02x}"))
+    }
+}
+
+/// A checksum file's digests by file name
+struct Checksums(BTreeMap<String, Digest>);
+
+impl Checksums {
+    /// `sha256sum` output: `<hex>  <name>`, or `<hex> *<name>` in binary mode; lines that are
+    /// neither are skipped, and a name listed twice with different digests is refused
+    fn parse(text: &str) -> Result<Self, String> {
+        let mut sums = BTreeMap::new();
+        for line in text.lines() {
+            let Some((hex, name)) = line.trim_end().split_once(char::is_whitespace) else {
+                continue;
+            };
+            let name = name.trim_start();
+            let name = name.strip_prefix('*').unwrap_or(name);
+            let Some(digest) = Digest::parse_hex(hex) else {
+                continue;
+            };
+            if sums
+                .insert(name.to_owned(), digest)
+                .is_some_and(|d| d != digest)
+            {
+                return Err(format!("the checksums list {name} twice, differently"));
+            }
+        }
+        Ok(Self(sums))
+    }
+
+    fn get(&self, name: &str) -> Option<Digest> {
+        self.0.get(name).copied()
+    }
+}
+
+/// Who owns the installed binary, and so who replaces it
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Owner {
+    /// install.sh, install.ps1, a release archive or a hand copy: this command replaces it
+    Standalone,
+    Homebrew,
+    Cargo,
+    Npm,
+}
+
+impl Owner {
+    /// The command that upgrades an install this owner manages
+    fn upgrade_command(self) -> Option<&'static str> {
+        match self {
+            Self::Standalone => None,
+            Self::Homebrew => Some("brew upgrade warpspec"),
+            Self::Cargo => Some(
+                "cargo install --locked --force --git https://github.com/praveenperera/warpspec warpspec tla-gpu-gen",
+            ),
+            Self::Npm => Some("npm install -g warpspec@latest"),
+        }
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::Standalone => "a standalone install",
+            Self::Homebrew => "Homebrew",
+            Self::Cargo => "cargo",
+            Self::Npm => "npm",
+        }
+    }
+}
+
+/// The installed warpspec: its real path, symlinks resolved, and who owns it
+struct Install {
+    exe: PathBuf,
+    dir: PathBuf,
+    owner: Owner,
+}
+
+impl Install {
+    fn locate() -> Result<Self, String> {
+        let exe = std::env::current_exe().map_err(|e| format!("find this executable: {e}"))?;
+        // Homebrew links bin/warpspec into its Cellar; replacing the link would break brew's
+        // own bookkeeping, so the owner is judged by where the file really is
+        let exe =
+            std::fs::canonicalize(&exe).map_err(|e| format!("resolve {}: {e}", exe.display()))?;
+        let dir = exe
+            .parent()
+            .ok_or_else(|| format!("{} has no directory", exe.display()))?
+            .to_path_buf();
+        let owner = owner_of(&dir, cargo_bin().as_deref());
+        Ok(Self { exe, dir, owner })
+    }
+}
+
+/// cargo's bin directory: `$CARGO_HOME/bin`, else `~/.cargo/bin`
+fn cargo_bin() -> Option<PathBuf> {
+    let home = std::env::var_os("CARGO_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| home_dir().map(|h| h.join(".cargo")))?;
+    std::fs::canonicalize(home.join("bin")).ok()
+}
+
+fn home_dir() -> Option<PathBuf> {
+    let var = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
+    std::env::var_os(var)
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+}
+
+/// Who owns a binary in `dir` (canonical), given cargo's canonical bin directory
+fn owner_of(dir: &Path, cargo_bin: Option<&Path>) -> Owner {
+    let names: Vec<_> = dir.components().map(|c| c.as_os_str()).collect();
+    if names.iter().any(|n| *n == "Cellar") {
+        Owner::Homebrew
+    } else if names.iter().any(|n| *n == "node_modules") {
+        Owner::Npm
+    } else if cargo_bin.is_some_and(|b| b == dir) {
+        Owner::Cargo
+    } else {
+        Owner::Standalone
+    }
+}
+
+/// Where a release's metadata and assets come from
+struct Source {
+    api: String,
+    download: String,
+    /// Whether plain HTTP may be used, only for a base set by environment
+    allow_http: bool,
+}
+
+impl Source {
+    fn from_env() -> Self {
+        let var = |name| std::env::var(name).ok().filter(|v| !v.is_empty());
+        let api = var(API_ENV);
+        let download = var(DOWNLOAD_ENV);
+        let allow_http = api.is_some() || download.is_some();
+        Self {
+            api: api.unwrap_or_else(|| format!("https://api.github.com/repos/{REPO}")),
+            download: download
+                .unwrap_or_else(|| format!("https://github.com/{REPO}/releases/download")),
+            allow_http,
+        }
+    }
+
+    fn fetch(&self, url: &str, dest: &Path) -> Result<(), String> {
+        let protocols = if self.allow_http {
+            "=http,https"
+        } else {
+            "=https"
+        };
+        let out = crate::proc::output(
+            Command::new("curl")
+                .args(["--proto", protocols, "-fsSL", "--retry", "2", "-o"])
+                .arg(dest)
+                .arg(url),
+        )
+        .map_err(|e| format!("run curl: {e}"))?;
+        if out.status.success() {
+            Ok(())
+        } else {
+            Err(format!(
+                "download {url}: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            ))
+        }
+    }
+
+    /// The latest published release's version, as GitHub's API names it (never a prerelease)
+    fn latest(&self, scratch: &Path) -> Result<Version, String> {
+        #[derive(serde::Deserialize)]
+        struct Release {
+            tag_name: String,
+        }
+        let url = format!("{}/releases/latest", self.api);
+        let dest = scratch.join("latest.json");
+        self.fetch(&url, &dest)?;
+        let text =
+            std::fs::read_to_string(&dest).map_err(|e| format!("read {}: {e}", dest.display()))?;
+        let release: Release = serde_json::from_str(&text)
+            .map_err(|e| format!("{url} is not a GitHub release: {e}"))?;
+        Version::parse(&release.tag_name)
+    }
+
+    fn asset_url(&self, version: &Version, asset: &str) -> String {
+        format!("{}/{}/{asset}", self.download, version.tag())
+    }
+
+    /// The archive's digest from `SHA256SUMS.txt`, else from the archive's own `.sha256`,
+    /// which releases before the combined file shipped
+    fn expected_digest(
+        &self,
+        version: &Version,
+        base: &str,
+        archive: &str,
+        scratch: &Path,
+    ) -> Result<Digest, String> {
+        let mut tried = Vec::new();
+        for asset in [SUMS.to_owned(), format!("{base}.sha256")] {
+            let dest = scratch.join(&asset);
+            match self.fetch(&self.asset_url(version, &asset), &dest) {
+                Ok(()) => {
+                    let text =
+                        std::fs::read_to_string(&dest).map_err(|e| format!("read {asset}: {e}"))?;
+                    return Checksums::parse(&text)?
+                        .get(archive)
+                        .ok_or_else(|| format!("{asset} of {} lists no {archive}", version.tag()));
+                }
+                Err(e) => tried.push(e),
+            }
+        }
+        Err(format!(
+            "no checksums for {}: {}",
+            version.tag(),
+            tried.join("; ")
+        ))
+    }
+}
+
+/// Whether the installed version needs replacing
+#[derive(Debug, PartialEq, Eq)]
+enum Status {
+    UpToDate,
+    Available,
+    /// The installed version is newer than the latest release, as a build from master is
+    Ahead,
+}
+
+fn status(installed: &Version, release: &Version) -> Status {
+    match installed.cmp(release) {
+        Ordering::Less => Status::Available,
+        Ordering::Equal => Status::UpToDate,
+        Ordering::Greater => Status::Ahead,
+    }
+}
+
+/// What to do with a tla-gpu-gen beside warpspec once the new release no longer ships one
+#[derive(Debug, PartialEq, Eq)]
+enum LegacyGen {
+    Remove,
+    Ask,
+    Keep,
+}
+
+/// Removal only on the flag or an answer at a terminal; `--yes` never removes it
+fn legacy_gen_choice(remove_flag: bool, interactive: bool) -> LegacyGen {
+    if remove_flag {
+        LegacyGen::Remove
+    } else if interactive {
+        LegacyGen::Ask
+    } else {
+        LegacyGen::Keep
+    }
+}
+
+pub fn run(args: &UpgradeArgs) -> ExitCode {
+    match upgrade(args, &mut download::Terminal) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("warpspec: {e}");
+            ExitCode::from(1)
+        }
+    }
+}
+
+fn upgrade(args: &UpgradeArgs, prompt: &mut impl download::Prompt) -> Result<(), String> {
+    let installed = Version::parse(env!("CARGO_PKG_VERSION")).expect("the crate version parses");
+    let install = Install::locate()?;
+    let managed = install.owner.upgrade_command();
+    let blocked = match install.owner {
+        Owner::Standalone => false,
+        Owner::Cargo => !args.force,
+        Owner::Homebrew | Owner::Npm => true,
+    };
+    if blocked && !args.check {
+        let mut msg = format!(
+            "{} is managed by {}; upgrade it with: {}",
+            install.exe.display(),
+            install.owner.name(),
+            managed.expect("a managed install has a command")
+        );
+        if install.owner == Owner::Cargo {
+            msg.push_str(" (or pass --force to replace it anyway)");
+        }
+        return Err(msg);
+    }
+    let target = Target::current().ok_or_else(|| {
+        "no release binary is built for this platform; build with: cargo install --locked --git https://github.com/praveenperera/warpspec warpspec tla-gpu-gen".to_owned()
+    })?;
+
+    let source = Source::from_env();
+    let scratch = scratch_dir()?;
+    let wanted = match &args.tag {
+        Some(tag) => Version::parse(tag)?,
+        None => source.latest(scratch.path())?,
+    };
+    let state = status(&installed, &wanted);
+
+    if args.check {
+        match state {
+            Status::UpToDate => println!("warpspec {installed} is up to date"),
+            Status::Ahead => {
+                println!(
+                    "warpspec {installed} is newer than release {}",
+                    wanted.tag()
+                )
+            }
+            Status::Available => {
+                println!(
+                    "warpspec {} is available (installed: {installed})",
+                    wanted.tag()
+                );
+                match managed {
+                    Some(cmd) => println!("upgrade with: {cmd}"),
+                    None => println!("upgrade with: warpspec upgrade"),
+                }
+            }
+        }
+        return Ok(());
+    }
+    // only the latest release is skipped when not newer; a named tag is installed as asked
+    if args.tag.is_none() && state != Status::Available {
+        println!(
+            "warpspec {installed} is up to date (latest release {})",
+            wanted.tag()
+        );
+        return Ok(());
+    }
+
+    let base = format!("{BIN}-{}-{}", wanted.tag(), target.triple());
+    let archive = format!("{base}.{}", target.archive_ext());
+    if !args.yes
+        && download::interactive()
+        && !prompt.confirm(&format!(
+            "Replace warpspec {installed} in {} with {}?",
+            install.dir.display(),
+            wanted.tag()
+        ))
+    {
+        return Err("upgrade cancelled".to_owned());
+    }
+
+    let expected = source.expected_digest(&wanted, &base, &archive, scratch.path())?;
+    let archive_path = scratch.path().join(&archive);
+    eprintln!("warpspec: downloading {archive}");
+    source.fetch(&source.asset_url(&wanted, &archive), &archive_path)?;
+    let actual = download::sha256_file(&archive_path)?;
+    if actual != expected.to_string() {
+        return Err(format!(
+            "checksum mismatch for {archive}: expected {expected}, got {actual}; nothing was replaced"
+        ));
+    }
+
+    let unpacked = scratch.path().join("unpacked");
+    std::fs::create_dir_all(&unpacked)
+        .map_err(|e| format!("create {}: {e}", unpacked.display()))?;
+    extract(&archive_path, &unpacked)?;
+    let exe = target.exe_suffix();
+    let new_bin = regular_file(&unpacked.join(format!("{BIN}{exe}")))
+        .ok_or_else(|| format!("{archive} holds no {BIN}{exe}"))?;
+    let new_gen = regular_file(&unpacked.join(format!("{GEN}{exe}")));
+    check_runs(&new_bin, &wanted)?;
+
+    // warpspec finds tla-gpu-gen beside itself, so the generator goes first: a new warpspec
+    // never sits beside an old generator
+    let gen_dest = install.dir.join(format!("{GEN}{exe}"));
+    if let Some(new_gen) = &new_gen {
+        replace(new_gen, &gen_dest)?;
+    }
+    replace(&new_bin, &install.exe)?;
+    eprintln!(
+        "warpspec: upgraded {installed} to {} in {}",
+        wanted.tag(),
+        install.dir.display()
+    );
+
+    if new_gen.is_none() && gen_dest.is_file() {
+        handle_legacy_gen(&gen_dest, args.remove_legacy_gen, prompt)?;
+    } else if args.remove_legacy_gen && new_gen.is_some() {
+        eprintln!(
+            "warpspec: kept {}: {} still ships it and warpspec runs it",
+            gen_dest.display(),
+            wanted.tag()
+        );
+    }
+    Ok(())
+}
+
+fn handle_legacy_gen(
+    gen_path: &Path,
+    remove_flag: bool,
+    prompt: &mut impl download::Prompt,
+) -> Result<(), String> {
+    let remove = match legacy_gen_choice(remove_flag, download::interactive()) {
+        LegacyGen::Remove => true,
+        LegacyGen::Ask => prompt.confirm(&format!(
+            "The new warpspec no longer needs {}. Remove it?",
+            gen_path.display()
+        )),
+        LegacyGen::Keep => false,
+    };
+    if remove {
+        std::fs::remove_file(gen_path)
+            .map_err(|e| format!("remove {}: {e}", gen_path.display()))?;
+        eprintln!("warpspec: removed {}", gen_path.display());
+    } else {
+        eprintln!(
+            "warpspec: kept {}, which this release no longer needs; remove it with `warpspec upgrade --remove-legacy-gen` or by hand",
+            gen_path.display()
+        );
+    }
+    Ok(())
+}
+
+/// A staging directory in the system's temporary directory
+fn scratch_dir() -> Result<download::TempDir, String> {
+    let dir = std::env::temp_dir().join(format!(
+        "warpspec-upgrade-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos())
+    ));
+    std::fs::create_dir_all(&dir).map_err(|e| format!("create {}: {e}", dir.display()))?;
+    Ok(download::TempDir(dir))
+}
+
+/// `path` when it is a regular file, not a link or a directory
+fn regular_file(path: &Path) -> Option<PathBuf> {
+    std::fs::symlink_metadata(path)
+        .ok()
+        .filter(|m| m.file_type().is_file())
+        .map(|_| path.to_path_buf())
+}
+
+/// Unpacks a release archive; tar on Windows is the system's bsdtar, which reads .zip
+fn extract(archive: &Path, into: &Path) -> Result<(), String> {
+    let mut tar = if cfg!(windows) {
+        std::env::var_os("SystemRoot")
+            .map(|root| Path::new(&root).join("System32").join("tar.exe"))
+            .filter(|p| p.is_file())
+            .map_or_else(|| Command::new("tar"), Command::new)
+    } else {
+        Command::new("tar")
+    };
+    tar.arg("-xf").arg(archive).arg("-C").arg(into);
+    let out = crate::proc::output(&mut tar).map_err(|e| format!("run tar: {e}"))?;
+    if out.status.success() {
+        Ok(())
+    } else {
+        Err(format!(
+            "unpack {}: {}",
+            archive.display(),
+            String::from_utf8_lossy(&out.stderr).trim()
+        ))
+    }
+}
+
+/// Runs the new binary's `--version` before it replaces anything, so a binary that cannot run
+/// here, or is another version than the tag, never lands
+fn check_runs(bin: &Path, want: &Version) -> Result<(), String> {
+    make_executable(bin)?;
+    let out = crate::proc::output(Command::new(bin).arg("--version"))
+        .map_err(|e| format!("run the new warpspec: {e}"))?;
+    let text = String::from_utf8_lossy(&out.stdout);
+    let reported = text.trim().strip_prefix("warpspec ").map(Version::parse);
+    match reported {
+        Some(Ok(v)) if out.status.success() && v == *want => Ok(()),
+        _ => Err(format!(
+            "the downloaded warpspec reports {:?}, not warpspec {want}; nothing was replaced",
+            text.trim()
+        )),
+    }
+}
+
+#[cfg(unix)]
+fn make_executable(path: &Path) -> Result<(), String> {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755))
+        .map_err(|e| format!("make {} executable: {e}", path.display()))
+}
+
+#[cfg(not(unix))]
+fn make_executable(_: &Path) -> Result<(), String> {
+    Ok(())
+}
+
+/// A file written beside `dest` with a name no other upgrade uses
+fn staged_path(dest: &Path) -> PathBuf {
+    let name = dest.file_name().unwrap_or_default().to_string_lossy();
+    dest.with_file_name(format!(".{name}.upgrade-{}", std::process::id()))
+}
+
+/// Copies `new` beside `dest` and renames it over `dest`, so a failure keeps the old file
+#[cfg(unix)]
+fn replace(new: &Path, dest: &Path) -> Result<(), String> {
+    let staged = staged_path(dest);
+    let result = (|| {
+        std::fs::copy(new, &staged).map_err(|e| format!("write {}: {e}", staged.display()))?;
+        make_executable(&staged)?;
+        std::fs::File::open(&staged)
+            .and_then(|f| f.sync_all())
+            .map_err(|e| format!("sync {}: {e}", staged.display()))?;
+        std::fs::rename(&staged, dest).map_err(|e| format!("replace {}: {e}", dest.display()))
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&staged);
+    }
+    result
+}
+
+/// Windows cannot rename over a running executable but can rename it away, so the old file
+/// moves to `<name>.old` (removed by the next upgrade) and the new one takes its name; a
+/// failure moves the old one back
+#[cfg(not(unix))]
+fn replace(new: &Path, dest: &Path) -> Result<(), String> {
+    let staged = staged_path(dest);
+    let old = dest.with_file_name(format!(
+        "{}.old",
+        dest.file_name().unwrap_or_default().to_string_lossy()
+    ));
+    // left by an earlier upgrade whose process has since exited
+    let _ = std::fs::remove_file(&old);
+    std::fs::copy(new, &staged).map_err(|e| format!("write {}: {e}", staged.display()))?;
+    let had_old = dest.exists();
+    if had_old && let Err(e) = std::fs::rename(dest, &old) {
+        let _ = std::fs::remove_file(&staged);
+        return Err(format!("move {} aside: {e}", dest.display()));
+    }
+    if let Err(e) = std::fs::rename(&staged, dest) {
+        if had_old {
+            let _ = std::fs::rename(&old, dest);
+        }
+        let _ = std::fs::remove_file(&staged);
+        return Err(format!("replace {}: {e}", dest.display()));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn versions_order_as_semver() {
+        let v = |s| Version::parse(s).unwrap();
+        assert!(v("0.2.1") < v("v0.3.0"));
+        assert!(v("0.3.0-rc.1") < v("0.3.0"));
+        assert!(v("0.3.0-rc.2") < v("0.3.0-rc.10"));
+        assert!(v("0.3.0-alpha") < v("0.3.0-beta"));
+        assert!(v("0.3.0-rc.1") < v("0.3.0-rc.1.x"));
+        assert_eq!(v("v1.2.3"), v("1.2.3"));
+        assert_eq!(v("1.2.3").tag(), "v1.2.3");
+        for bad in ["", "1.2", "1.2.3.4", "v1.x.3", "1.2.3-", "1.2.3-a..b"] {
+            assert!(Version::parse(bad).is_err(), "{bad} parsed");
+        }
+        assert_eq!(status(&v("0.2.1"), &v("0.3.0")), Status::Available);
+        assert_eq!(status(&v("0.3.0"), &v("0.3.0")), Status::UpToDate);
+        assert_eq!(status(&v("0.4.0"), &v("0.3.0")), Status::Ahead);
+    }
+
+    #[test]
+    fn checksums_parse_sha256sum_output() {
+        let a = "a".repeat(64);
+        let b = "0123456789abcdef".repeat(4);
+        let text = format!("{a}  one.tar.gz\n{b} *two.zip\nnot a line\nshort  three\n");
+        let sums = Checksums::parse(&text).unwrap();
+        assert_eq!(sums.get("one.tar.gz").unwrap().to_string(), a);
+        assert_eq!(sums.get("two.zip").unwrap().to_string(), b);
+        assert!(sums.get("three").is_none());
+        let clash = format!("{a}  x\n{b}  x\n");
+        assert!(Checksums::parse(&clash).is_err());
+    }
+
+    #[test]
+    fn owner_follows_the_real_path() {
+        let cargo = Path::new("/home/u/.cargo/bin");
+        let owner = |d: &str| owner_of(Path::new(d), Some(cargo));
+        assert_eq!(
+            owner("/opt/homebrew/Cellar/warpspec/0.2.1/bin"),
+            Owner::Homebrew
+        );
+        assert_eq!(
+            owner("/home/linuxbrew/.linuxbrew/Cellar/warpspec/0.2.1/bin"),
+            Owner::Homebrew
+        );
+        assert_eq!(
+            owner("/usr/lib/node_modules/@warpspec/linux-x64-gnu"),
+            Owner::Npm
+        );
+        assert_eq!(owner("/home/u/.cargo/bin"), Owner::Cargo);
+        assert_eq!(owner("/home/u/.local/bin"), Owner::Standalone);
+    }
+
+    /// `--yes` never stands in for the removal flag or a terminal's answer
+    #[test]
+    fn legacy_gen_removed_only_on_request() {
+        assert_eq!(legacy_gen_choice(true, false), LegacyGen::Remove);
+        assert_eq!(legacy_gen_choice(false, true), LegacyGen::Ask);
+        assert_eq!(legacy_gen_choice(false, false), LegacyGen::Keep);
+    }
+
+    #[test]
+    fn every_release_target_names_its_archive() {
+        let t = Target::current().expect("tests run on a release target");
+        assert!(t.triple().contains('-'));
+        assert_eq!(Target::WindowsX64.archive_ext(), "zip");
+        assert_eq!(Target::MacArm64.archive_ext(), "tar.gz");
+    }
+}

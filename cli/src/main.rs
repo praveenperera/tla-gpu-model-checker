@@ -56,6 +56,8 @@ mod trace_dump;
 mod widen;
 mod zero_rustc;
 
+mod upgrade;
+
 use std::ffi::OsString;
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -125,6 +127,10 @@ enum Cmd {
     /// when a CPU check can run, which needs no GPU and no Rust toolchain, and 1 when
     /// tla-gpu-gen is missing or broken or the cache is not writable
     Doctor(DoctorArgs),
+    /// Replace warpspec and tla-gpu-gen with the latest GitHub release's (or `--version TAG`'s),
+    /// checked against the release's SHA-256 sums first; `--check` only reports whether one is
+    /// newer. An install Homebrew, cargo or npm manages is left to it, with the command to run
+    Upgrade(upgrade::UpgradeArgs),
     /// Runs the CPU drivers in this process over a model compiled without rustc; `check`
     /// starts it, with the command line a rustc-built runner takes
     #[command(name = "__runner", hide = true)]
@@ -686,6 +692,7 @@ fn main() -> ExitCode {
         Cmd::InstallNvrtc(args) => install_nvrtc(&args),
         Cmd::Pcal(args) => pcal::run(&args),
         Cmd::Cache(cmd) => cache_command(cmd),
+        Cmd::Upgrade(args) => upgrade::run(&args),
         Cmd::Doctor(args) => {
             let report = doctor::run(args.cache_dir.as_deref());
             if args.json {

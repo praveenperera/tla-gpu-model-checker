@@ -195,6 +195,11 @@ pub fn write_into(dir: &Path) -> Result<Tree> {
 
 /// Writes the embedded files `keep` picks under `dir`
 fn write_files(dir: &Path, keep: impl Fn(&str) -> bool) -> Result<Tree> {
+    if !EMBEDDED {
+        return Err(eyre!(
+            "this warpspec was built from a packaged crate without the runtime sources; install a release binary (https://github.com/praveenperera/warpspec/releases) or build from the repository"
+        ));
+    }
     for (rel, contents) in FILES.iter().filter(|(rel, _)| keep(rel)) {
         let path = dir.join(rel);
         std::fs::create_dir_all(path.parent().expect("a file has a parent"))
