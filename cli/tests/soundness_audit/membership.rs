@@ -1213,3 +1213,55 @@ fn set_and_function_representations_follow_tlc() {
         ],
     );
 }
+
+/// A variant record of a sparse set tested against a listed set of records: TLC compares
+/// `[b |-> 0]` with `[b |-> "x"]` and stops at the second state (exit 76), where records
+/// whose fields all compare raise nothing (7 distinct states, 7 generated, depth 3). The
+/// generator once reported a violation of `Inv` where TLC stops
+#[test]
+fn variant_record_membership_raises_only_where_fields_clash() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let module = |name: &str, b: &str| {
+        let body = r"TypeOK == /\ msgs \subseteq ([a : 0..30] \cup [b : 0..30]) /\ Cardinality(msgs) <= 3
+          /\ step \in 0..2
+Init == msgs = {[a |-> 1]} /\ step = 0
+Next == /\ step < 2 /\ step' = step + 1
+        /\ \/ msgs' = msgs \cup {[a |-> step + 2]}
+           \/ msgs' = msgs \cup {[b |-> step]}
+Inv == msgs \subseteq Msg";
+        format!(
+            "---- MODULE {name} ----\nEXTENDS Naturals, FiniteSets\nVARIABLES msgs, step\nMsg == [a : 1..30] \\cup [b : {b}]\n{body}\n====\n"
+        )
+    };
+    let cfg = "INIT Init\nNEXT Next\nINVARIANT TypeOK Inv\nCHECK_DEADLOCK FALSE\n";
+    let name = "VariantRecordClash";
+    check_all_modes(
+        dir.path(),
+        name,
+        &module(name, r#"{"x", "y"}"#),
+        cfg,
+        |at, code, v| {
+            assert_eq!(code, Some(76), "{at}: {v}");
+            assert_eq!(v["result"], "error", "{at}: {v}");
+            assert_eq!(v["error"]["invariant"], "Inv", "{at}: {v}");
+            let trace = v["trace"].as_array().expect("a trace");
+            assert_eq!(trace.len(), 2, "{at}: {v}");
+            assert_eq!(
+                trace[1]["tla"]["msgs"], "{[a |-> 1], [b |-> 0]}",
+                "{at}: {v}"
+            );
+        },
+    );
+    let name = "VariantRecordFits";
+    check_all_modes(
+        dir.path(),
+        name,
+        &module(name, "0..30"),
+        cfg,
+        |at, code, v| {
+            assert_eq!(code, Some(0), "{at}: {v}");
+            assert_eq!(v["result"], "ok", "{at}: {v}");
+            assert_eq!(counts(v), (7, 7, 3), "{at}: {v}");
+        },
+    );
+}

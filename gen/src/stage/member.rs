@@ -549,6 +549,20 @@ fn surely_comparable(x: &V, tx: Option<Top>, e: &CV, ord: &TlcOrder) -> bool {
                     .all(|((_, v), (_, c))| surely_comparable(v, top(v), c, ord))
         }
         (V::Rec(_), CV::Rec(_)) => true,
+        // a variant record is one of its shapes: a model value, compared as one, or a
+        // record of that shape's fields
+        (V::Var(u, _, fs), CV::Rec(_)) => u.list.iter().all(|sh| match sh {
+            CV::Set(names) => {
+                let view: Vec<(String, V)> = fs
+                    .iter()
+                    .filter(|(n, _)| names.contains(&CV::Str(n.clone())))
+                    .cloned()
+                    .collect();
+                view.len() == names.len()
+                    && surely_comparable(&V::Rec(view), Some(Top::Fcn), e, ord)
+            }
+            atom => cv_tlc_eq(atom, e, ord).is_ok() && cv_tlc_eq(e, atom, ord).is_ok(),
+        }),
         (V::Tup(xs), CV::Tup(ys)) if xs.len() == ys.len() => xs
             .iter()
             .zip(ys)
