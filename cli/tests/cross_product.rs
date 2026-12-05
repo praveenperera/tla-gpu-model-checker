@@ -17,7 +17,7 @@
 #[path = "support/harness.rs"]
 mod harness;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::sync::OnceLock;
@@ -150,6 +150,8 @@ TypeOK == /\ Len(s) <= 2
           /\ \A p \in Procs : f[p].c \in 0..2 /\ f[p].d[1] \in 0..2 /\ f[p].d[2] = 0
           /\ {type_ok}
 Bad == ~(f[P1].c = 2 /\ f[P2].c = 1 /\ s = <<1, 0>>)
+Bound == Len(s) < 2 /\ f[P1].c < 2
+BeyondBound == Len(s) < 2
 AsymOK == ~(f[P1].c = 1 /\ f[P2].c = 0 /\ Len(s) = 1)
 AsymHidden == ~(f[P2].c = 1 /\ f[P1].c = 0)
 View == <<VSize, Len(s), f>>
@@ -168,6 +170,11 @@ enum Model {
     Pass,
     /// `Bad` fails; `Flag <- FALSE`
     Viol,
+    /// `CONSTRAINT Bound` prunes the state space without violating `TypeOK`
+    Constraint,
+    /// `CONSTRAINT Bound` with `BeyondBound`, broken only on a constrained successor, which
+    /// TLC checks before applying the constraint
+    ConstraintViol,
     /// `SYMMETRY` with an asymmetric invariant only a symmetric copy breaks, which TLC never
     /// checks
     SymPass,
@@ -181,9 +188,11 @@ enum Model {
 }
 
 impl Model {
-    const ALL: [Model; 7] = [
+    const ALL: [Model; 9] = [
         Model::Pass,
         Model::Viol,
+        Model::Constraint,
+        Model::ConstraintViol,
         Model::SymPass,
         Model::SymViol,
         Model::View,
@@ -195,6 +204,8 @@ impl Model {
         match self {
             Model::Pass => "Pass",
             Model::Viol => "Viol",
+            Model::Constraint => "Constraint",
+            Model::ConstraintViol => "ConstraintViol",
             Model::SymPass => "SymPass",
             Model::SymViol => "SymViol",
             Model::View => "View",
@@ -212,6 +223,10 @@ impl Model {
         let body = match self {
             Model::Pass => "INIT Init\nNEXT Next\nINVARIANT TypeOK\n",
             Model::Viol => "INIT Init\nNEXT Next\nINVARIANT TypeOK Bad\n",
+            Model::Constraint => "INIT Init\nNEXT Next\nINVARIANT TypeOK\nCONSTRAINT Bound\n",
+            Model::ConstraintViol => {
+                "INIT Init\nNEXT Next\nINVARIANT TypeOK BeyondBound\nCONSTRAINT Bound\n"
+            }
             Model::SymPass => "INIT Init\nNEXT Next\nINVARIANT TypeOK AsymHidden\nSYMMETRY Perms\n",
             Model::SymViol => {
                 "INIT Init\nNEXT Next\nINVARIANT TypeOK AsymHidden AsymOK\nSYMMETRY Perms\n"
@@ -300,17 +315,16 @@ fn refusal(model: Model, storage: Storage, extra: Extra, backend: &str) -> Optio
 fn cells(model: Model) -> Vec<(Storage, Extra)> {
     let mut out: Vec<(Storage, Extra)> = STORAGES.iter().map(|&s| (s, Extra::None)).collect();
     let extras: &[Extra] = match model {
-        Model::Pass => &[
-            Extra::TlcInts,
-            Extra::Coverage,
-            Extra::DumpDot,
-            Extra::Checkpoint,
-        ],
-        Model::Viol => &[Extra::Continue, Extra::TlcInts],
+        Model::Pass => &[Extra::Coverage, Extra::DumpDot, Extra::Checkpoint],
+        Model::Viol => &[Extra::Continue],
         Model::SymViol => &[Extra::Continue],
         _ => &[],
     };
     out.extend(extras.iter().map(|&e| (Storage::Exact, e)));
+    if matches!(model, Model::Pass | Model::Viol) {
+        // --tlc-ints across every storage mode
+        out.extend(STORAGES.iter().map(|&s| (s, Extra::TlcInts)));
+    }
     if model == Model::SymViol {
         // --continue under --compact and --spill is refused, not answered
         out.push((Storage::Compact, Extra::Continue));
@@ -338,6 +352,19 @@ fn recorded() -> &'static BTreeMap<String, Value> {
 
 fn answers_path() -> PathBuf {
     repo().join("cli/tests/cross_product/tlc.json")
+}
+
+/// Shared normalized expected lassos, checked across both CPU backends and storage modes
+fn recorded_lassos() -> &'static BTreeMap<String, Value> {
+    static L: OnceLock<BTreeMap<String, Value>> = OnceLock::new();
+    L.get_or_init(|| {
+        let text = std::fs::read_to_string(lassos_path()).expect("read cross_product/lassos.json");
+        serde_json::from_str(&text).expect("cross_product/lassos.json is JSON")
+    })
+}
+
+fn lassos_path() -> PathBuf {
+    repo().join("cli/tests/cross_product/lassos.json")
 }
 
 /// Writes `rep`'s module and every model's cfg into a fresh directory, returning it
@@ -475,7 +502,15 @@ fn check(
 }
 
 /// Checks one report against TLC's recorded answer
-fn agrees(what: &str, code: Option<i32>, v: &Value, tlc: &Value, extra: Extra) {
+fn agrees(
+    what: &str,
+    rep: &Rep,
+    model: Model,
+    code: Option<i32>,
+    v: &Value,
+    tlc: &Value,
+    extra: Extra,
+) {
     let exit = tlc["exit"].as_i64().expect("an exit code") as i32;
     if extra == Extra::Continue {
         // TLC's -continue exits 0 past invariant violations; `warpspec check --continue` exits
@@ -500,7 +535,26 @@ fn agrees(what: &str, code: Option<i32>, v: &Value, tlc: &Value, extra: Extra) {
         0 => assert_eq!(stats(v), stats(tlc), "{what}: {v}"),
         12 => {
             assert_eq!(v["violation"]["property"], tlc["violation"], "{what}: {v}");
-            assert_eq!(json!(trace_of(&v["trace"])), tlc["trace"], "{what}: {v}");
+            if rep.name == "sparse" && model == Model::ConstraintViol {
+                // warpspec checks the invariant before CONSTRAINT prunes the successor, so
+                // it catches the violation, but cannot print a pruned successor's sparse set
+                assert!(
+                    v["trace"].is_null(),
+                    "{what}: expected untraced sparse pruned violation: {v}"
+                );
+                let log = v["runner_log"]
+                    .as_array()
+                    .unwrap_or_else(|| panic!("{what}: missing runner_log: {v}"));
+                assert!(
+                    log.iter().any(|l| {
+                        l.as_str()
+                            .is_some_and(|s| s.contains("pruned successor's v cannot be printed"))
+                    }),
+                    "{what}: expected sparse pruned-trace explanation in runner_log: {v}"
+                );
+            } else {
+                assert_eq!(json!(trace_of(&v["trace"])), tlc["trace"], "{what}: {v}");
+            }
         }
         13 => {
             assert_eq!(stats(v), stats(tlc), "{what}: {v}");
@@ -517,8 +571,9 @@ fn matrix(rep: &Rep, backend: &str) {
     let spill = scratch.join("spill");
     std::fs::create_dir_all(&spill).expect("create the spill directory");
     let answers = recorded();
-    // the lasso every backend and storage mode must print, from the first cell that prints one
-    let mut lasso: Option<Value> = None;
+    let expected_lasso = recorded_lassos()
+        .get(rep.name)
+        .unwrap_or_else(|| panic!("{}: no expected lasso recorded", rep.name));
     for model in Model::ALL {
         for (storage, extra) in cells(model) {
             let what = format!(
@@ -576,7 +631,7 @@ fn matrix(rep: &Rep, backend: &str) {
                     assert!(msg.contains(text), "{what}: {v}");
                 }
                 Want::Tlc(tlc) => {
-                    agrees(&what, code, &v, tlc, extra);
+                    agrees(&what, rep, model, code, &v, tlc, extra);
                     assert_eq!(v["cpu_backend"], backend, "{what}: {v}");
                     if model == Model::Pass && storage == Storage::Exact && extra == Extra::None {
                         assert_layout(rep, &v, &what);
@@ -605,11 +660,12 @@ fn matrix(rep: &Rep, backend: &str) {
                     }
                     if model == Model::LiveBad {
                         let l = &v["lasso_trace"];
-                        assert_lasso_breaks_live_bad(l, &what);
-                        match &lasso {
-                            None => lasso = Some(l.clone()),
-                            Some(first) => assert_eq!(l, first, "{what}: another lasso"),
-                        }
+                        assert_lasso_breaks_live_bad(rep, l, &what);
+                        assert_eq!(
+                            normalize_lasso(l),
+                            *expected_lasso,
+                            "{what}: lasso differs from the shared cross-backend reference"
+                        );
                     }
                 }
             }
@@ -636,22 +692,762 @@ fn assert_layout(rep: &Rep, v: &Value, what: &str) {
     assert!(line.starts_with(rep.layout), "{what}: {line}");
 }
 
-/// A lasso for `<>[](s = <<>>)` starts at Init and loops through a state with `s` not empty
-fn assert_lasso_breaks_live_bad(l: &Value, what: &str) {
-    let stem = l["stem"]
-        .as_array()
-        .unwrap_or_else(|| panic!("{what}: no lasso stem: {l}"));
-    let cycle = l["cycle"]
-        .as_array()
-        .unwrap_or_else(|| panic!("{what}: no lasso cycle: {l}"));
-    assert_eq!(
-        stem.first().and_then(|s| s["action"].as_str()),
-        Some("Initial predicate"),
-        "{what}: {l}"
-    );
+/// A parsed payload `v` value for one of the four matrix representations
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum VVal {
+    Packed { a: i64, b: bool },
+    Sparse(BTreeSet<(i64, String)>),
+    Interned(Vec<Vec<i64>>),
+    Nullable(Option<i64>),
+}
+
+/// One process's record in `f[p]`
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ProcState {
+    c: i64,
+    d: [i64; 2],
+}
+
+/// A fully parsed state of module `X`
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct XState {
+    v: VVal,
+    s: Vec<i64>,
+    f_p1: ProcState,
+    f_p2: ProcState,
+}
+
+/// The closing step of a lasso cycle
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum LassoClosing {
+    Stutter,
+    Named(String),
+}
+
+/// One parsed step in a lasso
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ParsedStep {
+    action: String,
+    state: XState,
+}
+
+/// A parsed `lasso_trace`
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ParsedLasso {
+    stem: Vec<ParsedStep>,
+    cycle: Vec<ParsedStep>,
+    closing: LassoClosing,
+}
+
+fn split_top_level<'a>(s: &'a str, sep: &str) -> Result<Vec<&'a str>, String> {
+    let bytes = s.as_bytes();
+    let sep_bytes = sep.as_bytes();
+    let mut out = Vec::new();
+    let mut start = 0usize;
+    let mut i = 0usize;
+    let mut depth = 0usize;
+    let mut in_str = false;
+    while i < bytes.len() {
+        if in_str {
+            if bytes[i] == b'\\' {
+                i += 2;
+                continue;
+            }
+            if bytes[i] == b'"' {
+                in_str = false;
+            }
+            i += 1;
+            continue;
+        }
+        if bytes[i] == b'"' {
+            in_str = true;
+            i += 1;
+            continue;
+        }
+        if i + 1 < bytes.len() && &bytes[i..i + 2] == b"<<" {
+            depth += 1;
+            i += 2;
+            continue;
+        }
+        if i + 1 < bytes.len() && &bytes[i..i + 2] == b">>" {
+            if depth == 0 {
+                return Err(format!("unbalanced `>>` in `{s}`"));
+            }
+            depth -= 1;
+            i += 2;
+            continue;
+        }
+        match bytes[i] {
+            b'[' | b'{' | b'(' => {
+                depth += 1;
+                i += 1;
+                continue;
+            }
+            b']' | b'}' | b')' => {
+                if depth == 0 {
+                    return Err(format!("unbalanced closing delimiter in `{s}`"));
+                }
+                depth -= 1;
+                i += 1;
+                continue;
+            }
+            _ => {}
+        }
+        if depth == 0 && bytes[i..].starts_with(sep_bytes) {
+            out.push(s[start..i].trim());
+            i += sep_bytes.len();
+            start = i;
+            continue;
+        }
+        i += 1;
+    }
+    if in_str {
+        return Err(format!("unterminated string in `{s}`"));
+    }
+    if depth != 0 {
+        return Err(format!("unbalanced delimiter in `{s}`"));
+    }
+    out.push(s[start..].trim());
+    Ok(out)
+}
+
+fn parse_int(s: &str) -> Result<i64, String> {
+    s.trim()
+        .parse::<i64>()
+        .map_err(|_| format!("invalid integer `{s}`"))
+}
+
+fn parse_bool(s: &str) -> Result<bool, String> {
+    match s.trim() {
+        "TRUE" => Ok(true),
+        "FALSE" => Ok(false),
+        other => Err(format!("invalid boolean `{other}`")),
+    }
+}
+
+fn parse_quoted_str(s: &str) -> Result<String, String> {
+    let t = s.trim();
+    let inner = t
+        .strip_prefix('"')
+        .and_then(|r| r.strip_suffix('"'))
+        .ok_or_else(|| format!("expected quoted string, got `{t}`"))?;
+    Ok(inner.to_string())
+}
+
+fn parse_int_seq(s: &str) -> Result<Vec<i64>, String> {
+    let t = s.trim();
+    let inner = t
+        .strip_prefix("<<")
+        .and_then(|r| r.strip_suffix(">>"))
+        .ok_or_else(|| format!("expected sequence `<<...>>`, got `{t}`"))?
+        .trim();
+    if inner.is_empty() {
+        return Ok(Vec::new());
+    }
+    split_top_level(inner, ",")?
+        .into_iter()
+        .map(parse_int)
+        .collect()
+}
+
+fn parse_int_seq_seq(s: &str) -> Result<Vec<Vec<i64>>, String> {
+    let t = s.trim();
+    let inner = t
+        .strip_prefix("<<")
+        .and_then(|r| r.strip_suffix(">>"))
+        .ok_or_else(|| format!("expected sequence of sequences, got `{t}`"))?
+        .trim();
+    if inner.is_empty() {
+        return Ok(Vec::new());
+    }
+    split_top_level(inner, ",")?
+        .into_iter()
+        .map(parse_int_seq)
+        .collect()
+}
+
+fn parse_record(s: &str) -> Result<BTreeMap<String, String>, String> {
+    let t = s.trim();
+    let inner = t
+        .strip_prefix('[')
+        .and_then(|r| r.strip_suffix(']'))
+        .ok_or_else(|| format!("expected record `[...]`, got `{t}`"))?
+        .trim();
+    if inner.is_empty() {
+        return Err(format!("empty record `{t}`"));
+    }
+    let mut map = BTreeMap::new();
+    for entry in split_top_level(inner, ",")? {
+        let parts = split_top_level(entry, "|->")?;
+        if parts.len() != 2 {
+            return Err(format!("malformed record entry `{entry}`"));
+        }
+        let k = parts[0].trim().to_string();
+        let v = parts[1].trim().to_string();
+        if map.insert(k.clone(), v).is_some() {
+            return Err(format!("duplicate record field `{k}` in `{t}`"));
+        }
+    }
+    Ok(map)
+}
+
+fn parse_proc_state(s: &str) -> Result<ProcState, String> {
+    let rec = parse_record(s)?;
+    if rec.len() != 2 || !rec.contains_key("c") || !rec.contains_key("d") {
+        return Err(format!("expected record with fields c, d; got `{s}`"));
+    }
+    let c = parse_int(&rec["c"])?;
+    let d_vec = parse_int_seq(&rec["d"])?;
+    if d_vec.len() != 2 {
+        return Err(format!(
+            "expected 2-element sequence for d, got `{}`",
+            rec["d"]
+        ));
+    }
+    Ok(ProcState {
+        c,
+        d: [d_vec[0], d_vec[1]],
+    })
+}
+
+fn parse_f(s: &str) -> Result<(ProcState, ProcState), String> {
+    let t = s.trim();
+    let mut map = BTreeMap::new();
+    if let Some(inner) = t.strip_prefix('(').and_then(|r| r.strip_suffix(')')) {
+        for entry in split_top_level(inner.trim(), "@@")? {
+            let parts = split_top_level(entry, ":>")?;
+            if parts.len() != 2 {
+                return Err(format!("malformed function pair `{entry}`"));
+            }
+            let k = parts[0].trim().to_string();
+            let v = parts[1].trim().to_string();
+            if map.insert(k.clone(), v).is_some() {
+                return Err(format!("duplicate function key `{k}` in `{t}`"));
+            }
+        }
+    } else if t.starts_with('[') && t.ends_with(']') {
+        map = parse_record(t)?;
+    } else {
+        return Err(format!(
+            "expected function `(P1 :> ... @@ P2 :> ...)`, got `{t}`"
+        ));
+    }
+    if map.len() != 2 || !map.contains_key("P1") || !map.contains_key("P2") {
+        return Err(format!("expected domain {{P1, P2}}, got `{t}`"));
+    }
+    Ok((parse_proc_state(&map["P1"])?, parse_proc_state(&map["P2"])?))
+}
+
+fn parse_v(rep: &Rep, s: &str) -> Result<VVal, String> {
+    let t = s.trim();
+    match rep.name {
+        "packed" => {
+            let rec = parse_record(t)?;
+            if rec.len() != 2 || !rec.contains_key("a") || !rec.contains_key("b") {
+                return Err(format!("expected packed record [a, b], got `{t}`"));
+            }
+            Ok(VVal::Packed {
+                a: parse_int(&rec["a"])?,
+                b: parse_bool(&rec["b"])?,
+            })
+        }
+        "sparse" => {
+            let inner = t
+                .strip_prefix('{')
+                .and_then(|r| r.strip_suffix('}'))
+                .ok_or_else(|| format!("expected sparse set `{{...}}`, got `{t}`"))?
+                .trim();
+            let mut out = BTreeSet::new();
+            if !inner.is_empty() {
+                for elem in split_top_level(inner, ",")? {
+                    let rec = parse_record(elem)?;
+                    if rec.len() != 2 || !rec.contains_key("from") || !rec.contains_key("tag") {
+                        return Err(format!("expected sparse element [from, tag], got `{elem}`"));
+                    }
+                    out.insert((parse_int(&rec["from"])?, parse_quoted_str(&rec["tag"])?));
+                }
+            }
+            Ok(VVal::Sparse(out))
+        }
+        "interned" => Ok(VVal::Interned(parse_int_seq_seq(t)?)),
+        "nullable" => {
+            if t == "NULL" {
+                Ok(VVal::Nullable(None))
+            } else {
+                let rec = parse_record(t)?;
+                if rec.len() != 1 || !rec.contains_key("a") {
+                    return Err(format!("expected NULL or [a |-> ...], got `{t}`"));
+                }
+                Ok(VVal::Nullable(Some(parse_int(&rec["a"])?)))
+            }
+        }
+        other => Err(format!("unknown representation `{other}`")),
+    }
+}
+
+fn step_action_label(step: &Value, at: usize) -> Result<String, String> {
+    let action = step.get("action").and_then(Value::as_str);
+    let call = match step.get("call") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(c)) => Some(c.as_str()),
+        Some(other) => return Err(format!("state {at} has non-string `call`: {other}")),
+    };
+    match (call, action) {
+        (Some(c), Some(a)) if c.split_once('(').map(|(op, _)| op) == Some(a) => Ok(c.to_string()),
+        (Some(c), a) => Err(format!(
+            "state {at} call `{c}` does not match action {:?}",
+            a
+        )),
+        (None, Some(a)) => Ok(a.to_string()),
+        (None, None) => Err(format!("state {at} has no action")),
+    }
+}
+
+fn parse_x_state(rep: &Rep, step: &Value, at: usize) -> Result<XState, String> {
+    let tla = step
+        .get("tla")
+        .and_then(Value::as_object)
+        .ok_or_else(|| format!("state {at} has no `tla` object"))?;
+    if tla.len() != 3 || !tla.contains_key("v") || !tla.contains_key("s") || !tla.contains_key("f")
+    {
+        return Err(format!(
+            "state {at} must contain exactly variables v, s, f; got {:?}",
+            tla.keys().collect::<Vec<_>>()
+        ));
+    }
+    let str_var = |name: &str| -> Result<String, String> {
+        tla.get(name)
+            .and_then(Value::as_str)
+            .map(squash)
+            .ok_or_else(|| format!("state {at} variable `{name}` is missing or not a string"))
+    };
+    let v = parse_v(rep, &str_var("v")?)?;
+    let s = parse_int_seq(&str_var("s")?)?;
+    let (f_p1, f_p2) = parse_f(&str_var("f")?)?;
+    Ok(XState { v, s, f_p1, f_p2 })
+}
+
+fn parse_lasso(rep: &Rep, l: &Value) -> Result<ParsedLasso, String> {
+    let stem_raw = l
+        .get("stem")
+        .and_then(Value::as_array)
+        .ok_or_else(|| "lasso has no `stem` array".to_string())?;
+    let cycle_raw = l
+        .get("cycle")
+        .and_then(Value::as_array)
+        .ok_or_else(|| "lasso has no `cycle` array".to_string())?;
+    if cycle_raw.is_empty() {
+        return Err("lasso `cycle` is empty".into());
+    }
+    let mut all = Vec::with_capacity(stem_raw.len() + cycle_raw.len());
+    for (idx, step) in stem_raw.iter().chain(cycle_raw.iter()).enumerate() {
+        let at = idx + 1;
+        if let Some(n) = step.get("state").filter(|v| !v.is_null())
+            && n.as_u64() != Some(at as u64)
+        {
+            return Err(format!("state {at} is numbered {n}"));
+        }
+        let action = step_action_label(step, at)?;
+        if at == 1 && action != "Initial predicate" {
+            return Err(format!(
+                "state 1 must have action `Initial predicate`, got `{action}`"
+            ));
+        }
+        if at > 1 && action == "Initial predicate" {
+            return Err(format!("state {at} cannot have action `Initial predicate`"));
+        }
+        all.push(ParsedStep {
+            action,
+            state: parse_x_state(rep, step, at)?,
+        });
+    }
+    let cycle = all.split_off(stem_raw.len());
+    let stem = all;
+    let back = l
+        .get("back_to")
+        .and_then(Value::as_object)
+        .ok_or_else(|| "lasso has no `back_to` object".to_string())?;
+    let target = back
+        .get("state")
+        .and_then(Value::as_u64)
+        .ok_or_else(|| "lasso `back_to` has no integer `state`".to_string())?;
+    let expected_target = (stem.len() + 1) as u64;
+    if target != expected_target {
+        return Err(format!(
+            "`back_to.state` is {target}, expected {expected_target}"
+        ));
+    }
+    let closing_label = step_action_label(&Value::Object(back.clone()), target as usize)?;
+    let closing = match closing_label.as_str() {
+        "Stuttering" => {
+            if cycle.len() != 1 {
+                return Err(format!(
+                    "stuttering lasso cycle has {} states, expected 1",
+                    cycle.len()
+                ));
+            }
+            LassoClosing::Stutter
+        }
+        other if cycle.len() == 1 => {
+            return Err(format!(
+                "one-state cycle closes with `{other}`, not `Stuttering`"
+            ));
+        }
+        "Initial predicate" => {
+            return Err("`back_to` cannot close with `Initial predicate`".into());
+        }
+        other => LassoClosing::Named(other.to_string()),
+    };
+    Ok(ParsedLasso {
+        stem,
+        cycle,
+        closing,
+    })
+}
+
+fn init_state(rep: &Rep) -> XState {
+    let v = match rep.name {
+        "packed" => VVal::Packed { a: 0, b: false },
+        "sparse" => VVal::Sparse(BTreeSet::new()),
+        "interned" => VVal::Interned(Vec::new()),
+        "nullable" => VVal::Nullable(None),
+        other => panic!("unknown representation `{other}`"),
+    };
+    let zero = ProcState { c: 0, d: [0, 0] };
+    XState {
+        v,
+        s: Vec::new(),
+        f_p1: zero.clone(),
+        f_p2: zero,
+    }
+}
+
+fn v_step(v: &VVal, s: &[i64], x: i64) -> VVal {
+    match v {
+        VVal::Packed { a, b } => VVal::Packed {
+            a: (a + x).rem_euclid(4),
+            b: !b,
+        },
+        VVal::Sparse(set) => {
+            if set.len() < 2 {
+                let mut next = set.clone();
+                next.insert((1000 * x + s.len() as i64 + 1, "t".to_string()));
+                VVal::Sparse(next)
+            } else {
+                VVal::Sparse(BTreeSet::new())
+            }
+        }
+        VVal::Interned(seq) => {
+            if seq.len() < 2 {
+                let mut next = seq.clone();
+                next.push((1..=seq.len() as i64).map(|j| j + x).collect());
+                VVal::Interned(next)
+            } else {
+                VVal::Interned(seq[1..].to_vec())
+            }
+        }
+        VVal::Nullable(opt) => VVal::Nullable(match opt {
+            None => Some(x),
+            Some(a) if *a >= 66 => None,
+            Some(a) => Some(a + 1 + x),
+        }),
+    }
+}
+
+fn is_push(cur: &XState, next: &XState, x: i64) -> bool {
+    if !(0..=2).contains(&x) || cur.s.len() >= 2 {
+        return false;
+    }
+    let mut expected_s = cur.s.clone();
+    expected_s.push(x);
+    next.s == expected_s
+        && next.v == v_step(&cur.v, &cur.s, x)
+        && next.f_p1 == cur.f_p1
+        && next.f_p2 == cur.f_p2
+}
+
+fn is_map(cur: &XState, next: &XState) -> bool {
+    if cur.s.is_empty() {
+        return false;
+    }
+    let expected_s: Vec<i64> = cur
+        .s
+        .iter()
+        .enumerate()
+        .map(|(i, &val)| (val + i as i64 + 1).rem_euclid(3))
+        .collect();
+    next.s == expected_s && next.v == cur.v && next.f_p1 == cur.f_p1 && next.f_p2 == cur.f_p2
+}
+
+fn is_filter(cur: &XState, next: &XState) -> bool {
+    let filtered: Vec<i64> = cur.s.iter().copied().filter(|&e| e != 0).collect();
+    filtered != cur.s
+        && next.s == filtered
+        && next.v == cur.v
+        && next.f_p1 == cur.f_p1
+        && next.f_p2 == cur.f_p2
+}
+
+fn is_bump_p1(cur: &XState, next: &XState) -> bool {
+    cur.f_p1.c < 2
+        && next.f_p1
+            == ProcState {
+                c: cur.f_p1.c + 1,
+                d: [cur.s.len() as i64, cur.f_p1.d[1]],
+            }
+        && next.f_p2 == cur.f_p2
+        && next.v == cur.v
+        && next.s == cur.s
+}
+
+fn is_bump_p2(cur: &XState, next: &XState) -> bool {
+    cur.f_p2.c < 2
+        && next.f_p2
+            == ProcState {
+                c: cur.f_p2.c + 1,
+                d: [cur.s.len() as i64, cur.f_p2.d[1]],
+            }
+        && next.f_p1 == cur.f_p1
+        && next.v == cur.v
+        && next.s == cur.s
+}
+
+fn is_next_or_stutter(cur: &XState, next: &XState) -> bool {
+    cur == next
+        || (0..=2).any(|x| is_push(cur, next, x))
+        || is_map(cur, next)
+        || is_filter(cur, next)
+        || is_bump_p1(cur, next)
+        || is_bump_p2(cur, next)
+}
+
+fn step_matches_action(cur: &XState, next: &XState, action: &str) -> bool {
+    match action {
+        "Stuttering" => cur == next,
+        "Push(0)" => is_push(cur, next, 0),
+        "Push(1)" => is_push(cur, next, 1),
+        "Push(2)" => is_push(cur, next, 2),
+        "Push" => (0..=2).any(|x| is_push(cur, next, x)),
+        "Map" => is_map(cur, next),
+        "Filter" => is_filter(cur, next),
+        "Bump(P1)" => is_bump_p1(cur, next),
+        "Bump(P2)" => is_bump_p2(cur, next),
+        "Bump" => is_bump_p1(cur, next) || is_bump_p2(cur, next),
+        "Next" => is_next_or_stutter(cur, next),
+        _ => false,
+    }
+}
+
+/// Validates that `l` is a complete, fair behavior of `Spec` (`Init /\ [][Next]_vars /\
+/// WF_vars(Bump(P1))`) that violates `LiveBad == <>[](s = <<>>)`
+fn validate_live_bad_lasso(rep: &Rep, l: &Value) -> Result<(), String> {
+    let parsed = parse_lasso(rep, l)?;
+    let all: Vec<&ParsedStep> = parsed.stem.iter().chain(&parsed.cycle).collect();
+    let first = all
+        .first()
+        .ok_or_else(|| "lasso has no states".to_string())?;
+    let expected_init = init_state(rep);
+    if first.state != expected_init {
+        return Err(format!(
+            "state 1 does not satisfy Init: got {:?}, expected {:?}",
+            first.state, expected_init
+        ));
+    }
+    for (idx, pair) in all.windows(2).enumerate() {
+        let (cur, next) = (pair[0], pair[1]);
+        if !step_matches_action(&cur.state, &next.state, &next.action) {
+            return Err(format!(
+                "invalid step {} -> {} by `{}`: {:?} -> {:?}",
+                idx + 1,
+                idx + 2,
+                next.action,
+                cur.state,
+                next.state
+            ));
+        }
+    }
+    let cycle_last = &parsed.cycle.last().expect("non-empty cycle").state;
+    let cycle_first = &parsed.cycle[0].state;
+    let closing_action = match &parsed.closing {
+        LassoClosing::Stutter => "Stuttering",
+        LassoClosing::Named(name) => name.as_str(),
+    };
+    if !step_matches_action(cycle_last, cycle_first, closing_action) {
+        return Err(format!(
+            "invalid cycle closing step by `{closing_action}`: {:?} -> {:?}",
+            cycle_last, cycle_first
+        ));
+    }
+    // WF_vars(Bump(P1)): if ENABLED <<Bump(P1)>>_vars holds at every cycle state, some
+    // cycle transition (including the closing step) must be a non-stuttering Bump(P1)
+    let all_bump_p1_enabled = parsed.cycle.iter().all(|st| st.state.f_p1.c < 2);
+    let mut any_bump_p1_taken = false;
+    for pair in parsed.cycle.windows(2) {
+        if is_bump_p1(&pair[0].state, &pair[1].state) && pair[0].state != pair[1].state {
+            any_bump_p1_taken = true;
+        }
+    }
+    if is_bump_p1(cycle_last, cycle_first) && cycle_last != cycle_first {
+        any_bump_p1_taken = true;
+    }
+    if all_bump_p1_enabled && !any_bump_p1_taken {
+        return Err(
+            "cycle violates WF_vars(Bump(P1)): Bump(P1) is continuously enabled and never taken"
+                .into(),
+        );
+    }
+    // LiveBad == <>[](s = <<>>) is violated iff s # <<>> in at least one cycle state
+    if !parsed.cycle.iter().any(|st| !st.state.s.is_empty()) {
+        return Err("cycle satisfies LiveBad: s is <<>> in every cycle state".into());
+    }
+    Ok(())
+}
+
+/// Normalizes a `lasso_trace` for cross-backend and cross-storage equality comparison
+fn normalize_lasso(l: &Value) -> Value {
+    let back = &l["back_to"];
+    let back_action = back["call"]
+        .as_str()
+        .or_else(|| back["action"].as_str())
+        .expect("back_to action");
+    json!({
+        "stem": trace_of(&l["stem"]),
+        "cycle": trace_of(&l["cycle"]),
+        "back_to": {
+            "state": back["state"],
+            "action": back_action,
+        }
+    })
+}
+
+/// A lasso for `<>[](s = <<>>)` is a fair behavior of `Spec` that loops through `s # <<>>`
+fn assert_lasso_breaks_live_bad(rep: &Rep, l: &Value, what: &str) {
+    validate_live_bad_lasso(rep, l)
+        .unwrap_or_else(|e| panic!("{what}: invalid LiveBad lasso ({e}): {l}"));
+}
+
+#[test]
+fn lasso_validator_rejects_malformed_and_unfair_lassos() {
+    // malformed object with missing state values and missing back_to
+    let malformed = json!({
+        "stem": [{"action": "Initial predicate"}],
+        "cycle": [{}]
+    });
     assert!(
-        cycle.iter().any(|st| st["tla"]["s"] != "<<>>"),
-        "{what}: the cycle keeps s empty: {l}"
+        validate_live_bad_lasso(&PACKED, &malformed).is_err(),
+        "malformed lasso must be rejected"
+    );
+
+    // syntactically complete, valid-transitions lasso that violates WF_vars(Bump(P1)):
+    // Init -> Push(1) -> stutter forever with f[P1].c = 0 < 2
+    let unfair = json!({
+        "stem": [
+            {
+                "state": 1,
+                "action": "Initial predicate",
+                "tla": {
+                    "v": "[a |-> 0, b |-> FALSE]",
+                    "s": "<<>>",
+                    "f": "(P1 :> [c |-> 0, d |-> <<0, 0>>] @@ P2 :> [c |-> 0, d |-> <<0, 0>>])"
+                }
+            }
+        ],
+        "cycle": [
+            {
+                "state": 2,
+                "action": "Push",
+                "call": "Push(1)",
+                "tla": {
+                    "v": "[a |-> 1, b |-> TRUE]",
+                    "s": "<<1>>",
+                    "f": "(P1 :> [c |-> 0, d |-> <<0, 0>>] @@ P2 :> [c |-> 0, d |-> <<0, 0>>])"
+                }
+            }
+        ],
+        "back_to": {
+            "state": 2,
+            "action": "Stuttering"
+        }
+    });
+    let err = validate_live_bad_lasso(&PACKED, &unfair)
+        .expect_err("unfair lasso leaving Bump(P1) enabled must be rejected");
+    assert!(err.contains("WF_vars(Bump(P1))"), "{err}");
+
+    // valid fair lasso (Init -> Push(1) -> Bump(P1) -> Bump(P1) -> stutter) must be accepted
+    let valid = json!({
+        "stem": [
+            {
+                "state": 1,
+                "action": "Initial predicate",
+                "tla": {
+                    "v": "[a |-> 0, b |-> FALSE]",
+                    "s": "<<>>",
+                    "f": "(P1 :> [c |-> 0, d |-> <<0, 0>>] @@ P2 :> [c |-> 0, d |-> <<0, 0>>])"
+                }
+            },
+            {
+                "state": 2,
+                "action": "Push",
+                "call": "Push(1)",
+                "tla": {
+                    "v": "[a |-> 1, b |-> TRUE]",
+                    "s": "<<1>>",
+                    "f": "(P1 :> [c |-> 0, d |-> <<0, 0>>] @@ P2 :> [c |-> 0, d |-> <<0, 0>>])"
+                }
+            },
+            {
+                "state": 3,
+                "action": "Bump",
+                "call": "Bump(P1)",
+                "tla": {
+                    "v": "[a |-> 1, b |-> TRUE]",
+                    "s": "<<1>>",
+                    "f": "(P1 :> [c |-> 1, d |-> <<1, 0>>] @@ P2 :> [c |-> 0, d |-> <<0, 0>>])"
+                }
+            }
+        ],
+        "cycle": [
+            {
+                "state": 4,
+                "action": "Bump",
+                "call": "Bump(P1)",
+                "tla": {
+                    "v": "[a |-> 1, b |-> TRUE]",
+                    "s": "<<1>>",
+                    "f": "(P1 :> [c |-> 2, d |-> <<1, 0>>] @@ P2 :> [c |-> 0, d |-> <<0, 0>>])"
+                }
+            }
+        ],
+        "back_to": {
+            "state": 4,
+            "action": "Stuttering"
+        }
+    });
+    validate_live_bad_lasso(&PACKED, &valid).expect("valid fair lasso should pass");
+
+    // broken cycle-closing transition (2-state cycle claiming Map when s does not match)
+    let bad_close = json!({
+        "stem": valid["stem"],
+        "cycle": [
+            valid["cycle"][0],
+            {
+                "state": 5,
+                "action": "Map",
+                "tla": {
+                    "v": "[a |-> 1, b |-> TRUE]",
+                    "s": "<<2>>",
+                    "f": "(P1 :> [c |-> 2, d |-> <<1, 0>>] @@ P2 :> [c |-> 0, d |-> <<0, 0>>])"
+                }
+            }
+        ],
+        "back_to": {
+            "state": 4,
+            "action": "Map"
+        }
+    });
+    assert!(
+        validate_live_bad_lasso(&PACKED, &bad_close).is_err(),
+        "invalid cycle closing transition must be rejected"
     );
 }
 
@@ -679,6 +1475,35 @@ cell_tests! {
 #[test]
 fn every_rep_and_backend_has_a_cell_test() {
     assert_eq!(REPS.len() * BACKENDS.len(), 8);
+}
+
+/// Every representation has a shared normalized lasso in `cross_product/lassos.json`; with
+/// `CROSS_PRODUCT_BLESS_LASSOS=1`, regenerates the file from validated JIT `LiveBad` runs
+#[test]
+fn recorded_lassos_cover_every_rep() {
+    if std::env::var_os("CROSS_PRODUCT_BLESS_LASSOS").is_some() {
+        let scratch = fresh("bless-lassos");
+        let mut out: BTreeMap<String, Value> = BTreeMap::new();
+        for rep in REPS {
+            let dir = write_rep(rep, &scratch);
+            let (code, v) = check(&dir, Model::LiveBad, "jit", &[], &[]);
+            assert_eq!(code, Some(13), "{}: {v}", rep.name);
+            let l = &v["lasso_trace"];
+            assert_lasso_breaks_live_bad(rep, l, rep.name);
+            out.insert(rep.name.to_string(), normalize_lasso(l));
+        }
+        let text = serde_json::to_string_pretty(&out).expect("serialize") + "\n";
+        std::fs::write(lassos_path(), text).expect("write cross_product/lassos.json");
+        return;
+    }
+    let lassos = recorded_lassos();
+    for rep in REPS {
+        assert!(
+            lassos.contains_key(rep.name),
+            "cross_product/lassos.json is missing {}",
+            rep.name
+        );
+    }
 }
 
 /// TLC's jar, when it is at hand

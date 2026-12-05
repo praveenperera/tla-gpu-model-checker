@@ -1,4 +1,42 @@
 {
+  "interned/Constraint": {
+    "exit": 0,
+    "stats": {
+      "distinct": 966,
+      "generated": 7337,
+      "depth": 16
+    }
+  },
+  "interned/ConstraintViol": {
+    "exit": 12,
+    "violation": "BeyondBound",
+    "trace": [
+      {
+        "action": "Initial predicate",
+        "vars": {
+          "f": "(P1 :> [c |-> 0, d |-> <<0, 0>>] @@ P2 :> [c |-> 0, d |-> <<0, 0>>])",
+          "s": "<<>>",
+          "v": "<<>>"
+        }
+      },
+      {
+        "action": "Push(0)",
+        "vars": {
+          "f": "(P1 :> [c |-> 0, d |-> <<0, 0>>] @@ P2 :> [c |-> 0, d |-> <<0, 0>>])",
+          "s": "<<0>>",
+          "v": "<<<<>>>>"
+        }
+      },
+      {
+        "action": "Push(0)",
+        "vars": {
+          "f": "(P1 :> [c |-> 0, d |-> <<0, 0>>] @@ P2 :> [c |-> 0, d |-> <<0, 0>>])",
+          "s": "<<0, 0>>",
+          "v": "<<<<>>, <<1>>>>"
+        }
+      }
+    ]
+  },
   "interned/Live": {
     "exit": 0,
     "stats": {
@@ -179,6 +217,44 @@
     "violations": {
       "Bad": 6
     }
+  },
+  "nullable/Constraint": {
+    "exit": 0,
+    "stats": {
+      "distinct": 4200,
+      "generated": 31921,
+      "depth": 74
+    }
+  },
+  "nullable/ConstraintViol": {
+    "exit": 12,
+    "violation": "BeyondBound",
+    "trace": [
+      {
+        "action": "Initial predicate",
+        "vars": {
+          "f": "(P1 :> [c |-> 0, d |-> <<0, 0>>] @@ P2 :> [c |-> 0, d |-> <<0, 0>>])",
+          "s": "<<>>",
+          "v": "NULL"
+        }
+      },
+      {
+        "action": "Push(0)",
+        "vars": {
+          "f": "(P1 :> [c |-> 0, d |-> <<0, 0>>] @@ P2 :> [c |-> 0, d |-> <<0, 0>>])",
+          "s": "<<0>>",
+          "v": "[a |-> 0]"
+        }
+      },
+      {
+        "action": "Push(0)",
+        "vars": {
+          "f": "(P1 :> [c |-> 0, d |-> <<0, 0>>] @@ P2 :> [c |-> 0, d |-> <<0, 0>>])",
+          "s": "<<0, 0>>",
+          "v": "[a |-> 1]"
+        }
+      }
+    ]
   },
   "nullable/Live": {
     "exit": 0,
@@ -361,6 +437,44 @@
       "Bad": 6
     }
   },
+  "packed/Constraint": {
+    "exit": 0,
+    "stats": {
+      "distinct": 480,
+      "generated": 3649,
+      "depth": 13
+    }
+  },
+  "packed/ConstraintViol": {
+    "exit": 12,
+    "violation": "BeyondBound",
+    "trace": [
+      {
+        "action": "Initial predicate",
+        "vars": {
+          "f": "(P1 :> [c |-> 0, d |-> <<0, 0>>] @@ P2 :> [c |-> 0, d |-> <<0, 0>>])",
+          "s": "<<>>",
+          "v": "[a |-> 0, b |-> FALSE]"
+        }
+      },
+      {
+        "action": "Push(0)",
+        "vars": {
+          "f": "(P1 :> [c |-> 0, d |-> <<0, 0>>] @@ P2 :> [c |-> 0, d |-> <<0, 0>>])",
+          "s": "<<0>>",
+          "v": "[a |-> 0, b |-> TRUE]"
+        }
+      },
+      {
+        "action": "Push(0)",
+        "vars": {
+          "f": "(P1 :> [c |-> 0, d |-> <<0, 0>>] @@ P2 :> [c |-> 0, d |-> <<0, 0>>])",
+          "s": "<<0, 0>>",
+          "v": "[a |-> 0, b |-> FALSE]"
+        }
+      }
+    ]
+  },
   "packed/Live": {
     "exit": 0,
     "stats": {
@@ -541,6 +655,44 @@
     "violations": {
       "Bad": 6
     }
+  },
+  "sparse/Constraint": {
+    "exit": 0,
+    "stats": {
+      "distinct": 420,
+      "generated": 3193,
+      "depth": 11
+    }
+  },
+  "sparse/ConstraintViol": {
+    "exit": 12,
+    "violation": "BeyondBound",
+    "trace": [
+      {
+        "action": "Initial predicate",
+        "vars": {
+          "f": "(P1 :> [c |-> 0, d |-> <<0, 0>>] @@ P2 :> [c |-> 0, d |-> <<0, 0>>])",
+          "s": "<<>>",
+          "v": "{}"
+        }
+      },
+      {
+        "action": "Push(0)",
+        "vars": {
+          "f": "(P1 :> [c |-> 0, d |-> <<0, 0>>] @@ P2 :> [c |-> 0, d |-> <<0, 0>>])",
+          "s": "<<0>>",
+          "v": "{[from |-> 1, tag |-> \"t\"]}"
+        }
+      },
+      {
+        "action": "Push(0)",
+        "vars": {
+          "f": "(P1 :> [c |-> 0, d |-> <<0, 0>>] @@ P2 :> [c |-> 0, d |-> <<0, 0>>])",
+          "s": "<<0, 0>>",
+          "v": "{[from |-> 1, tag |-> \"t\"], [from |-> 2, tag |-> \"t\"]}"
+        }
+      }
+    ]
   },
   "sparse/Live": {
     "exit": 0,

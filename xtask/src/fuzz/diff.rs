@@ -165,6 +165,11 @@ pub enum CheckResult {
         why: &'static str,
         detail: String,
     },
+    /// Skipped before running, with the reason why
+    Skipped {
+        why: &'static str,
+        detail: String,
+    },
 }
 
 /// A documented difference from TLC that explains a disagreement
@@ -783,14 +788,27 @@ impl SpecResult {
         match self.checks.get(&Check::Bfs) {
             Some(CheckResult::Agree) => "agree".into(),
             Some(CheckResult::Unanswered { why, .. }) => (*why).into(),
-            _ => self
-                .checks
-                .values()
-                .find_map(|c| match c {
-                    CheckResult::Unanswered { why, .. } => Some((*why).to_string()),
+            _ => {
+                if let Some(why) = self.checks.values().find_map(|c| match c {
+                    CheckResult::Unanswered { why, .. } => Some(*why),
                     _ => None,
-                })
-                .unwrap_or_else(|| "agree".into()),
+                }) {
+                    why.into()
+                } else if self
+                    .checks
+                    .values()
+                    .any(|c| matches!(c, CheckResult::Agree))
+                {
+                    "agree".into()
+                } else if let Some(why) = self.checks.values().find_map(|c| match c {
+                    CheckResult::Skipped { why, .. } => Some(*why),
+                    _ => None,
+                }) {
+                    format!("skipped/{why}")
+                } else {
+                    "no_checks".into()
+                }
+            }
         }
     }
 }
@@ -942,11 +960,18 @@ pub fn run_spec(c: &Campaign, index: u64) -> Result<SpecResult> {
     let runs;
     {
         let mut session = Session::for_spec(oracles, &dir, dfid);
-        for &c in checks
-            .iter()
-            .filter(|c| !template.random_tlc_order().contains(c))
-        {
-            results.insert(c, session.check(c)?);
+        for &c in checks {
+            if let Some(skip) = template.skip_reason(c) {
+                results.insert(
+                    c,
+                    CheckResult::Skipped {
+                        why: skip.why,
+                        detail: skip.detail.into(),
+                    },
+                );
+            } else {
+                results.insert(c, session.check(c)?);
+            }
         }
         runs = session.runs();
     }
@@ -1134,6 +1159,29 @@ fn shrink_case(
 /// Runs a campaign
 pub fn diff(root: &Path, a: &DiffArgs) -> Result<bool> {
     let started = Instant::now();
+    let checks = if a.checks.is_empty() {
+        Check::all()
+    } else {
+        a.checks.clone()
+    };
+    let runnable = checks
+        .iter()
+        .filter(|&&c| a.template.skip_reason(c).is_none())
+        .count();
+    if runnable == 0 {
+        let detail: Vec<String> = checks
+            .iter()
+            .map(|&c| match a.template.skip_reason(c) {
+                Some(s) => format!("{} ({})", c.label(), s.why),
+                None => c.label().to_string(),
+            })
+            .collect();
+        bail!(
+            "no runnable checks for template {}: all selected checks are skipped ({})",
+            a.template.label(),
+            detail.join(", ")
+        );
+    }
     let seed = a.seed.unwrap_or_else(|| {
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -1154,11 +1202,6 @@ pub fn diff(root: &Path, a: &DiffArgs) -> Result<bool> {
         cache,
         a.timeout,
     )?;
-    let checks = if a.checks.is_empty() {
-        Check::all()
-    } else {
-        a.checks.clone()
-    };
     let indexes: Vec<u64> = if a.only.is_empty() {
         (a.first..a.first + a.count).collect()
     } else {
@@ -1232,10 +1275,11 @@ pub fn diff(root: &Path, a: &DiffArgs) -> Result<bool> {
             .iter()
             .map(|(c, res)| {
                 let s = match res {
-                    CheckResult::Agree => "agree",
-                    CheckResult::Mismatch { .. } => "mismatch",
-                    CheckResult::Deviation { kind, .. } => kind.label(),
-                    CheckResult::Unanswered { why, .. } => why,
+                    CheckResult::Agree => "agree".to_string(),
+                    CheckResult::Mismatch { .. } => "mismatch".to_string(),
+                    CheckResult::Deviation { kind, .. } => kind.label().to_string(),
+                    CheckResult::Unanswered { why, .. } => (*why).to_string(),
+                    CheckResult::Skipped { why, .. } => format!("skipped/{why}"),
                 };
                 format!("{}={s}", c.label())
             })
@@ -1300,6 +1344,7 @@ fn summarize(
                     }
                     format!("unanswered/{why}")
                 }
+                CheckResult::Skipped { why, .. } => format!("skipped/{why}"),
             };
             *per_check
                 .entry(c.label())
@@ -1643,5 +1688,61 @@ mod tests {
         checks.insert(Check::Dfid, CheckResult::Mismatch { mismatches: vec![] });
         let r = SpecResult { checks, ..r };
         assert_eq!(r.class(), "mismatch");
+    }
+
+    #[test]
+    fn empty_or_all_skipped_spec_never_classifies_as_agree() {
+        let empty = SpecResult {
+            index: 0,
+            spec_seed: 0,
+            features: vec![],
+            checks: BTreeMap::new(),
+            reproducers: vec![],
+        };
+        assert_eq!(empty.class(), "no_checks");
+        assert_ne!(empty.class(), "agree");
+
+        let mut skipped = BTreeMap::new();
+        skipped.insert(
+            Check::Dfid,
+            CheckResult::Skipped {
+                why: "random_tlc_order",
+                detail: "skipped".into(),
+            },
+        );
+        let all_skipped = SpecResult {
+            checks: skipped,
+            ..empty
+        };
+        assert_eq!(all_skipped.class(), "skipped/random_tlc_order");
+        assert_ne!(all_skipped.class(), "agree");
+    }
+
+    #[test]
+    fn symmetry_with_dfid_only_is_refused() {
+        let args = DiffArgs {
+            template: Template::Symmetry,
+            count: 3,
+            first: 0,
+            only: vec![],
+            seed: Some(7),
+            checks: vec![Check::Dfid],
+            jobs: 1,
+            out: PathBuf::from("unused-out"),
+            warpspec: None,
+            tla2tools: None,
+            java: PathBuf::from("java"),
+            cache_dir: None,
+            timeout: 120,
+            minimize_budget: 0,
+            minimize_timeout: 30,
+            keep_work: false,
+        };
+        let err = diff(Path::new("."), &args)
+            .expect_err("symmetry with --checks dfid must not succeed or report agree");
+        let msg = err.to_string();
+        assert!(msg.contains("no runnable checks"), "{msg}");
+        assert!(msg.contains("dfid"), "{msg}");
+        assert!(msg.contains("random_tlc_order"), "{msg}");
     }
 }

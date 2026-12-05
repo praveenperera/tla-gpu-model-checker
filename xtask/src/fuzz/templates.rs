@@ -38,6 +38,13 @@ pub enum Template {
     Multiplicity,
 }
 
+/// Why a template skips a check before running it
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SkipReason {
+    pub why: &'static str,
+    pub detail: &'static str,
+}
+
 impl Template {
     /// The adversarial families, without the random generator
     pub const ADVERSARIAL: [Template; 4] = [
@@ -69,6 +76,18 @@ impl Template {
             | Template::Override
             | Template::HostileText
             | Template::Multiplicity => &[],
+        }
+    }
+
+    /// Why this template skips `check` before running it, if it does
+    pub fn skip_reason(self, check: Check) -> Option<SkipReason> {
+        if self.random_tlc_order().contains(&check) {
+            Some(SkipReason {
+                why: "random_tlc_order",
+                detail: "TLC's -dfid explores successors in a random order, so SYMMETRY orbit representatives vary between runs",
+            })
+        } else {
+            None
         }
     }
 
