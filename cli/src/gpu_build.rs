@@ -46,11 +46,15 @@ pub fn tree(plan: &BuildPlan, tc: &GpuToolchain, model: &Path) -> Result<Tree, B
     }
     let ptx_tmp = plan.model_dir.join("ptx-out");
     if let Ok(meta) = std::fs::symlink_metadata(&ptx_tmp) {
-        let only_ptx = meta.is_dir()
-            && std::fs::read_dir(&ptx_tmp).is_ok_and(|rd| {
-                rd.filter_map(Result::ok).all(|e| {
-                    e.file_type().is_ok_and(|ft| ft.is_file())
-                        && e.file_name().to_str().is_some_and(|n| n.ends_with(".ptx"))
+        let only_ptx = !meta.is_symlink()
+            && meta.is_dir()
+            && std::fs::read_dir(&ptx_tmp).is_ok_and(|mut rd| {
+                rd.all(|r| {
+                    r.is_ok_and(|e| {
+                        e.file_type()
+                            .is_ok_and(|ft| !ft.is_symlink() && ft.is_file())
+                            && e.file_name().to_str().is_some_and(|n| n.ends_with(".ptx"))
+                    })
                 })
             });
         if !only_ptx {

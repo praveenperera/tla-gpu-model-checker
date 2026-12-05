@@ -186,7 +186,11 @@ impl CodeCache {
                 Some(a)
             }
             Err(_) => {
-                let _ = self.dir.remove_regular(&name);
+                // only remove a corrupted/oversized file that carries the `.wscode` magic;
+                // never delete a foreign file planted in `code/`
+                if bytes.starts_with(warpspec_cranelift::wscode::MAGIC) {
+                    let _ = self.dir.remove_regular(&name);
+                }
                 None
             }
         }
@@ -215,6 +219,23 @@ impl CodeCache {
             .open_or_create_lock(LOCK)
             .and_then(|f| f.lock().map(|()| f))
             .map_err(|e| format!("lock {}: {e}", lock_path.display()))?;
+        // never overwrite a foreign file that already occupies `name` without `.wscode` magic
+        if let Ok(existing) = self.dir.open_regular(&name) {
+            let magic = warpspec_cranelift::wscode::MAGIC;
+            let mut head = Vec::with_capacity(magic.len());
+            let is_wscode = std::io::Read::read_to_end(
+                &mut std::io::Read::take(existing, magic.len() as u64),
+                &mut head,
+            )
+            .is_ok()
+                && head == magic;
+            if !is_wscode {
+                return Err(format!(
+                    "refusing to overwrite foreign file {}",
+                    path.display()
+                ));
+            }
+        }
         self.dir
             .write_atomic(&name, &bytes)
             .map_err(|e| format!("write {}: {e}", path.display()))?;
@@ -249,15 +270,21 @@ impl CodeCache {
             let Ok(ft) = e.file_type() else {
                 continue;
             };
-            if FileKind::of(ft) != FileKind::File {
+            let kind = FileKind::of(ft);
+            if kind != FileKind::File {
                 continue;
             }
             let name = e.file_name().to_string_lossy().into_owned();
+            let path = e.path();
+            // share the unified cache's ownership predicate so foreign files (missing `.wscode`
+            // magic) are never counted or deleted as stale or LRU
+            if cache::child_area(cache::CODE, &name, kind, &path) != cache::Area::Code {
+                continue;
+            }
             let Some(parsed) = parse_name(&name) else {
-                // not a file this cache writes
                 continue;
             };
-            let Ok(meta) = std::fs::symlink_metadata(e.path()) else {
+            let Ok(meta) = std::fs::symlink_metadata(&path) else {
                 continue;
             };
             let modified = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);

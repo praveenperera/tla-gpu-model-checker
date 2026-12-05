@@ -2434,3 +2434,222 @@ fn a_module_planted_in_a_ready_bundled_tree_is_never_loaded() {
     let again = json(&run_ok(&mut check_cmd(&tla, &cache)));
     assert_eq!(counts(&again).0, 3, "{again}");
 }
+
+/// Regression for PR #149 r8 P0 (`claim`): a pre-existing unstamped `v1/models/<hex>/`
+/// directory holding a user's `model.rs` must never be adopted or stamped with
+/// `.warpspec-model` by `warpspec check`, so neither `check` nor `cache clean --models` can
+/// mutate or delete the user's file
+#[test]
+fn unstamped_model_dir_is_refused_and_user_source_preserved() {
+    let t = tempfile::tempdir().unwrap();
+    let cache = t.path().join("cache");
+    let tla = spec(t.path(), "ClaimGuard", 4);
+
+    let first = json(&run_ok(&mut check_cmd(&tla, &cache)));
+    assert_eq!(counts(&first).0, 4, "{first}");
+    let model = PathBuf::from(first["cache"]["dir"].as_str().unwrap());
+
+    cache_json(&cache, &["cache", "clean", "--models"]);
+    assert!(!model.exists());
+
+    std::fs::create_dir_all(&model).unwrap();
+    let foreign = model.join("model.rs");
+    std::fs::write(&foreign, "// My own Rust source file\n").unwrap();
+
+    let before = cache_json(&cache, &["cache", "status"]);
+    assert!(
+        !before["areas"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|a| a["name"] == "models"),
+        "{before}"
+    );
+
+    let second = check_cmd(&tla, &cache).output().unwrap();
+    assert_eq!(
+        second.status.code(),
+        Some(1),
+        "check must refuse an unstamped model directory: {}",
+        stdout(&second)
+    );
+    assert!(
+        !model.join(".warpspec-model").exists(),
+        "check stamped .warpspec-model into a pre-existing unstamped directory"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&foreign).unwrap(),
+        "// My own Rust source file\n"
+    );
+
+    let after = cache_json(&cache, &["cache", "status"]);
+    assert_eq!(after["models"], 0, "{after}");
+    assert!(
+        after["areas"].as_array().unwrap().iter().any(|a| {
+            a["name"] == "other" && a["dirs"].as_array().unwrap().iter().any(|d| d == "models")
+        }),
+        "{after}"
+    );
+    assert!(
+        !after["areas"].as_array().unwrap().iter().any(|a| {
+            a["name"] == "models" && a["dirs"].as_array().unwrap().iter().any(|d| d == "models")
+        }),
+        "{after}"
+    );
+
+    let clean = cache_json(&cache, &["cache", "clean", "--models"]);
+    assert!(!lists_removed(&clean, &model), "{clean}");
+    assert_eq!(
+        std::fs::read_to_string(&foreign).unwrap(),
+        "// My own Rust source file\n"
+    );
+}
+
+/// Regression for PR #149 r8 P0 (`spill-link`): a symlink at `v1/spill` pointing outside the
+/// cache must never be followed by `warpspec check` or orphan spill cleanup, and an exterior
+/// `warpspec-spill-<pid>-*` folder holding user data must stay untouched
+#[cfg(unix)]
+#[test]
+fn symlinked_v1_spill_never_deletes_external_folder_with_user_data() {
+    use std::os::unix::fs::symlink;
+
+    let t = tempfile::tempdir().unwrap();
+    let cache = t.path().join("cache");
+    let outside = t.path().join("other-project");
+    std::fs::create_dir_all(&outside).unwrap();
+    let v1 = layout(&cache);
+    std::fs::create_dir_all(&v1).unwrap();
+    symlink(&outside, v1.join("spill")).unwrap();
+
+    let tla = spec(t.path(), "SpillLink", 5);
+    // create `outside/warpspec-spill-<pid>-123/notes.txt` with the exact PID that `exec` hands
+    // to `warpspec check`, matching the repro
+    let script = r#"d="$1/warpspec-spill-$$-123"; mkdir "$d"; printf keep > "$d/notes.txt"; shift; exec "$@""#;
+    let mut cmd = Command::new("bash");
+    cmd.args(["-ec", script, "repro"])
+        .arg(&outside)
+        .arg(env!("CARGO_BIN_EXE_warpspec"))
+        .args([
+            "check",
+            "--cpu",
+            "--cpu-backend",
+            "jit",
+            "--threads",
+            "1",
+            "--json",
+            "--quiet",
+            "--cache-dir",
+        ])
+        .arg(&cache)
+        .arg(&tla)
+        .env("WARPSPEC_GEN", generator())
+        .env("WARPSPEC_NO_GPU", "1")
+        .env_remove("WARPSPEC_CACHE_DIR")
+        .env_remove("WARPSPEC_CACHE_MAX")
+        .env_remove("WARPSPEC_CODE_CACHE_MAX")
+        .env_remove("WARPSPEC_ISOLATE_RUNNER")
+        .env_remove("WARPSPEC_CPU_BACKEND");
+
+    let out = json(&run_ok(&mut cmd));
+    assert_eq!(counts(&out).0, 5, "{out}");
+    assert!(v1.join("spill").is_symlink());
+    let kept: Vec<_> = std::fs::read_dir(&outside)
+        .unwrap()
+        .flatten()
+        .map(|e| e.path().join("notes.txt"))
+        .filter(|p| p.is_file())
+        .collect();
+    assert_eq!(kept.len(), 1, "external notes.txt was deleted: {kept:?}");
+    assert_eq!(std::fs::read_to_string(&kept[0]).unwrap(), "keep");
+}
+
+/// Regression for PR #149 r8 P1 (`bundled-edit`): editing a bundled module in place under
+/// `v1/bundled/<hash>/gen/modules/` must cause `warpspec check` to refuse the tampered tree and
+/// preserve the user's edited file untouched (and `cache clean` must keep it as `other`)
+#[test]
+fn edited_bundled_module_is_refused_and_preserved_untouched() {
+    let t = tempfile::tempdir().unwrap();
+    let cache = t.path().join("cache");
+    let v1 = layout(&cache);
+    let tla = spec(t.path(), "BundledEdit", 4);
+
+    let first = json(&run_ok(&mut check_cmd(&tla, &cache)));
+    assert_eq!(counts(&first).0, 4, "{first}");
+
+    let bags = only_file(&v1.join("bundled")).join("gen/modules/Bags.tla");
+    let original = std::fs::read_to_string(&bags).unwrap();
+    let edited = format!("{original}\\* My own appended comment\n");
+    std::fs::write(&bags, &edited).unwrap();
+
+    let second = check_cmd(&tla, &cache).output().unwrap();
+    assert_eq!(
+        second.status.code(),
+        Some(1),
+        "check must refuse an edited bundled module: {}",
+        stdout(&second)
+    );
+    assert_eq!(
+        std::fs::read_to_string(&bags).unwrap(),
+        edited,
+        "check overwrote the user's edited Bags.tla"
+    );
+
+    let clean = cache_json(&cache, &["cache", "clean", "--all"]);
+    assert_eq!(
+        std::fs::read_to_string(&bags).unwrap(),
+        edited,
+        "cache clean --all deleted an edited bundled module: {clean}"
+    );
+}
+
+/// Regression for PR #149 r8 P2 (`warm-mtime`): a warm input + code hit must not replace
+/// `v1/models/<hex>/source.txt` or advance its mtime within the 1-hour touch throttle, while a
+/// stale (>1h) `source.txt` is refreshed in place without changing its inode
+#[test]
+fn warm_hit_keeps_source_txt_inode_and_respects_hourly_touch_throttle() {
+    let t = tempfile::tempdir().unwrap();
+    let cache = t.path().join("cache");
+    let tla = spec(t.path(), "WarmMtime", 4);
+
+    let first = json(&run_ok(&mut check_cmd(&tla, &cache)));
+    assert_eq!(counts(&first).0, 4, "{first}");
+    let source = PathBuf::from(first["cache"]["dir"].as_str().unwrap()).join("source.txt");
+    let before_meta = std::fs::metadata(&source).unwrap();
+    let before_mtime = before_meta.modified().unwrap();
+    #[cfg(unix)]
+    let before_ino = std::os::unix::fs::MetadataExt::ino(&before_meta);
+
+    let second = json(&run_ok(&mut check_cmd(&tla, &cache)));
+    assert_eq!(second["cache"]["hit"], true, "{second}");
+    assert_eq!(second["cache"]["inputs_hit"], true, "{second}");
+    let after_meta = std::fs::metadata(&source).unwrap();
+    assert_eq!(
+        after_meta.modified().unwrap(),
+        before_mtime,
+        "warm hit advanced source.txt mtime within one hour"
+    );
+    #[cfg(unix)]
+    assert_eq!(
+        std::os::unix::fs::MetadataExt::ino(&after_meta),
+        before_ino,
+        "warm hit replaced source.txt inode"
+    );
+
+    // once older than 1 hour, a warm hit refreshes mtime in place (same inode)
+    set_age(&source, 2 * HOUR);
+    let stale_mtime = mtime(&source);
+    let third = json(&run_ok(&mut check_cmd(&tla, &cache)));
+    assert_eq!(third["cache"]["hit"], true, "{third}");
+    assert_eq!(third["cache"]["inputs_hit"], true, "{third}");
+    let refreshed_meta = std::fs::metadata(&source).unwrap();
+    assert!(
+        refreshed_meta.modified().unwrap() > stale_mtime,
+        "warm hit did not refresh stale source.txt mtime"
+    );
+    #[cfg(unix)]
+    assert_eq!(
+        std::os::unix::fs::MetadataExt::ino(&refreshed_meta),
+        before_ino,
+        "stale warm hit replaced source.txt inode instead of touching in place"
+    );
+}

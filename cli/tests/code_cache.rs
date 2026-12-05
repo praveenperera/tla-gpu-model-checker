@@ -435,3 +435,56 @@ fn symlinked_code_dir_never_reads_touches_writes_or_removes_external_files() {
     assert!(ext_file.is_file());
     assert_eq!(modified(&ext_file), before);
 }
+
+/// Regression for PR #149 r8 P0 (`code-budget`): a foreign file named `<16hex>-<40hex>.wscode`
+/// whose content lacks the `.wscode` magic is classified as `other` and must never be removed by
+/// `WARPSPEC_CODE_CACHE_MAX` tidying (neither as stale nor under a tight code budget)
+#[test]
+fn code_budget_keeps_foreign_wscode_named_file_missing_magic() {
+    let t = tempfile::tempdir().unwrap();
+    let cache = t.path().join("cache");
+    let first = spec(t.path(), "CodeBudgetFirst", 5);
+    let second = spec(t.path(), "CodeBudgetSecond", 7);
+
+    check(&first, &cache, None);
+    let current = only(&cache);
+    let foreign_name = format!("{}-{}.wscode", "a".repeat(16), "b".repeat(40));
+    assert_eq!(foreign_name.len(), current.len());
+    let foreign = cache.join("v1").join("code").join(&foreign_name);
+    std::fs::write(&foreign, "My own notes\n").unwrap();
+    aged(&foreign, 30 * DAY);
+
+    let status_out = Command::new(env!("CARGO_BIN_EXE_warpspec"))
+        .args(["cache", "status", "--json", "--cache-dir"])
+        .arg(&cache)
+        .output()
+        .unwrap();
+    let status = json(&status_out);
+    assert!(
+        status["areas"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|a| a["name"] == "other" && a["entries"].as_u64().unwrap_or(0) >= 1),
+        "{status}"
+    );
+
+    // generous code cap with unlimited total cap: tidy_code must not remove foreign file as stale
+    let res = tidy_only(&second, &cache, "128M");
+    assert_eq!(counts(&res).0, 7, "{res}");
+    assert_eq!(
+        std::fs::read_to_string(&foreign).ok().as_deref(),
+        Some("My own notes\n"),
+        "WARPSPEC_CODE_CACHE_MAX removed foreign file without .wscode magic"
+    );
+
+    // even a tiny budget must keep the foreign file untouched
+    let third = spec(t.path(), "CodeBudgetThird", 3);
+    let res2 = tidy_only(&third, &cache, "1");
+    assert_eq!(counts(&res2).0, 3, "{res2}");
+    assert_eq!(
+        std::fs::read_to_string(&foreign).ok().as_deref(),
+        Some("My own notes\n"),
+        "tight WARPSPEC_CODE_CACHE_MAX removed foreign file without .wscode magic"
+    );
+}

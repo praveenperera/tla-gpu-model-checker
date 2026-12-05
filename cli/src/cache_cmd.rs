@@ -14,9 +14,9 @@
 //! is held, as releases 0.2 and earlier read warm trees under no lock at all.
 //!
 //! An entry's size is the apparent size of every file under it, without following symlinks,
-//! and its time is the newest modification time of a file under it. A check rewrites
-//! `source.txt` in the model directory it uses, so a model entry's time is when a check last
-//! used it
+//! and its time is the newest modification time of a file under it. A check writes `source.txt`
+//! in the model directory it uses and refreshes its time once an hour on warm hits, so a model
+//! entry's time reflects when a check last used it without churning inodes on warm hits
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;

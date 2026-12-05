@@ -439,6 +439,34 @@ impl Cache {
         self.root.join(SPILL)
     }
 
+    /// Where a search may spill states under the layout, or `None` when `v1/` or `v1/spill` is a
+    /// symlink or non-directory (foreign, never followed)
+    pub fn verified_spill_dir(&self) -> Option<PathBuf> {
+        let check = if self.root != self.base {
+            warpspec_cachefile::verify_real_dir_under(
+                &self.base,
+                &Path::new(LAYOUT_DIR).join(SPILL),
+            )
+        } else {
+            warpspec_cachefile::verify_real_dir_under(&self.root, Path::new(SPILL))
+        };
+        match check {
+            Ok(()) => Some(self.spill_dir()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                // `spill/` is absent, which is fine as long as the layout itself is still a real
+                // directory (not replaced by a symlink)
+                if self.root != self.base
+                    && warpspec_cachefile::verify_real_dir_under(&self.base, Path::new(LAYOUT_DIR))
+                        .is_err()
+                {
+                    return None;
+                }
+                Some(self.spill_dir())
+            }
+            Err(_) => None,
+        }
+    }
+
     /// cuda-oxide's cargo target directory for `arch`
     pub fn oxide_target_dir(&self, arch: &str) -> PathBuf {
         self.root.join(OXIDE_TARGETS).join(arch)
@@ -613,30 +641,120 @@ impl Cache {
     /// A fresh directory under `tmp/` for one invocation's scratch files, stamped with
     /// [`SCRATCH_MARKER`] so `cache clean` can tell it from a directory a user made there, and
     /// removed when the returned guard drops. Something that renames scratch work into place
-    /// renames a subdirectory of it, never the stamped directory itself
+    /// renames a subdirectory of it, never the stamped directory itself. Always creates a brand
+    /// new directory and never adopts an existing one
     pub fn scratch(&self, tag: &str) -> Result<Scratch> {
         static SEQ: AtomicU64 = AtomicU64::new(0);
-        let nanos = SystemTime::now()
-            .duration_since(SystemTime::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0);
-        let name = format!(
-            "{tag}-{}-{nanos}-{}",
-            std::process::id(),
-            SEQ.fetch_add(1, Ordering::Relaxed)
-        );
-        let rel = Path::new(TMP).join(&name);
-        let dir = self.root.join(&rel);
-        warpspec_cachefile::ensure_real_dir_under(&self.root, &rel)
-            .wrap_err_with(|| format!("create {}", dir.display()))?;
-        let scratch = Scratch(dir);
-        warpspec_cachefile::write_atomic_under(
-            &self.root,
-            &rel.join(SCRATCH_MARKER),
-            scratch_marker_text(&name).as_bytes(),
-        )
-        .wrap_err_with(|| format!("stamp {}", scratch.path().display()))?;
-        Ok(scratch)
+        for _ in 0..64 {
+            let nanos = SystemTime::now()
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            let name = format!(
+                "{tag}-{}-{nanos}-{}",
+                std::process::id(),
+                SEQ.fetch_add(1, Ordering::Relaxed)
+            );
+            let rel = Path::new(TMP).join(&name);
+            let dir = self.root.join(&rel);
+            let created = warpspec_cachefile::create_real_dir_under(&self.root, &rel)
+                .wrap_err_with(|| format!("create {}", dir.display()))?;
+            if !created {
+                continue;
+            }
+            let scratch = Scratch(dir);
+            warpspec_cachefile::write_atomic_under(
+                &self.root,
+                &rel.join(SCRATCH_MARKER),
+                scratch_marker_text(&name).as_bytes(),
+            )
+            .wrap_err_with(|| format!("stamp {}", scratch.path().display()))?;
+            return Ok(scratch);
+        }
+        Err(eyre!(
+            "create scratch directory under {}: too many collisions",
+            self.root.join(TMP).display()
+        ))
+    }
+
+    /// Ensures the model directory `dir` (`models/<key>/`, anchored under this cache's layout)
+    /// exists as a warpspec-owned directory carrying [`MODEL_MARKER`] for `key`.
+    ///
+    /// Never adopts or writes [`MODEL_MARKER`] into a pre-existing directory that lacks it, and
+    /// refuses any symlink or non-directory at `models/` or `models/<key>`. A missing directory
+    /// is staged under `tmp/` with its stamp already written and renamed into place atomically,
+    /// so an unstamped `models/<key>/` never appears on disk
+    pub fn prepare_model_dir(&self, dir: &CacheDir) -> std::io::Result<()> {
+        let key = dir
+            .rel()
+            .file_name()
+            .and_then(|k| k.to_str())
+            .filter(|k| is_model_key(k))
+            .ok_or_else(|| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!("{} is not a model directory", dir.path().display()),
+                )
+            })?;
+        if dir.cache_root() != self.root || dir.rel() != Path::new(MODELS).join(key) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("{} is not under this cache's models/", dir.path().display()),
+            ));
+        }
+        let text = model_marker_text(key);
+        if has_marker_in(dir, MODEL_MARKER, &text) {
+            return Ok(());
+        }
+        warpspec_cachefile::ensure_real_dir_under(&self.root, Path::new(MODELS))?;
+        let target = dir.path();
+        match std::fs::symlink_metadata(&target) {
+            Ok(meta) if !meta.is_dir() => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!(
+                        "refusing to use foreign model path {}: not a real directory",
+                        target.display()
+                    ),
+                ));
+            }
+            Ok(_) => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::AlreadyExists,
+                    format!(
+                        "refusing to use foreign model directory {}: missing warpspec model marker ({MODEL_MARKER})",
+                        target.display()
+                    ),
+                ));
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+        let stage = self
+            .scratch("model")
+            .map_err(|e| std::io::Error::other(format!("{e:#}")))?;
+        let tree = stage.path().join("tree");
+        std::fs::create_dir(&tree)?;
+        std::fs::write(tree.join(MODEL_MARKER), text.as_bytes())?;
+        warpspec_cachefile::verify_real_dir_under(&self.root, Path::new(MODELS))?;
+        match std::fs::rename(&tree, &target) {
+            Ok(()) => Ok(()),
+            Err(err) => {
+                if has_marker_in(dir, MODEL_MARKER, &text) {
+                    Ok(())
+                } else if std::fs::symlink_metadata(&target).is_ok() {
+                    Err(std::io::Error::new(
+                        std::io::ErrorKind::AlreadyExists,
+                        format!(
+                            "refusing to use foreign model directory {}: missing warpspec model marker ({MODEL_MARKER})",
+                            target.display()
+                        ),
+                    ))
+                } else {
+                    Err(err)
+                }
+            }
+        }
     }
 
     /// Holds the lock for runtime `hash` until dropped, serializing writes and stale-tree
@@ -722,27 +840,10 @@ pub fn scratch_marker_text(name: &str) -> String {
     format!("warpspec-scratch\n{name}\n")
 }
 
-/// Stamps the model directory `dir` (`models/<key>/`, anchored under the layout) as
-/// warpspec's, creating it, before a model, runner, lowering or archive is written into it.
-/// The stamp names the key, so a directory copied under another name is not warpspec's
-pub fn stamp_model_dir(dir: &CacheDir) -> std::io::Result<()> {
-    let key = dir
-        .rel()
-        .file_name()
-        .and_then(|k| k.to_str())
-        .filter(|k| is_model_key(k))
-        .ok_or_else(|| {
-            std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                format!("{} is not a model directory", dir.path().display()),
-            )
-        })?;
-    dir.ensure_dir()?;
-    let text = model_marker_text(key);
-    if has_marker(&dir.path(), MODEL_MARKER, &text) {
-        return Ok(());
-    }
-    dir.write_atomic(MODEL_MARKER, text.as_bytes())
+/// Whether the root-anchored model directory `dir` (`models/<key>/`) carries warpspec's
+/// [`MODEL_MARKER`] for `key`
+pub fn has_model_marker(dir: &CacheDir, key: &str) -> bool {
+    is_model_key(key) && has_marker_in(dir, MODEL_MARKER, &model_marker_text(key))
 }
 
 pub const MODELS: &str = "models";
@@ -1110,6 +1211,22 @@ fn has_marker(dir: &Path, file: &str, text: &str) -> bool {
     }
     let mut read = String::new();
     file.read_to_string(&mut read).is_ok() && read == text
+}
+
+/// Reads the ownership stamp `file` inside `dir` (traversing from `dir.cache_root()` without
+/// following symlinks) and checks that it is exactly `text`
+fn has_marker_in(dir: &CacheDir, file: &str, text: &str) -> bool {
+    let Ok(mut f) = dir.open_regular(file) else {
+        return false;
+    };
+    let Ok(meta) = f.metadata() else {
+        return false;
+    };
+    if meta.len() > 128 {
+        return false;
+    }
+    let mut read = String::new();
+    f.read_to_string(&mut read).is_ok() && read == text
 }
 
 /// Whether `target_dir` is provably a cargo target directory for warpspec's `tla-gpu-host`
@@ -1538,14 +1655,23 @@ fn only_rs_files(dir: &Path) -> bool {
     })
 }
 
-/// Whether `dir` is `gen/` holding only `modules/` with warpspec's known bundled `.tla` modules
-fn is_bundled_gen_dir(dir: &Path, require_module: bool) -> bool {
+/// Whether `dir` is `gen/` holding only `modules/` with warpspec's known bundled `.tla` modules;
+/// when `match_embedded` is true, every module's bytes must also match this binary's embedded copy
+fn is_bundled_gen_dir(dir: &Path, require_module: bool, match_embedded: bool) -> bool {
     let mut has_module = false;
     let ok = each_child(dir, |kind, name, path| {
         kind == FileKind::Dir
             && name == "modules"
-            && each_child(path, |kind, name, _| {
-                if kind == FileKind::File && crate::runtime::is_bundled_module(name) {
+            && each_child(path, |kind, name, file_path| {
+                if kind == FileKind::File
+                    && let Some(expected) = crate::runtime::bundled_module_contents(name)
+                {
+                    if match_embedded
+                        && !read_small(file_path, expected.len() as u64)
+                            .is_some_and(|b| b == expected.as_bytes())
+                    {
+                        return false;
+                    }
                     has_module = true;
                     true
                 } else {
@@ -1579,23 +1705,25 @@ fn is_runtime_tree(hash: &str, dir: &Path) -> bool {
             _ => false,
         }),
         (FileKind::Dir, "model") => only_rs_files(path),
-        (FileKind::Dir, "gen") => is_bundled_gen_dir(path, false),
+        (FileKind::Dir, "gen") => is_bundled_gen_dir(path, false, false),
         _ => false,
     });
     owned && has_host_manifest
 }
 
-/// Whether `dir` is provably a `bundled/<hash>/` module tree warpspec wrote
+/// Whether `dir` is provably a `bundled/<hash>/` module tree warpspec wrote; for the active
+/// runtime hash, edited bundled modules are treated as foreign (`Area::Other`)
 fn is_bundled_tree(hash: &str, dir: &Path) -> bool {
     if !has_complete_marker(dir, hash) {
         return false;
     }
+    let match_embedded = hash == crate::runtime::hash();
     let mut has_gen = false;
     let owned = each_child(dir, |kind, name, path| match (kind, name) {
         (FileKind::File, ".complete") => true,
         (FileKind::Dir, "gen") => {
             has_gen = true;
-            is_bundled_gen_dir(path, true)
+            is_bundled_gen_dir(path, true, match_embedded)
         }
         _ => false,
     });
@@ -1725,7 +1853,7 @@ pub(crate) fn is_gpu_src_tree(dir: &Path) -> bool {
             }),
             _ => false,
         }),
-        (FileKind::Dir, "gen") => is_bundled_gen_dir(path, false),
+        (FileKind::Dir, "gen") => is_bundled_gen_dir(path, false, false),
         _ => false,
     })
 }
@@ -1769,16 +1897,19 @@ fn scratch_tree_ok(dir: &Path, parent_name: Option<&str>, grandparent_name: Opti
     })
 }
 
+/// Whether `name` is a spill file a search writes (`<n>.bin` or `live-<n>.bin`)
+pub(crate) fn is_spill_file(name: &str) -> bool {
+    name.strip_suffix(".bin")
+        .map(|n| n.strip_prefix("live-").unwrap_or(n))
+        .is_some_and(is_digits)
+}
+
 /// Whether `dir` is a spill directory a search left: every spill tier unlinks each file it
 /// creates at once, so one holds nothing but files a killed search created and had not yet
 /// unlinked, named `<n>.bin` (the model and Metal tiers) or `live-<n>.bin` (liveness)
-fn is_spill_tree(dir: &Path) -> bool {
+pub(crate) fn is_spill_tree(dir: &Path) -> bool {
     each_child(dir, |kind, name, _| {
-        kind == FileKind::File
-            && name
-                .strip_suffix(".bin")
-                .map(|n| n.strip_prefix("live-").unwrap_or(n))
-                .is_some_and(is_digits)
+        kind == FileKind::File && is_spill_file(name)
     })
 }
 
@@ -1951,7 +2082,7 @@ fn is_kernel_content(path: &Path, partial: bool) -> bool {
 
 /// `warpspec-spill-<pid>-<nanos>`, or `warpspec-spill-<pid>-<nanos>-<seq>` as the liveness tier
 /// names its own
-fn is_spill_dir(name: &str) -> bool {
+pub(crate) fn is_spill_dir(name: &str) -> bool {
     name.strip_prefix("warpspec-spill-")
         .is_some_and(|r| matches!(r.split('-').count(), 2 | 3) && r.split('-').all(is_digits))
 }

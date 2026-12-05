@@ -602,9 +602,10 @@ fn run_into(
             "the model writes TLC's registers with TLCSet, so the search runs on one worker, as TLC's does".to_string(),
         );
     }
-    // the cache is on a disk the user chose for builds, where /tmp may be memory
+    // the cache is on a disk the user chose for builds, where /tmp may be memory; never pass a
+    // symlinked or non-directory `v1/spill` to the runner or orphan spill cleanup
     if let Search::Bfs(b) = &mut plan.search {
-        b.auto_spill_dir = Some(cache.spill_dir());
+        b.auto_spill_dir = cache.verified_spill_dir();
         b.symmetry_liveness = report.symmetry_liveness.as_ref().map_or_default(|r| r.mode);
     }
     // a GPU simulation's failing behavior, walked again alone for its trace
@@ -970,9 +971,9 @@ pub(crate) fn prepare(
             cache.protect(&cache.oxide_target_dir(&tc.arch));
         }
         if !opts.no_cache {
-            cache.protect(&model_dir);
-            match store_model(&cache.model_cache_dir(&key), &model_src, &inputs) {
+            match store_model(&cache, &cache.model_cache_dir(&key), &model_src, &inputs) {
                 Ok(wrote) => {
+                    cache.protect(&model_dir);
                     if wrote {
                         cache.note_write();
                     }
@@ -1200,7 +1201,8 @@ fn adopt_speculative(
         let lowered = |hash: &str| {
             zero_rustc::ModelFiles::holds_in(&plan.cache.model_zero_cache_dir(&key, hash), hash)
         };
-        let usable = cache_dir.open_regular("model.rs").is_ok()
+        let usable = crate::cache::has_model_marker(&cache_dir, &key)
+            && cache_dir.open_regular("model.rs").is_ok()
             && (!zero
                 || g.generated.gpu_blockers.as_ref().is_some_and(|b| {
                     !b.is_empty() || g.generated.lowered.as_deref().is_some_and(lowered)
@@ -1310,7 +1312,8 @@ fn generate_for(
             let lowered = |hash: &str| {
                 zero_rustc::ModelFiles::holds_in(&cache.model_zero_cache_dir(&key, hash), hash)
             };
-            let usable = cache_dir.open_regular("model.rs").is_ok()
+            let usable = crate::cache::has_model_marker(&cache_dir, &key)
+                && cache_dir.open_regular("model.rs").is_ok()
                 && (!zero
                     || g.gpu_blockers.as_ref().is_some_and(|b| {
                         !b.is_empty() || g.lowered.as_deref().is_some_and(lowered)
@@ -1784,15 +1787,19 @@ fn recorded_arch(backend: &Backend, g: &Generated) -> Option<String> {
 /// the spec and cfg it came from; returns whether `model.rs` was newly written (cache miss).
 /// Every directory creation, read and write is anchored to the cache root without following
 /// symlinks, so a symlink planted at `models/`, `models/<key>/`, `model.rs` or `source.txt`
-/// never touches or overwrites anything outside the cache
+/// never touches or overwrites anything outside the cache. A pre-existing unstamped model
+/// directory is refused rather than adopted, and a warm hit whose `source.txt` already matches
+/// keeps its inode and obeys the hourly touch throttle
 fn store_model(
+    cache: &Cache,
     model_dir: &warpspec_cachefile::CacheDir,
     model_src: &Path,
     inputs: &Inputs,
 ) -> Result<bool, Stop> {
     let build = |what: String| Stop::new(StopKind::Build, what);
-    // stamped before anything goes in, so only a directory warpspec made is ever evicted
-    crate::cache::stamp_model_dir(model_dir)
+    // never adopt a pre-existing unstamped directory; stage and rename atomically when absent
+    cache
+        .prepare_model_dir(model_dir)
         .map_err(|e| build(format!("create {}: {e}", model_dir.path().display())))?;
     let wrote = match model_dir.open_regular("model.rs") {
         Ok(_) => false,
@@ -1812,10 +1819,26 @@ fn store_model(
             )));
         }
     };
-    let _ = model_dir.write_atomic(
-        "source.txt",
-        format!("{}\n{}\n", inputs.spec.display(), inputs.cfg.display()).as_bytes(),
-    );
+    let expected_source = format!("{}\n{}\n", inputs.spec.display(), inputs.cfg.display());
+    match model_dir.open_regular("source.txt") {
+        Ok(mut file) => {
+            let mut existing = Vec::new();
+            let matches = file
+                .metadata()
+                .is_ok_and(|m| m.len() == expected_source.len() as u64)
+                && std::io::Read::read_to_end(&mut file, &mut existing).is_ok()
+                && existing == expected_source.as_bytes();
+            if matches {
+                warpspec_cachefile::touch_if_stale(&file);
+            } else {
+                let _ = model_dir.write_atomic("source.txt", expected_source.as_bytes());
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            let _ = model_dir.write_atomic("source.txt", expected_source.as_bytes());
+        }
+        Err(_) => {}
+    }
     Ok(wrote)
 }
 
@@ -1971,28 +1994,22 @@ mod tests {
             spec: "S.tla".into(),
             cfg: "S.cfg".into(),
         };
+        let blocked_cache = Cache::for_test(dir.path().to_path_buf());
         let stop = store_model(
-            &warpspec_cachefile::CacheDir::under(dir.path(), Path::new("models").join("key")),
+            &blocked_cache,
+            &blocked_cache.model_cache_dir(&"a".repeat(20)),
             &src,
             &inputs,
         )
         .expect_err("a file blocks it");
         assert_eq!(stop.kind, StopKind::Build);
         assert!(stop.message.contains("create"), "{}", stop.message);
-        let ok = Path::new("ok").join("0".repeat(20));
-        store_model(
-            &warpspec_cachefile::CacheDir::under(dir.path(), &ok),
-            &src,
-            &inputs,
-        )
-        .expect("a writable directory");
-        assert!(dir.path().join(&ok).join("model.rs").is_file());
-        assert!(
-            dir.path()
-                .join(&ok)
-                .join(crate::cache::MODEL_MARKER)
-                .is_file()
-        );
+        let ok_cache = Cache::for_test(dir.path().join("ok"));
+        let ok_key = "0".repeat(20);
+        let ok_dir = ok_cache.model_cache_dir(&ok_key);
+        store_model(&ok_cache, &ok_dir, &src, &inputs).expect("a writable directory");
+        assert!(ok_dir.path().join("model.rs").is_file());
+        assert!(ok_dir.path().join(crate::cache::MODEL_MARKER).is_file());
 
         let cli = crate::Cli::try_parse_from(["warpspec", "check", "S.tla", "--simulate"])
             .expect("the arguments parse");

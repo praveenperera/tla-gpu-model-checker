@@ -70,11 +70,16 @@ impl Bundled {
     }
 }
 
+/// Embedded contents of the bundled TLA+ module `name` under `gen/modules/`, if any
+pub fn bundled_module_contents(name: &str) -> Option<&'static str> {
+    BUNDLED_FILES.iter().find_map(|(rel, contents)| {
+        (rel.strip_prefix("gen/modules/") == Some(name)).then_some(*contents)
+    })
+}
+
 /// Whether `name` is a bundled TLA+ module embedded under `gen/modules/`
 pub fn is_bundled_module(name: &str) -> bool {
-    BUNDLED_FILES
-        .iter()
-        .any(|(rel, _)| rel.strip_prefix("gen/modules/") == Some(name))
+    bundled_module_contents(name).is_some()
 }
 
 /// Whether the shared tree holds the embedded file `rel`
@@ -252,11 +257,16 @@ fn holds_exactly(
     walk(&cache.root.join(rel), "", &mut expected, &dirs, match_by) && expected.is_empty()
 }
 
-/// Verifies that an incomplete directory at `root` contains only real directories and regular
-/// files that belong to the embedded tree `keep` selects (plus `.complete`), with no foreign
-/// files, symlinks or special files, so replacing it can never destroy user data
-fn verify_replaceable_incomplete_tree(root: &Path, keep: &impl Fn(&str) -> bool) -> Result<()> {
-    use std::collections::BTreeSet;
+/// Verifies that an incomplete directory at `root` contains only real directories and unmodified
+/// regular files belonging to the embedded tree `keep` selects (plus an optional matching
+/// `.complete` stamp), with at least one embedded file present and no modified files, foreign
+/// files, symlinks or special files, so replacing it can never destroy user edits or data
+fn verify_replaceable_incomplete_tree(
+    root: &Path,
+    hash: &str,
+    keep: &impl Fn(&str) -> bool,
+) -> Result<()> {
+    use std::collections::{BTreeMap, BTreeSet};
     let meta = std::fs::symlink_metadata(root)
         .wrap_err_with(|| format!("read incomplete cache directory {}", root.display()))?;
     if meta.is_symlink() || !meta.is_dir() {
@@ -265,11 +275,10 @@ fn verify_replaceable_incomplete_tree(root: &Path, keep: &impl Fn(&str) -> bool)
             root.display()
         ));
     }
-    let mut allowed_files: BTreeSet<&str> = BTreeSet::new();
+    let mut allowed_files: BTreeMap<&str, &str> = BTreeMap::new();
     let mut allowed_dirs: BTreeSet<String> = BTreeSet::new();
-    allowed_files.insert(".complete");
-    for (rel, _) in FILES.iter().filter(|(rel, _)| keep(rel)) {
-        allowed_files.insert(*rel);
+    for (rel, contents) in FILES.iter().filter(|(rel, _)| keep(rel)) {
+        allowed_files.insert(*rel, *contents);
         let mut cur = *rel;
         while let Some((parent, _)) = cur.rsplit_once('/') {
             allowed_dirs.insert(parent.to_string());
@@ -280,8 +289,10 @@ fn verify_replaceable_incomplete_tree(root: &Path, keep: &impl Fn(&str) -> bool)
         root: &Path,
         cur: &Path,
         prefix: &str,
-        allowed_files: &BTreeSet<&str>,
+        hash: &str,
+        allowed_files: &BTreeMap<&str, &str>,
         allowed_dirs: &BTreeSet<String>,
+        saw_embedded: &mut bool,
     ) -> Result<()> {
         let entries = std::fs::read_dir(cur)
             .wrap_err_with(|| format!("read incomplete cache directory {}", cur.display()))?;
@@ -318,15 +329,63 @@ fn verify_replaceable_incomplete_tree(root: &Path, keep: &impl Fn(&str) -> bool)
                         entry.path().display()
                     ));
                 }
-                walk(root, &entry.path(), &rel, allowed_files, allowed_dirs)?;
+                walk(
+                    root,
+                    &entry.path(),
+                    &rel,
+                    hash,
+                    allowed_files,
+                    allowed_dirs,
+                    saw_embedded,
+                )?;
             } else if ft.is_file() {
-                if !allowed_files.contains(rel.as_str()) {
+                if rel == ".complete" {
+                    let meta = std::fs::symlink_metadata(entry.path())
+                        .wrap_err_with(|| format!("stat {}", entry.path().display()))?;
+                    if !meta.is_file() || meta.len() > 64 {
+                        return Err(eyre!(
+                            "refusing to replace modified cache directory {}: {} does not match expected stamp",
+                            root.display(),
+                            entry.path().display()
+                        ));
+                    }
+                    let text = std::fs::read_to_string(entry.path())
+                        .wrap_err_with(|| format!("read {}", entry.path().display()))?;
+                    if text.trim() != hash {
+                        return Err(eyre!(
+                            "refusing to replace modified cache directory {}: {} does not match expected stamp",
+                            root.display(),
+                            entry.path().display()
+                        ));
+                    }
+                    continue;
+                }
+                let Some(&expected) = allowed_files.get(rel.as_str()) else {
                     return Err(eyre!(
                         "refusing to replace incomplete cache directory {}: contains unexpected file {}",
                         root.display(),
                         entry.path().display()
                     ));
+                };
+                let meta = std::fs::symlink_metadata(entry.path())
+                    .wrap_err_with(|| format!("stat {}", entry.path().display()))?;
+                if !meta.is_file() || meta.len() != expected.len() as u64 {
+                    return Err(eyre!(
+                        "refusing to replace modified cache directory {}: {} does not match embedded contents",
+                        root.display(),
+                        entry.path().display()
+                    ));
                 }
+                let bytes = std::fs::read(entry.path())
+                    .wrap_err_with(|| format!("read {}", entry.path().display()))?;
+                if bytes != expected.as_bytes() {
+                    return Err(eyre!(
+                        "refusing to replace modified cache directory {}: {} does not match embedded contents",
+                        root.display(),
+                        entry.path().display()
+                    ));
+                }
+                *saw_embedded = true;
             } else {
                 return Err(eyre!(
                     "refusing to replace incomplete cache directory {}: contains special entry {}",
@@ -337,7 +396,23 @@ fn verify_replaceable_incomplete_tree(root: &Path, keep: &impl Fn(&str) -> bool)
         }
         Ok(())
     }
-    walk(root, root, "", &allowed_files, &allowed_dirs)
+    let mut saw_embedded = false;
+    walk(
+        root,
+        root,
+        "",
+        hash,
+        &allowed_files,
+        &allowed_dirs,
+        &mut saw_embedded,
+    )?;
+    if !saw_embedded {
+        return Err(eyre!(
+            "refusing to replace foreign or empty cache directory {}: missing embedded files",
+            root.display()
+        ));
+    }
+    Ok(())
 }
 
 /// The points in `install` where a test publishes a tree the way a binary from before the
@@ -382,22 +457,26 @@ fn install(
         if is_complete(cache, top, hash) {
             return Ok(());
         }
-        let err = match std::fs::rename(&tree, &root) {
-            Ok(()) => return Ok(()),
-            Err(err) => err,
-        };
+        // never let POSIX `rename` silently overwrite a pre-existing empty foreign directory
         if root.symlink_metadata().is_err() {
-            return Err(err).wrap_err_with(|| {
-                format!("could not write the runtime sources to {}", root.display())
-            });
-        }
-        if is_complete(cache, top, hash) {
-            return Ok(());
+            match std::fs::rename(&tree, &root) {
+                Ok(()) => return Ok(()),
+                Err(err) => {
+                    if root.symlink_metadata().is_err() {
+                        return Err(err).wrap_err_with(|| {
+                            format!("could not write the runtime sources to {}", root.display())
+                        });
+                    }
+                }
+            }
+            if is_complete(cache, top, hash) {
+                return Ok(());
+            }
         }
 
-        // only replace an incomplete tree that contains exclusively warpspec's own embedded
-        // files; never delete a directory that holds foreign user files or symlinks
-        verify_replaceable_incomplete_tree(&root, &keep)?;
+        // only replace an incomplete tree that contains exclusively unmodified embedded
+        // files; never delete a directory that holds edited files, foreign files or symlinks
+        verify_replaceable_incomplete_tree(&root, hash, &keep)?;
         let stale = cache.scratch("runtime-stale")?;
         match std::fs::rename(&root, stale.path().join("tree")) {
             Ok(()) => {}
@@ -468,10 +547,15 @@ mod tests {
         Cache::for_test(dir.to_path_buf())
     }
 
-    /// A tree with a partial embedded file and no marker, as a CI cache's cleanup leaves it
+    /// A tree missing `.complete` and most embedded files, as a CI cache's cleanup leaves it,
+    /// while the remaining file still holds its unmodified embedded bytes
     fn prune(root: &Path) {
+        let cargo_toml = FILES
+            .iter()
+            .find_map(|(rel, contents)| (*rel == "host/Cargo.toml").then_some(*contents))
+            .expect("host/Cargo.toml is embedded");
         std::fs::create_dir_all(root.join("host")).expect("a pruned tree");
-        std::fs::write(root.join("host/Cargo.toml"), "truncated").expect("a pruned manifest");
+        std::fs::write(root.join("host/Cargo.toml"), cargo_toml).expect("a pruned manifest");
     }
 
     /// Publishes a complete tree at `root` the way a binary from before the runtime lock
@@ -551,9 +635,10 @@ mod tests {
         let tree = shared(&cache).expect("the shared tree");
         assert_eq!(tree.root, root);
         assert!(is_complete(&cache, crate::cache::RUNTIME, hash()));
+        assert!(root.join(".complete").is_file());
         let manifest = std::fs::read_to_string(root.join("host/Cargo.toml")).unwrap();
-        assert_ne!(manifest, "truncated");
         assert!(manifest.contains("tla-gpu-host"));
+        assert!(root.join("host/src/lib.rs").is_file());
         assert_eq!(scratch_entries(&cache), Vec::<PathBuf>::new());
     }
 
@@ -592,10 +677,11 @@ mod tests {
     }
 
     /// A finished tree is trusted only as exactly the embedded files: a module planted in it,
-    /// as a file or a symlink, makes it unfinished and refused with the plant kept, and an
-    /// embedded file whose contents changed has the tree replaced
+    /// as a file or a symlink, or an embedded file edited in place, makes it unfinished and
+    /// refused with the user's file preserved untouched; an empty pre-existing directory is
+    /// likewise refused
     #[test]
-    fn a_finished_tree_holding_anything_else_is_refused_or_replaced() {
+    fn a_finished_tree_holding_anything_else_or_edited_is_refused() {
         let dir = tempfile::tempdir().expect("a temporary directory");
         let cache = cache(dir.path());
         let b = bundled(&cache).expect("the bundled tree");
@@ -622,14 +708,27 @@ mod tests {
         }
 
         let bags = b.modules_dir().join("Bags.tla");
-        std::fs::write(&bags, "---- MODULE Bags ----\n====\n").unwrap();
+        let edited = "---- MODULE Bags ----\n\\* user edit\n====\n";
+        std::fs::write(&bags, edited).unwrap();
         assert!(!is_complete(&cache, crate::cache::BUNDLED, hash()));
-        bundled(&cache).expect("a changed embedded file is replaced");
-        assert!(is_complete(&cache, crate::cache::BUNDLED, hash()));
-        assert_ne!(
-            std::fs::read_to_string(&bags).unwrap(),
-            "---- MODULE Bags ----\n====\n"
+        let err = bundled(&cache).expect_err("an edited bundled module must be refused");
+        assert!(
+            err.to_string().contains("does not match embedded contents"),
+            "{err:#}"
         );
+        assert_eq!(std::fs::read_to_string(&bags).unwrap(), edited);
+
+        // an empty pre-existing directory at bundled/<hash> is also refused, never overwritten
+        let dir2 = tempfile::tempdir().expect("a temporary directory");
+        let cache2 = Cache::for_test(dir2.path().to_path_buf());
+        let empty = cache2.bundled_dir(hash());
+        std::fs::create_dir_all(&empty).unwrap();
+        let err = bundled(&cache2).expect_err("empty pre-existing bundled dir must be refused");
+        assert!(
+            err.to_string().contains("missing embedded files"),
+            "{err:#}"
+        );
+        assert!(std::fs::read_dir(&empty).unwrap().next().is_none());
     }
 
     #[test]
@@ -656,10 +755,8 @@ mod tests {
         for cache in &caches {
             let root = cache.runtime_dir(hash());
             assert!(is_complete(cache, crate::cache::RUNTIME, hash()));
-            assert_ne!(
-                std::fs::read_to_string(root.join("host/Cargo.toml")).unwrap(),
-                "truncated"
-            );
+            assert!(root.join(".complete").is_file());
+            assert!(root.join("host/src/lib.rs").is_file());
         }
     }
 
