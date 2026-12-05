@@ -240,20 +240,15 @@ impl Runtime {
         self.sets.get()
     }
 
-    /// Whether `f` stages a use of an operator where it runs, with what it staged forgotten,
-    /// so a caller can choose how to stage an expression before staging it in earnest
-    pub fn probe<T>(&self, f: impl FnOnce() -> T) -> (T, bool) {
-        let mark = self.mark();
-        let uses = self.uses.get();
-        let r = f();
-        let used = self.uses.get() != uses;
-        self.reset(mark);
-        (r, used)
+    /// How many uses of runtime operators have been staged so far
+    pub fn uses(&self) -> u64 {
+        self.uses.get()
     }
 
-    /// What staging has done to the runtime so far, which [`Runtime::reset`] goes back to
-    pub fn mark(&self) -> Mark {
-        Mark {
+    /// Snapshot of runtime-operator tracking state, restored by [`Runtime::restore`] when a
+    /// speculative staging attempt is discarded
+    pub fn snap(&self) -> RuntimeSnap {
+        RuntimeSnap {
             ops: self.ops.borrow().clone(),
             regs: self.regs.borrow().clone(),
             calls: self.calls.borrow().clone(),
@@ -265,22 +260,31 @@ impl Runtime {
         }
     }
 
-    /// Forgets what staging did to the runtime since `mark`, so it can be staged again
-    pub fn reset(&self, mark: Mark) {
-        *self.ops.borrow_mut() = mark.ops;
-        *self.regs.borrow_mut() = mark.regs;
-        *self.calls.borrow_mut() = mark.calls;
-        self.writes.set(mark.writes);
-        self.fx.set(mark.fx);
-        self.reads.set(mark.reads);
-        self.sets.set(mark.sets);
-        self.uses.set(mark.uses);
+    /// Restores runtime-operator tracking state from a snapshot taken by [`Runtime::snap`]
+    pub fn restore(&self, snap: &RuntimeSnap) {
+        *self.ops.borrow_mut() = snap.ops.clone();
+        *self.regs.borrow_mut() = snap.regs.clone();
+        *self.calls.borrow_mut() = snap.calls.clone();
+        self.writes.set(snap.writes);
+        self.fx.set(snap.fx);
+        self.reads.set(snap.reads);
+        self.sets.set(snap.sets);
+        self.uses.set(snap.uses);
+    }
+
+    /// Whether `f` stages a use of an operator where it runs, with what it staged forgotten,
+    /// so a caller can choose how to stage an expression before staging it in earnest
+    pub fn probe<T>(&self, f: impl FnOnce() -> T) -> (T, bool) {
+        let snap = self.snap();
+        let r = f();
+        let used = self.uses.get() != snap.uses;
+        self.restore(&snap);
+        (r, used)
     }
 }
 
-/// The runtime as staging left it at one point ([`Runtime::mark`])
-#[derive(Clone)]
-pub struct Mark {
+/// Snapshot of [`Runtime`] state for speculative probes
+pub struct RuntimeSnap {
     ops: Vec<RtOp>,
     regs: BTreeMap<i64, i64>,
     calls: Vec<String>,
@@ -328,7 +332,7 @@ pub struct RtModel {
 /// The CONSTRAINT conjuncts not compiled into bounds, staged on the packed successor `t`
 #[derive(Clone, Debug)]
 pub struct RtConstraint {
-    pub stmts: Vec<String>,
+    pub stmts: Vec<crate::stage::Stmt>,
     /// Whether the conjuncts hold, which prunes the successor where they do not
     pub holds: String,
     /// The checks evaluating them raised, each of which stops the run where it fails, in
@@ -667,8 +671,10 @@ impl<'a> Gen<'a> {
     pub(crate) fn fresh(&self, cx: &mut Cx, ty: &str, expr: String) -> String {
         let n = self.tmp.get();
         self.tmp.set(n + 1);
-        cx.stmts.push(format!("let v{n}: {ty} = {expr};"));
-        format!("v{n}")
+        let name = crate::stage::temp::Temp(n);
+        cx.stmts
+            .push(crate::stage::Stmt::impure(name, ty.to_string(), expr));
+        name.to_string()
     }
 
     /// Appends `s` to the print, printed where `on` holds

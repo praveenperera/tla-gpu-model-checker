@@ -34,3 +34,12 @@ mod lazy_apply;
 
 #[path = "soundness_audit/stored_sets.rs"]
 mod stored_sets;
+
+#[path = "soundness_audit/view_liveness.rs"]
+mod view_liveness;
+
+#[path = "soundness_audit/successor_order.rs"]
+mod successor_order;
+
+#[path = "soundness_audit/primed_split.rs"]
+mod primed_split;
