@@ -46,6 +46,12 @@ pub fn spelling(symbol: &str) -> Option<&'static str> {
     })
 }
 
+/// SANY's canonical name of the operator symbol `symbol`, such as `\leq` for `=<`, or None
+/// for a name that is no operator symbol
+pub fn canonical_name(symbol: &str) -> Option<&'static str> {
+    Some(ops::get(symbol)?.name)
+}
+
 /// A declared or defined name in the lowered spelling: an operator symbol in [`spelling`]'s,
 /// any other name as it is
 fn name(name: &str) -> String {

@@ -42,13 +42,13 @@ mod from_ast;
 mod instance;
 mod symbols;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 use crate::ast;
 use crate::diag::{Diagnostic, Range};
 
-pub use from_ast::{Selections, Step, selection_name, spelling};
+pub use from_ast::{Selections, Step, canonical_name, selection_name, spelling};
 pub use instance::{Expanded, constant_arity, expand, operator_substitute};
 pub use symbols::{resolve_def_symbols, resolve_symbols};
 
@@ -259,6 +259,15 @@ pub struct Module {
     /// For a definition brought in by [`expand`]: the module that defines it and its name
     /// there, which a cfg override scoped `<-[M]` names; empty after [`lower`]
     pub origins: HashMap<String, (String, String)>,
+    /// For a definition a bare INSTANCE copied, directly or through a named instance of a
+    /// module holding the copy: the module whose bare INSTANCE made the copy, which a cfg
+    /// override scoped `<-[M]` to that module reaches; empty after [`lower`]
+    pub copied_by: HashMap<String, String>,
+    /// The definitions a named INSTANCE (`I == INSTANCE M`) copied in, `I!Op`, each a
+    /// declaration of its own: a cfg override scoped `<-[M]` replaces the body it shares with
+    /// M's `Op`, and so reaches it, while an unscoped one, set on the root's declaration,
+    /// does not; empty after [`lower`]
+    pub named_copies: HashSet<String>,
     /// The modules nested in this one, in order, each lowered on its own
     pub inner: Vec<Module>,
 }

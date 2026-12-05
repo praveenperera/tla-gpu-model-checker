@@ -39,6 +39,7 @@
 - The generator handles more specs: variables that start as a model value and later hold records, per-key `TypeOK` bounds, Init values of differing shapes, and more.
 - A false `Assert` in an action exits 14, as in TLC, and `--coverage` lists each action where the spec defines it.
 - A malformed cfg gets TLC's own `-tool` message code, and `warpspec tlc -continue` exits 0 after invariant violations, as TLC does.
+- The startup checks follow TLC's order and exit codes: cfg overrides of operator symbols, standard operators and module-scoped `<-[M]` names, INVARIANT and PROPERTY levels (76), tautologies (77), and membership errors TLC raises.
 
 ### Fixes
 

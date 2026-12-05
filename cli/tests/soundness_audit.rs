@@ -25,3 +25,6 @@ mod maps;
 
 #[path = "soundness_audit/same_level.rs"]
 mod same_level;
+
+#[path = "soundness_audit/startup.rs"]
+mod startup;

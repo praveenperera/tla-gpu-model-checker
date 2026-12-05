@@ -40,6 +40,9 @@ pub struct Expanded {
     pub assumes: Vec<Ast>,
     /// Each renamed definition: its new name, then its module of origin and its name there
     pub origins: Vec<(String, (String, String))>,
+    /// Each renamed definition that is a bare INSTANCE's copy in its module: its new name,
+    /// then the module that made the copy
+    pub copied_by: Vec<(String, String)>,
 }
 
 struct Rewrite {
@@ -362,6 +365,7 @@ pub fn expand(inst: &Instance, group: &[Module]) -> Result<Expanded, String> {
         current: RefCell::new(String::new()),
     };
     let mut origins = Vec::new();
+    let mut copied_by = Vec::new();
     for m in group {
         for d in &m.defs {
             *rw.current.borrow_mut() = d.name.clone();
@@ -372,6 +376,9 @@ pub fn expand(inst: &Instance, group: &[Module]) -> Result<Expanded, String> {
                 .cloned()
                 .unwrap_or_else(|| (m.name.clone(), d.name.clone()));
             origins.push((name.clone(), origin));
+            if let Some(by) = m.copied_by.get(&d.name) {
+                copied_by.push((name.clone(), by.clone()));
+            }
             defs.push(rw.def(d, &mut Vec::new(), name));
         }
     }
@@ -391,5 +398,6 @@ pub fn expand(inst: &Instance, group: &[Module]) -> Result<Expanded, String> {
         defs,
         assumes,
         origins,
+        copied_by,
     })
 }

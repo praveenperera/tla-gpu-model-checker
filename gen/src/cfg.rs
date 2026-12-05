@@ -147,6 +147,19 @@ fn tables(c: &syntax::Config) -> Result<Vec<Table>> {
     Ok(tables)
 }
 
+/// The cfg's `X = v` entries with only the last for each name, which TLC keeps as it reads
+/// them one after another into one table
+fn last_values(values: impl Iterator<Item = (String, Value)>) -> Vec<(String, Value)> {
+    let values: Vec<_> = values.collect();
+    let later = |i: usize, n: &str| values[i + 1..].iter().any(|(m, _)| m == n);
+    values
+        .iter()
+        .enumerate()
+        .filter(|(i, (n, _))| !later(*i, n))
+        .map(|(_, x)| x.clone())
+        .collect()
+}
+
 fn from_config(c: syntax::Config) -> Result<Cfg, String> {
     if let Some(n) = &c.periodic {
         return Err(format!("_PERIODIC {n} is not supported"));
@@ -161,11 +174,14 @@ fn from_config(c: syntax::Config) -> Result<Cfg, String> {
                     "CONSTANT {name}(..) = [{m}] v: a value of module {m}'s operator at given arguments is not supported"
                 ));
             }
-            Constant::Replace { by, .. } if !plain(by) => {
+            Constant::Replace { by, .. } if !plain(by) && !by.is_operator_symbol() => {
                 return Err(format!(
                     "CONSTANT {name} <- {by}: a replacement by {by}, which is not a plain name, is not supported"
                 ));
             }
+            // `++ <- Plus`, `++ <- **` and `++ <-[M] Plus` replace the definition of the
+            // operator `++`, which the lowered modules name by its symbol
+            Constant::Replace { .. } if name.is_operator_symbol() => {}
             _ if !plain(name) => {
                 return Err(format!(
                     "CONSTANT {name}: an entry for {name}, which is not a plain name, is not supported"
@@ -181,7 +197,7 @@ fn from_config(c: syntax::Config) -> Result<Cfg, String> {
             spec: c.specification.as_ref().map(s),
             init: c.init.as_ref().map(s),
             next: c.next.as_ref().map(s),
-            constants: c.values().map(|(n, v)| (s(n), v.clone())).collect(),
+            constants: last_values(c.values().map(|(n, v)| (s(n), v.clone()))),
             substitutions: c.replacements().map(|(x, y)| (s(x), s(y))).collect(),
             scoped_substitutions: c
                 .scoped_replacements()
@@ -212,6 +228,11 @@ fn from_config(c: syntax::Config) -> Result<Cfg, String> {
 /// The name the definition X of module M reads its cfg value under; no TLA+ name holds a `[`
 pub fn value_name(module: &str, name: &str) -> String {
     format!("[{module}]{name}")
+}
+
+/// The name of the constant holding the value the cfg gives the definition `name`
+pub fn def_value_name(name: &str) -> String {
+    format!("[=]{name}")
 }
 
 /// The name of the constant that holds the table of the operator `name`, as a function from
@@ -262,8 +283,8 @@ pub fn install_table(modules: &mut [Module], t: &Table) -> Result<String> {
 
 /// The definition `x <- y` names when y is one of TLA+'s built-in constant operators, which
 /// TLC takes on the right of a substitution as it takes a definition: `[cfg]y == y`, beside
-/// the declaration or definition of x, and its name. None when y is no such operator, or
-/// x is neither declared nor defined, which the substitution checks refuse
+/// the declaration or definition of x, else in the root module, and its name. None when y is
+/// no such operator
 pub fn install_builtin_subst(modules: &mut [Module], x: &str, y: &str) -> Option<String> {
     let body = match y {
         "TRUE" => Ast::Bool(true),
@@ -274,9 +295,12 @@ pub fn install_builtin_subst(modules: &mut [Module], x: &str, y: &str) -> Option
     if modules.iter().any(|m| m.defs.iter().any(|d| d.name == y)) {
         return None;
     }
-    let md = modules
-        .iter_mut()
-        .find(|m| m.constants.iter().any(|c| c == x) || m.defs.iter().any(|d| d.name == x))?;
+    // the root module, loaded last, when only an INSTANCE copy of x is loaded
+    let at = modules
+        .iter()
+        .position(|m| m.constants.iter().any(|c| c == x) || m.defs.iter().any(|d| d.name == x))
+        .or(modules.len().checked_sub(1))?;
+    let md = &mut modules[at];
     let name = table_name(y);
     if !md.defs.iter().any(|d| d.name == name) {
         md.defs.push(Rc::new(Def {
@@ -451,7 +475,7 @@ mod tests {
             ("CONSTANT F(1) = [M] 2\nINIT Init\n", "F(..) = [M] v"),
             ("CONSTANT I!D = 2\nINIT Init\n", "I!D"),
             ("CONSTANT I!D <- E\nINIT Init\n", "I!D"),
-            ("CONSTANT ++ <- Plus\nINIT Init\n", "++"),
+            ("CONSTANT ++ = 3\nINIT Init\n", "++"),
             ("CONSTANT N <- 3\nINIT Init\n", "replacement by 3"),
         ];
         for (src, want) in cases {

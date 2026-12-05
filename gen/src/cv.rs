@@ -77,6 +77,57 @@ pub fn eval_error(m: String) -> String {
     format!("{EVAL_ERROR}{m}")
 }
 
+/// A value's kind, as TLC's equality tells kinds apart: tuples, records and functions are all
+/// functions to it, and a model value is typed by `model_type`
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Top {
+    Int,
+    Bool,
+    Str,
+    Model(Option<char>),
+    Fcn,
+    Set,
+    /// TLC's `Any`, which compares with no value but a model value
+    Any,
+}
+
+/// The kind of the constant `c`
+pub fn top_cv(c: &CV) -> Top {
+    match c {
+        CV::Int(_) => Top::Int,
+        CV::Bool(_) => Top::Bool,
+        CV::Str(_) => Top::Str,
+        CV::Model(m) => Top::Model(model_type(m)),
+        CV::Tup(_) | CV::Rec(_) | CV::Fun(_) => Top::Fcn,
+        CV::Sym(s) if matches!(**s, Sym::Any) => Top::Any,
+        CV::Set(_) | CV::Sym(_) => Top::Set,
+    }
+}
+
+/// What TLC's `=` makes of two values that it does not compare by value
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Clash {
+    /// an untyped model value is unequal to any value of another kind
+    Unequal,
+    /// TLC stops on comparing any other two kinds, or two differently typed model values
+    Error,
+}
+
+/// What TLC's comparison makes of values of kinds `a` and `b`; None when it compares them by
+/// value
+pub fn clash(a: Top, b: Top) -> Option<Clash> {
+    match (a, b) {
+        // `Any = m` is false for any model value and so is `m = Any` for an untyped one,
+        // where `a_X = Any` stops on a typed one, and Any stops on itself
+        (Top::Any, Top::Model(_)) | (Top::Model(None), Top::Any) => Some(Clash::Unequal),
+        (Top::Any, _) | (_, Top::Any) => Some(Clash::Error),
+        (Top::Model(None), Top::Model(_)) | (Top::Model(_), Top::Model(None)) => None,
+        (Top::Model(Some(x)), Top::Model(Some(y))) => (x != y).then_some(Clash::Error),
+        (Top::Model(None), _) | (_, Top::Model(None)) => Some(Clash::Unequal),
+        (x, y) => (x != y).then_some(Clash::Error),
+    }
+}
+
 /// The type of a typed model value: TLC types a model value whose name is longer than two
 /// characters with `_` second, such as `a_1`, by its first character, and stops when it
 /// compares one with a value of another type
@@ -88,10 +139,123 @@ pub fn model_type(m: &str) -> Option<char> {
     }
 }
 
+/// Why TLC cannot fingerprint a value, which it must to store it in a state
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Unfingerprintable {
+    /// An infinite set, which TLC cannot enumerate
+    Infinite(CV),
+    /// `--tlc-ints`: a set whose number of elements is past TLC's 32-bit integers, which it
+    /// fails computing as it enumerates the set (`EC.TLC_MODULE_OVERFLOW`)
+    TooLarge(CV),
+}
+
 impl CV {
+    /// Whether TLC can fingerprint this value as a state's: it normalizes every set it holds
+    /// by listing its members, so a described set must be finite and, with `tlc_ints`, have a
+    /// number of elements TLC's 32-bit integers hold
+    pub fn fingerprintable(&self, tlc_ints: bool) -> Result<(), Unfingerprintable> {
+        match self {
+            CV::Bool(_) | CV::Int(_) | CV::Str(_) | CV::Model(_) => Ok(()),
+            CV::Tup(xs) | CV::Set(xs) => xs.iter().try_for_each(|x| x.fingerprintable(tlc_ints)),
+            CV::Rec(fs) => fs.iter().try_for_each(|(_, x)| x.fingerprintable(tlc_ints)),
+            CV::Fun(kv) => kv.iter().try_for_each(|(k, v)| {
+                k.fingerprintable(tlc_ints)?;
+                v.fingerprintable(tlc_ints)
+            }),
+            CV::Sym(_) => self.tlc_size(tlc_ints).map(|_| ()),
+        }
+    }
+
+    /// The number of elements TLC computes for the set, past its integers an error with
+    /// `tlc_ints`; its members are checked as `fingerprintable` checks them
+    fn tlc_size(&self, tlc_ints: bool) -> Result<u128, Unfingerprintable> {
+        let too_large = || Unfingerprintable::TooLarge(self.clone());
+        let fits = |n: Option<u128>| match n {
+            Some(n) if !tlc_ints || n <= i32::MAX as u128 => Ok(n),
+            _ => Err(too_large()),
+        };
+        // an empty factor empties the product, whatever the others hold
+        let product = |xs: &mut dyn Iterator<Item = &CV>| -> Result<u128, Unfingerprintable> {
+            let sizes: Vec<_> = xs.map(|x| x.tlc_size(tlc_ints)).collect();
+            if sizes.iter().any(|n| matches!(n, Ok(0))) {
+                return Ok(0);
+            }
+            let mut n: u128 = 1;
+            for k in sizes {
+                n = fits(n.checked_mul(k?))?;
+            }
+            Ok(n)
+        };
+        match self {
+            CV::Set(xs) => {
+                xs.iter().try_for_each(|x| x.fingerprintable(tlc_ints))?;
+                Ok(xs.len() as u128)
+            }
+            CV::Sym(s) => match &**s {
+                // TLC's Any is a set it cannot enumerate, so it fingerprints it no more than
+                // an infinite one
+                Sym::Nat
+                | Sym::Int
+                | Sym::Str
+                | Sym::Any
+                | Sym::Seq(_)
+                | Sym::Cup(_)
+                | Sym::Diff(..) => Err(Unfingerprintable::Infinite(self.clone())),
+                // TLC's SubsetValue overflows past 30 elements, as 2^31 is past its integers
+                Sym::Subset(b) => match b.tlc_size(tlc_ints)? {
+                    n if n < 31 => Ok(1 << n),
+                    n if !tlc_ints && n < 127 => Ok(1 << n),
+                    _ => Err(too_large()),
+                },
+                Sym::FuncSet(d, c) => {
+                    // `[{} -> S]` is `{<<>>}`, and `[D -> {}]` empty, whatever the other side
+                    let d = d.tlc_size(tlc_ints);
+                    if matches!(d, Ok(0)) {
+                        return Ok(1);
+                    }
+                    let c = c.tlc_size(tlc_ints);
+                    if matches!(c, Ok(0)) {
+                        return Ok(0);
+                    }
+                    let (d, c) = (d?, c?);
+                    let mut n: u128 = 1;
+                    for _ in 0..d {
+                        n = fits(n.checked_mul(c))?;
+                        if n == 0 {
+                            break;
+                        }
+                    }
+                    Ok(n)
+                }
+                Sym::RecSet(fs) => product(&mut fs.iter().map(|(_, s)| s)),
+                Sym::Product(xs) => product(&mut xs.iter()),
+                Sym::Perms(b) => {
+                    let mut n: u128 = 1;
+                    for k in 1..=b.tlc_size(tlc_ints)? {
+                        n = fits(n.checked_mul(k))?;
+                    }
+                    Ok(n)
+                }
+            },
+            // no set, which TLC fails on elsewhere
+            _ => Ok(0),
+        }
+    }
+
     /// A value that is no function tested against a set of functions: TLC holds an untyped
     /// model value outside, as it holds one outside any set, and stops on anything else rather
     /// than calling it outside, which a negation would turn into a pass
+    /// TLC's test of a value of a kind the set `s` cannot hold: an untyped model value is in
+    /// no such set, and any other value stops TLC (`ModelValue.modelValueMember`)
+    pub(crate) fn wrong_kind(&self, s: &CV) -> R<bool> {
+        match self {
+            CV::Model(m) if model_type(m).is_none() => Ok(false),
+            _ => Err(eval_error(format!(
+                "Attempted to check if the value {self} is an element of {s}"
+            ))),
+        }
+    }
+
     pub(crate) fn outside_fn_set(&self) -> R<bool> {
         match self {
             CV::Model(m) if model_type(m).is_none() => Ok(false),
@@ -489,14 +653,28 @@ impl CV {
     /// Membership in a constant set, symbolic or listed
     pub fn member(&self, s: &CV) -> R<bool> {
         match s {
-            // TLC compares the value with the members, which stops on Any on either side
-            CV::Set(xs) if !xs.is_empty() && (self.is_any() || xs.iter().any(CV::is_any)) => {
-                Err(eval_error(format!(
-                    "Attempted to compare ANY with the value\n{}",
-                    if self.is_any() { &xs[0] } else { self }
-                )))
+            CV::Set(xs) => {
+                // TLC searches a set the spec writes by asking each member whether it equals
+                // the value, and stops on comparing two values it does not compare, at the top
+                // or inside, as `{} \in 1..4` and `<<1>> \in {<<TRUE>>}` do
+                let found = xs.binary_search(self).is_ok();
+                let stops = xs.iter().filter(|x| eq_stops(x, self)).count();
+                if stops == 0 {
+                    return Ok(found);
+                }
+                // a set of mixed kinds TLC scans in the order the spec wrote it, so one that
+                // lacks the value meets each member; otherwise which members TLC meets before
+                // it finds the value, or as it searches a sorted set, only that order decides
+                let mixed = xs.iter().any(|x| top_cv(x) != top_cv(&xs[0]));
+                if stops == xs.len() || (!found && mixed) {
+                    return Err(eval_error(format!(
+                        "{self} compared with the members of {s}"
+                    )));
+                }
+                Err(format!(
+                    "{self} \\in {s}: whether TLC compares {self} with a member it cannot compare it with depends on the order the spec wrote the set in, which the generator does not keep"
+                ))
             }
-            CV::Set(xs) => Ok(xs.binary_search(self).is_ok()),
             CV::Sym(sym) => match &**sym {
                 Sym::Any => Ok(true),
                 // TLC compares a model value with anything, and stops on any other value of
@@ -518,7 +696,8 @@ impl CV {
                         }
                         Ok(true)
                     }
-                    _ => Ok(false),
+                    // TLC converts no other value to a sequence
+                    _ => self.wrong_kind(s),
                 },
                 Sym::FuncSet(d, c) => {
                     let Some(g) = self.graph() else {
@@ -554,7 +733,7 @@ impl CV {
                         }
                         Ok(true)
                     }
-                    _ => Ok(false),
+                    _ => self.wrong_kind(s),
                 },
                 Sym::RecSet(fs) => match self {
                     CV::Rec(rf) => {
@@ -570,7 +749,10 @@ impl CV {
                         }
                         Ok(true)
                     }
-                    _ => Ok(false),
+                    // the empty tuple is the record with no fields to TLC
+                    CV::Tup(xs) if xs.is_empty() => Ok(false),
+                    // TLC converts no other value to a record
+                    _ => self.wrong_kind(s),
                 },
                 Sym::Cup(ss) => {
                     for s in ss {
@@ -599,12 +781,74 @@ impl CV {
                         }
                         Ok(true)
                     }
-                    _ => Ok(false),
+                    CV::Tup(_) => Ok(false),
+                    // a function of integers other than 1..n, and an untyped model value,
+                    // TLC finds in no set of tuples
+                    CV::Fun(kv) if kv.iter().all(|(k, _)| matches!(k, CV::Int(_))) => Ok(false),
+                    CV::Model(m) if model_type(m).is_none() => Ok(false),
+                    // TLC takes no other value
+                    _ => Err(eval_error(format!(
+                        "{self}, which is no tuple, tested for membership in {s}"
+                    ))),
                 },
             },
             _ => Err(format!("membership in a non-set {s}")),
         }
     }
+}
+
+/// Whether TLC's `a = b` stops with its error: on two kinds it does not compare, at the top
+/// or at a pair of members it reaches before the first that differ
+pub fn eq_stops(a: &CV, b: &CV) -> bool {
+    match clash(top_cv(a), top_cv(b)) {
+        Some(Clash::Error) => return true,
+        Some(Clash::Unequal) => return false,
+        None => {}
+    }
+    match (a, b) {
+        (CV::Sym(x), CV::Sym(y)) => match (java_set(x), java_set(y)) {
+            (Some(p), Some(q)) => p != q,
+            (None, None) => false,
+            _ => true,
+        },
+        (CV::Sym(x), _) | (_, CV::Sym(x)) => java_set(x).is_some(),
+        (CV::Set(xs), CV::Set(ys)) => xs.len() == ys.len() && pairs_stop(xs.iter().zip(ys)),
+        _ => match (a.graph(), b.graph()) {
+            (Some(g), Some(h)) if g.len() == h.len() => {
+                if pairs_stop(g.iter().zip(&h).map(|((k, _), (l, _))| (k, l))) {
+                    return true;
+                }
+                g.iter().zip(&h).all(|((k, _), (l, _))| k == l)
+                    && pairs_stop(g.iter().zip(&h).map(|((_, v), (_, w))| (v, w)))
+            }
+            _ => false,
+        },
+    }
+}
+
+/// Which of the sets TLC implements in Java, which compare with no set but one of their own
+/// kind, `s` is; Nat and Int compare with each other
+fn java_set(s: &Sym) -> Option<u8> {
+    match s {
+        Sym::Nat | Sym::Int => Some(0),
+        Sym::Str => Some(1),
+        Sym::Seq(_) => Some(2),
+        Sym::Any => Some(3),
+        _ => None,
+    }
+}
+
+/// Whether TLC stops comparing the pairs in order, which it does until two differ
+fn pairs_stop<'a>(pairs: impl Iterator<Item = (&'a CV, &'a CV)>) -> bool {
+    for (p, q) in pairs {
+        if eq_stops(p, q) {
+            return true;
+        }
+        if p != q {
+            return false;
+        }
+    }
+    false
 }
 
 /// Compares two functions as TLC does: by domain size, then the domains element by

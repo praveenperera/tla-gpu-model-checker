@@ -21,6 +21,7 @@ mod emit;
 mod explain;
 mod gpu;
 mod layout;
+mod level;
 mod liveness;
 mod locate;
 mod pinst;
@@ -28,10 +29,12 @@ mod postcondition;
 mod rt;
 mod shadow;
 mod stage;
+mod subst;
 mod sym;
 mod text;
 mod ty;
 
+use act::{SpecParts, SpecTemporal};
 use clap::Parser as _;
 use color_eyre::eyre::{Result, bail, eyre};
 use cv::{CV, EVAL_ERROR};
@@ -209,8 +212,8 @@ const STANDARD: &[&str] = &[
     "Reals",
 ];
 
-/// Operators of the modules in `STANDARD`, which a cfg may replace though no source here
-/// defines them
+/// Operators of the modules in `STANDARD`, which the generator evaluates itself rather than
+/// from a module's source
 const STANDARD_OPS: &[&str] = &[
     "Nat",
     "Int",
@@ -266,6 +269,15 @@ pub enum Rejected {
     /// Evaluating Init, or a check TLC makes as it computes the initial states, raises an error
     /// TLC raises too, such as a false Assert or a division by zero: TLC's exit 75
     Init(String),
+    /// The cfg's INVARIANT names a definition above state level, with primes or temporal
+    /// operators: TLC's `EC.TLC_INVARIANT_VIOLATED_LEVEL`, exit 76
+    InvariantLevel { invariant: String },
+    /// The PROPERTYs' temporal conjuncts are tautologies by TLC's simplification, so their
+    /// negation has no behavior to search for: TLC's `EC.TLC_LIVE_FORMULA_TAUTOLOGY`, exit 77
+    Tautology,
+    /// A constant part of a PROPERTY fails to evaluate, or is no Boolean, as TLC builds its
+    /// liveness tableau before it checks the ASSUMEs: TLC's general error, exit 255
+    Temporal { property: String, message: String },
 }
 
 impl Rejected {
@@ -276,6 +288,9 @@ impl Rejected {
             Self::Config(_) => 151,
             Self::TooBig { .. } => 255,
             Self::Init(_) => 75,
+            Self::InvariantLevel { .. } => 76,
+            Self::Tautology => 77,
+            Self::Temporal { .. } => 255,
         }
     }
 }
@@ -284,6 +299,13 @@ impl std::fmt::Display for Rejected {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Spec(m) | Self::Config(m) | Self::Init(m) => f.write_str(m),
+            // the CLI reads the invariant back from TLC's words
+            Self::InvariantLevel { invariant } => {
+                write!(f, "{INVARIANT_LEVEL}{invariant}{INVARIANT_LEVEL_END}")
+            }
+            Self::Tautology => f.write_str(TAUTOLOGY),
+            // the CLI reads the property and TLC's error back from this text
+            Self::Temporal { property, message } => write!(f, "{TEMPORAL}{property}: {message}"),
             // the CLI reads the numeral and where it was back from this text
             Self::TooBig { numeral, in_cfg } => {
                 let place = if *in_cfg { " in the cfg" } else { "" };
@@ -297,6 +319,18 @@ impl std::error::Error for Rejected {}
 
 /// TLC's words for a numeral outside its 32-bit integers
 pub const TOO_BIG: &str = "TLC can't handle a number this big";
+
+/// TLC's words for an INVARIANT above state level, around the invariant's name
+pub const INVARIANT_LEVEL: &str = "The invariant ";
+pub const INVARIANT_LEVEL_END: &str =
+    " is not a state predicate (one with no primes or temporal operators).";
+
+/// TLC's words for PROPERTYs whose negation is unsatisfiable by its simplification
+pub const TAUTOLOGY: &str = "Temporal formula is a tautology (its negation is unsatisfiable).";
+
+/// How the generator words a PROPERTY whose constant part TLC fails to evaluate, before the
+/// property's name and TLC's error
+pub const TEMPORAL: &str = "Evaluating a constant part of the temporal formula failed in PROPERTY ";
 
 /// `--tlc-ints`: the first numeral of `m`, or of a module nested in it, outside TLC's 32-bit
 /// integers; a numeral is never negative, as `-` is an operator
@@ -673,7 +707,7 @@ fn load(
         }
         // the group keeps one namespace too: a LOCAL definition of a module M extends may share
         // its name with one of M's, and each module reads its own
-        let renamed = rename_local_clashes(&mut group, uses, &inst.module).renamed;
+        let renamed = rename_local_clashes(&mut group, uses, &inst.module, &HashSet::new()).renamed;
         // a parameter that names a variable of M is that variable's substitution
         let ps = match params.get(&inst.name) {
             Some(ps) => match pinst::variable_params(&inst, ps, &group) {
@@ -837,6 +871,19 @@ fn load(
                     hidden,
                     origins,
                 });
+                // a bare INSTANCE's copies are this module's, whoever copied them before
+                if prefix.is_empty() {
+                    m.copied_by.extend(
+                        x.defs
+                            .iter()
+                            .skip(subs)
+                            .map(|d| (d.name.clone(), m.name.clone())),
+                    );
+                } else {
+                    m.copied_by.extend(x.copied_by);
+                    m.named_copies
+                        .extend(x.defs.iter().skip(subs).map(|d| d.name.clone()));
+                }
                 m.defs.extend(x.defs);
                 m.origins.extend(x.origins);
             }
@@ -1039,8 +1086,13 @@ enum Scope {
 /// another definition of it. Across a whole module, the definitions an INSTANCE expansion
 /// copied keep any other module's x: only an expansion that defines x reads the module's.
 /// `root` is the spec's root module, or the instantiated module when `modules` is an
-/// INSTANCE's group
-fn rename_local_clashes(modules: &mut [Module], uses: &mut Uses, root: &str) -> LocalRenames {
+/// INSTANCE's group, and `replaced` the names the cfg replaces in the root module's scope
+fn rename_local_clashes(
+    modules: &mut [Module],
+    uses: &mut Uses,
+    root: &str,
+    replaced: &HashSet<&str>,
+) -> LocalRenames {
     let Uses {
         locals,
         declared,
@@ -1105,7 +1157,10 @@ fn rename_local_clashes(modules: &mut [Module], uses: &mut Uses, root: &str) -> 
             let x = &d.name;
             // a standard module's operator, which the evaluator computes natively under its
             // name, is a definition of the name too
-            let clashes = bodies[x].len() > 1 || standard_defs.contains(x);
+            // and a name the cfg replaces in the root module's scope, which leaves this LOCAL
+            // definition as written however alike the two are
+            let clashes =
+                bodies[x].len() > 1 || standard_defs.contains(x) || replaced.contains(x.as_str());
             if !clashes || declared.contains(x) || substitutes.contains(x) {
                 continue;
             }
@@ -1213,6 +1268,11 @@ fn rename_local_clashes(modules: &mut [Module], uses: &mut Uses, root: &str) -> 
         renamed_names.insert((m.name.clone(), x.clone()));
         // each definition of either name keeps its own origin, so a scoped override finds it;
         // the module's own definitions have none
+        let by = m.copied_by.remove(&x).or_else(|| m.copied_by.remove(&y));
+        // the definition renamed y is the named copy x was
+        if m.named_copies.remove(&x) {
+            m.named_copies.insert(y.clone());
+        }
         for n in [&x, &y] {
             m.origins.remove(n);
             let own = (m.name.clone(), n.clone());
@@ -1223,6 +1283,9 @@ fn rename_local_clashes(modules: &mut [Module], uses: &mut Uses, root: &str) -> 
                 .find(|(d, o)| d.name == *n && **o != own)
             {
                 m.origins.insert(n.clone(), o.1.clone());
+                if let Some(by) = &by {
+                    m.copied_by.insert(n.clone(), by.clone());
+                }
             }
         }
         // the bookkeeping follows the definition; a module-wide rename leaves no x in this
@@ -1323,8 +1386,261 @@ fn check_identity(modules: &[Module], identity: &[(String, String)]) -> Result<(
     Ok(())
 }
 
+/// Checks the cfg's INVARIANTs as TLC does first of all the cfg's names
+/// (`SpecProcessor.processConfigInvariants`), in the cfg's order: each must be defined; one
+/// TLC bounds at constant level once the cfg's values and substitutions are in place was
+/// evaluated at startup and must be TRUE; SANY must level any other's definition, or the one
+/// the cfg substitutes for it, at most a state predicate
+fn check_invariants(
+    g: &Gen,
+    cfg: &cfg::Base,
+    levels: &HashMap<String, Level>,
+    held: &HashSet<&str>,
+    valued: &HashMap<String, String>,
+) -> Result<()> {
+    for n in &cfg.invariants {
+        if let Some(v) = valued.get(n) {
+            return Err(config_error(format!(
+                "The invariant of {n} is equal to {v}"
+            )));
+        }
+        if g.cfg_def(n).is_none() {
+            return Err(config_error(format!(
+                "the INVARIANT {n} named in the cfg is not defined in the spec"
+            )));
+        }
+        let r = g.subst.get(n.as_str()).map_or(n.as_str(), String::as_str);
+        if g.defs.get(r).is_some_and(|d| !d.params.is_empty()) {
+            return Err(config_error(format!(
+                "the INVARIANT {n} takes arguments, and TLC requires one that takes none"
+            )));
+        }
+        if let Some(body) = constant_check(g, held, n) {
+            constant_value(g, "invariant", n, body)?;
+            continue;
+        }
+        if levels.get(r).is_some_and(|l| *l >= Level::Action) {
+            return Err(Rejected::InvariantLevel {
+                invariant: n.clone(),
+            }
+            .into());
+        }
+    }
+    Ok(())
+}
+
+/// Checks the cfg's INIT and NEXT as TLC does after its INVARIANTs
+/// (`SpecProcessor.processConfigInitAndNext`): each must be defined, take no arguments and
+/// not be a value, which a cfg value, a `<-` of a constant the cfg gives one, or a definition
+/// TLC computes at constant level at startup each makes it
+fn check_init_next(g: &Gen, cfg: &cfg::Base, held: &HashSet<&str>) -> Result<()> {
+    for (what, kind, n) in [
+        ("INIT", "initial predicate", &cfg.init),
+        ("NEXT", "next state action", &cfg.next),
+    ] {
+        let Some(n) = n else { continue };
+        let r = g.subst.get(n.as_str()).map_or(n.as_str(), String::as_str);
+        let given = |x: &str| cfg.constants.iter().any(|(c, _)| c == x);
+        let constant = given(n)
+            || given(r)
+            || constant_check(g, held, n)
+                .is_some_and(|body| matches!(startup_value(g, body), Startup::Value(_)));
+        if constant {
+            return Err(config_error(format!(
+                "The {kind} {n} cannot be a constant."
+            )));
+        }
+        let Some(d) = g.cfg_def(n) else {
+            return Err(config_error(format!(
+                "the {what} {n} named in the cfg is not defined in the spec"
+            )));
+        };
+        if !d.params.is_empty() {
+            return Err(config_error(format!(
+                "TLC requires {kind} not to take any argument, but one was given: {n}"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Checks the cfg's SPECIFICATION as TLC does after its INVARIANTs and before its PROPERTYs
+/// (`SpecProcessor.processConfig`): TLC refuses one it holds a value for, a cfg value or a
+/// constant it computes at startup, with that value, and else requires a definition taking
+/// no arguments
+fn check_specification(g: &Gen, cfg: &cfg::Base, held: &HashSet<&str>) -> Result<()> {
+    let Some(s) = &cfg.spec else { return Ok(()) };
+    let r = g.subst.get(s.as_str()).map_or(s.as_str(), String::as_str);
+    let value = |x: &str| cfg.constants.iter().find(|(c, _)| c == x).map(|(_, v)| v);
+    if let Some(v) = value(s).or_else(|| value(r)) {
+        return Err(config_error(format!("The value of {s} is equal to {v}")));
+    }
+    if let Some(body) = constant_check(g, held, s) {
+        match startup_value(g, body) {
+            Startup::Value(v) => {
+                return Err(config_error(format!("The value of {s} is equal to {v}")));
+            }
+            Startup::Error(m) => {
+                return Err(Rejected::Init(format!(
+                    "{INIT_EVAL_ERROR}: evaluating the SPECIFICATION {s} raises TLC's error{m}"
+                ))
+                .into());
+            }
+            Startup::Unknown => {}
+        }
+    }
+    let Some(d) = g.cfg_def(s) else {
+        return Err(config_error(format!(
+            "the SPECIFICATION {s} named in the cfg is not defined in the spec"
+        )));
+    };
+    if !d.params.is_empty() {
+        return Err(config_error(format!(
+            "TLC requires {s} not to take any argument."
+        )));
+    }
+    Ok(())
+}
+
+/// What TLC does with a behavior that has no next-state action: it refuses the cfg when it
+/// has invariants to check on states, and otherwise computes the initial states and stops at
+/// the first step, which the generator does not reproduce
+fn missing_next(cfg: &cfg::Base) -> color_eyre::Report {
+    if cfg.invariants.is_empty() {
+        eyre!("the cfg gives no next-state action, where TLC stops at the first step")
+    } else {
+        config_error("The configuration file did not specify the next state predicate.")
+    }
+}
+
+/// Checks the cfg's CONSTRAINTs and ACTION_CONSTRAINTs as TLC does after its PROPERTYs
+/// (`SpecProcessor.processModelConstraints`, `processActionConstraints`): each must be
+/// TRUE where TLC holds a value for it, a cfg value or a constant TLC computes at startup,
+/// or else a definition taking no arguments. A standard operator is a Java method to TLC,
+/// which is no constraint whatever value the cfg gives it
+fn check_constraints(
+    g: &Gen,
+    modules: &[Module],
+    cfg: &cfg::Base,
+    held: &HashSet<&str>,
+    standard_defs: &HashSet<String>,
+) -> Result<()> {
+    let user = |n: &str| modules.iter().any(|m| m.defs.iter().any(|d| d.name == n));
+    let declared = |n: &str| modules.iter().any(|m| m.constants.iter().any(|c| c == n));
+    let value = |n: &str| cfg.constants.iter().find(|(c, _)| c == n).map(|(_, v)| v);
+    for (what, names) in [
+        ("constraint", &cfg.constraints),
+        ("action constraint", &cfg.action_constraints),
+    ] {
+        for n in names {
+            let has = |v: &dyn std::fmt::Display| {
+                config_error(format!("The {what} of {n} is equal to {v}"))
+            };
+            let sub = cfg
+                .substitutions
+                .iter()
+                .find(|(x, _)| x == n)
+                .map(|(_, y)| y.as_str());
+            // what TLC holds for n: n's own value or definition, or what `n <- y` reads; the
+            // definitions the generator adds for the cfg (`[=]Len/1`) stand for n itself
+            let r = match sub {
+                Some(y) if !y.starts_with('[') && (declared(y) || user(y)) => y,
+                Some(_) | None => n.as_str(),
+            };
+            let standard = !user(r) && !declared(r) && standard_defs.contains(r);
+            if standard {
+                return Err(has(&format!("the Java method {r}")));
+            }
+            if let Some(v) = value(r) {
+                if *v != cfg::Value::Bool(true) {
+                    return Err(has(v));
+                }
+                continue;
+            }
+            if g.defs.get(r).is_some_and(|d| !d.params.is_empty()) {
+                return Err(config_error(format!(
+                    "TLC requires {what} not to take any argument, but one was given: {n}"
+                )));
+            }
+            if let Some(body) = constant_check(g, held, n)
+                && let Startup::Value(c) = startup_value(g, body)
+                && c != CV::Bool(true)
+            {
+                return Err(has(&c));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Refuses the PROPERTYs as TLC does before it checks the ASSUMEs: a `\A` over an empty
+/// domain where TLC splits them as it reads the cfg, a tautology or a constant part that fails
+/// to evaluate as it builds the liveness tableau. A PROPERTY the liveness pass cannot take
+/// is left to it
+fn check_tableau(
+    g: &Gen,
+    cfg: &cfg::Base,
+    startup_true: &HashSet<&str>,
+    spec_temporal: &[SpecTemporal],
+    skip_liveness: bool,
+) -> Result<()> {
+    // TLC builds the tableau from the SPECIFICATION's temporal conjuncts before the
+    // PROPERTYs (`Liveness.parseLiveness`), so an error in one stops it first
+    if !skip_liveness
+        && let (Some(s), Some(message)) = (
+            &cfg.spec,
+            spec_temporal
+                .iter()
+                .find_map(|t| liveness::Live::tlc_error_in(g, t.ast())),
+        )
+    {
+        return Err(Rejected::Temporal {
+            property: s.clone(),
+            message,
+        }
+        .into());
+    }
+    if let Some(SpecTemporal::Unsupported(_, why)) = spec_temporal
+        .iter()
+        .find(|t| matches!(t, SpecTemporal::Unsupported(..)))
+    {
+        bail!("{why}");
+    }
+    if skip_liveness {
+        return Ok(());
+    }
+    let temporal: Vec<(&String, &Def)> = cfg
+        .properties
+        .iter()
+        .filter(|n| !startup_true.contains(n.as_str()))
+        .filter_map(|n| Some((n, g.cfg_def(n)?)))
+        .filter(|(_, d)| d.params.is_empty() && !g.boxed_state_preds(&d.body, &mut Vec::new()))
+        .collect();
+    if temporal
+        .iter()
+        .any(|(_, d)| liveness::Live::empty_forall(g, &d.body, &None))
+    {
+        return Err(Rejected::Tautology.into());
+    }
+    let mut live = liveness::Live {
+        classify: true,
+        ..Default::default()
+    };
+    let mut whole = true;
+    for (n, d) in temporal {
+        whole &= live.property(g, n, &d.body, &None).is_ok();
+        if let Some((property, message)) = live.tlc_error.take() {
+            return Err(Rejected::Temporal { property, message }.into());
+        }
+    }
+    if whole && live.tautology() {
+        return Err(Rejected::Tautology.into());
+    }
+    Ok(())
+}
+
 /// Checks that the spec defines every operator the cfg names, as TLC does while it reads the
-/// cfg, before it evaluates any ASSUME
+/// cfg, before it evaluates any ASSUME; the INVARIANTs come first, in `check_invariants`
 fn check_cfg_names(g: &Gen, cfg: &cfg::Base) -> Result<()> {
     let mut named: Vec<(&str, &String)> = Vec::new();
     for (what, ns) in [
@@ -1332,7 +1648,6 @@ fn check_cfg_names(g: &Gen, cfg: &cfg::Base) -> Result<()> {
         ("INIT", cfg.init.as_slice()),
         ("NEXT", cfg.next.as_slice()),
         ("PROPERTY", &cfg.properties[..]),
-        ("INVARIANT", &cfg.invariants[..]),
         ("CONSTRAINT", &cfg.constraints[..]),
         ("ACTION_CONSTRAINT", &cfg.action_constraints[..]),
         ("SYMMETRY", cfg.symmetry.as_slice()),
@@ -1340,12 +1655,21 @@ fn check_cfg_names(g: &Gen, cfg: &cfg::Base) -> Result<()> {
     ] {
         named.extend(ns.iter().map(|n| (what, n)));
     }
-    match named.into_iter().find(|(_, n)| g.cfg_def(n).is_none()) {
-        Some((what, n)) => Err(config_error(format!(
+    if let Some((what, n)) = named.into_iter().find(|(_, n)| g.cfg_def(n).is_none()) {
+        return Err(config_error(format!(
             "the {what} {n} named in the cfg is not defined in the spec"
-        ))),
-        None => Ok(()),
+        )));
     }
+    if let Some(n) = cfg
+        .properties
+        .iter()
+        .find(|n| g.cfg_def(n).is_some_and(|d| !d.params.is_empty()))
+    {
+        return Err(config_error(format!(
+            "the PROPERTY {n} takes arguments, and TLC refuses that (\"TLC requires {n} not to take any argument\")"
+        )));
+    }
+    Ok(())
 }
 
 /// The cfg's invariants and constraints as names, which `checked` hands out for one TLC
@@ -1393,68 +1717,87 @@ fn startup_value(g: &Gen, body: &Ast) -> Startup {
     }
 }
 
-/// The body of definition `r` when TLC computes it once at startup as a constant: it has no
-/// parameters and its level is constant. TLC decides that by a bound on the level that counts
-/// every argument (`reach`), so `Inv == Range(<<x>>) # {0}` is evaluated on states though
-/// SANY finds it constant when Range ignores its argument
-fn startup_constant<'a>(g: &Gen<'a>, levels: &HashMap<String, Level>, r: &str) -> Option<&'a Ast> {
+/// The body of the definition the cfg's name `n` stands for, its substitution applied, when
+/// TLC computes it once at startup as a constant: it has no parameters and TLC bounds it at
+/// constant level once the cfg's values and substitutions are in place (`level::of_def`),
+/// counting every argument, so `Inv == Range(<<x>>) # {0}` is evaluated on states though
+/// SANY finds it constant when Range ignores its argument. A numeral or string literal is
+/// none, as TLC never evaluates it ahead
+fn startup_constant<'a>(g: &Gen<'a>, n: &str) -> Option<&'a Ast> {
+    let r = g.subst.get(n).map_or(n, String::as_str);
     let d = g.defs.get(r)?;
-    (levels.get(r) == Some(&Level::Constant)
-        && d.params.is_empty()
-        && !reach(r, g, &mut HashMap::new()).1)
+    // TLC leaves a numeral or string literal a definition, which it evaluates on states
+    let literal = matches!(d.body, Ast::Num(_) | Ast::Str(_));
+    (!literal && d.params.is_empty() && level::of_def(g, n) == level::Bound::Constant)
         .then_some(&d.body)
 }
 
-/// Whether the cfg's INVARIANT or PROPERTY `n` is a constant-level definition, which TLC
-/// evaluates once at startup rather than on states
-fn constant_check<'a>(
-    g: &Gen<'a>,
-    levels: &HashMap<String, Level>,
-    constants: &HashSet<&str>,
-    n: &str,
-) -> Option<&'a Ast> {
-    if constants.contains(n) {
+/// Whether the cfg's INVARIANT or PROPERTY `n` is a definition TLC bounds at constant level
+/// once the cfg's values and substitutions are in place, which it evaluates once at startup
+/// rather than on states. `held` are the names TLC reads as the spec declared or defined them:
+/// a declared constant, which a definition the cfg substitutes for it replaces on every
+/// state, and a definition a module-scoped value or substitution replaces, which TLC keeps
+/// out of the table it reads the cfg's names from
+fn constant_check<'a>(g: &Gen<'a>, held: &HashSet<&str>, n: &str) -> Option<&'a Ast> {
+    if held.contains(n) {
         return None;
     }
-    startup_constant(g, levels, g.subst.get(n).map_or(n, String::as_str))
+    startup_constant(g, n)
 }
 
-/// Refuses a constant-level INVARIANT or PROPERTY whose value is not TRUE, as TLC does once,
-/// at startup, before it computes any state ("The invariant of Inv is equal to FALSE")
-fn check_constant_checks(
+/// Refuses a constant-level PROPERTY whose value is not TRUE, as TLC does as it reads the
+/// cfg's PROPERTYs, after its INVARIANTs and before it builds the liveness tableau. Gives the
+/// PROPERTYs found TRUE, which TLC drops before it builds the tableau, as it does
+/// `\A i \in {} : i = i`
+fn check_constant_properties<'c>(
     g: &Gen,
-    cfg: &cfg::Base,
-    levels: &HashMap<String, Level>,
-    constants: &HashSet<&str>,
-) -> Result<()> {
-    for (what, names) in [
-        ("invariant", &cfg.invariants),
-        ("property", &cfg.properties),
-    ] {
-        for n in names {
-            // TLC checks at startup only a definition the cfg names; a constant replaced by
-            // one is checked on every state
-            let Some(body) = constant_check(g, levels, constants, n) else {
-                continue;
-            };
-            match startup_value(g, body) {
-                // a value that is no Boolean fails TLC's evaluation of the check instead,
-                // which the initial states' check reports as TLC does
-                Startup::Value(c) if c == CV::Bool(false) => {
-                    return Err(config_error(format!("The {what} of {n} is equal to {c}")));
-                }
-                // TLC raises the error evaluating it at startup, before any successor
-                Startup::Error(m) => {
-                    return Err(Rejected::Init(format!(
-                        "{INIT_EVAL_ERROR}: evaluating the {what} {n} raises TLC's error{m}"
-                    ))
-                    .into());
-                }
-                _ => {}
-            }
+    cfg: &'c cfg::Base,
+    held: &HashSet<&str>,
+    valued: &HashMap<String, String>,
+) -> Result<HashSet<&'c str>> {
+    let mut startup_true = HashSet::new();
+    for n in &cfg.properties {
+        if let Some(v) = valued.get(n) {
+            return Err(config_error(format!("The property of {n} is equal to {v}")));
+        }
+        // TLC checks at startup only a definition the cfg names; a constant replaced by one
+        // is checked on every state
+        if let Some(body) = constant_check(g, held, n)
+            && constant_value(g, "property", n, body)?
+        {
+            startup_true.insert(n.as_str());
         }
     }
-    Ok(())
+    Ok(startup_true)
+}
+
+/// Refuses the constant-level INVARIANT or PROPERTY `n` whose value TLC computed at startup
+/// and found not TRUE ("The invariant of Inv is equal to FALSE"), or failed to compute; true
+/// where it is TRUE
+fn constant_value(g: &Gen, what: &str, n: &str, body: &Ast) -> Result<bool> {
+    match startup_value(g, body) {
+        Startup::Value(CV::Bool(true)) => Ok(true),
+        // TLC holds any constant value in place of the definition and refuses one that is not
+        // TRUE, a value that is no Boolean too
+        Startup::Value(c) => Err(config_error(format!("The {what} of {n} is equal to {c}"))),
+        // TLC raises the error evaluating it at startup, before any successor
+        Startup::Error(m) => Err(Rejected::Init(format!(
+            "{INIT_EVAL_ERROR}: evaluating the {what} {n} raises TLC's error{m}"
+        ))
+        .into()),
+        _ => Ok(false),
+    }
+}
+
+/// Computes the constant definitions TLC computes as it processes the spec, before it reads
+/// the cfg's INVARIANTs and long before the ASSUMEs, so what they print, draw and write comes
+/// first; one it cannot compute is computed at its use instead
+fn evaluate_startup(g: &Gen) {
+    g.builtins.set_startup(true);
+    for n in &g.startup {
+        let _ = g.ev(&mut Cx::default(), &None, &Ast::Ident(n.clone()));
+    }
+    g.builtins.set_startup(false);
 }
 
 /// Checks the ASSUMEs of the root module and of those it extends, as TLC does before it
@@ -1464,13 +1807,6 @@ fn check_constant_checks(
 /// the generator does not reproduce, refuses the model as unsupported, since a search that ran
 /// without it could pass where TLC fails
 fn check_assumes<'a>(g: &Gen<'a>, modules: &'a [Module]) -> Result<()> {
-    // TLC computes its constant definitions before the ASSUMEs, so what they print, draw
-    // and write comes first; one it cannot compute is computed at its use instead
-    g.builtins.set_startup(true);
-    for n in &g.startup {
-        let _ = g.ev(&mut Cx::default(), &None, &Ast::Ident(n.clone()));
-    }
-    g.builtins.set_startup(false);
     for m in modules {
         for a in &m.assumes {
             let at = format!("{} of module {}", a.range, m.name);
@@ -1652,12 +1988,7 @@ fn report_effects(io: Option<&const_eval::Io>) {
 /// Checks a cfg with no behavior, which TLC runs only to check the ASSUMEs: it names nothing
 /// else to check, every constant has a value, and every instance loaded, since TLC stops on any
 /// of these before the ASSUMEs
-fn check_no_behavior(
-    modules: &[Module],
-    defs: &HashMap<String, &Def>,
-    cfg: &cfg::Base,
-    skipped: &[String],
-) -> Result<()> {
+fn check_no_behavior(modules: &[Module], cfg: &cfg::Base, skipped: &[String]) -> Result<()> {
     let listed = [
         ("INVARIANT", cfg.invariants.len()),
         ("PROPERTY", cfg.properties.len()),
@@ -1673,17 +2004,13 @@ fn check_no_behavior(
     if let Some(m) = skipped.first() {
         bail!("INSTANCE {m} did not load or expand");
     }
-    check_constants(modules, defs, cfg)
+    check_constants(modules, cfg)
 }
 
 /// Checks that the cfg gives every constant of the root module and the modules it extends a
-/// value, a replacement or a table, and replaces only by definitions, as TLC requires before
-/// it checks anything
-fn check_constants(
-    modules: &[Module],
-    defs: &HashMap<String, &Def>,
-    cfg: &cfg::Base,
-) -> Result<()> {
+/// value, a replacement or a table, as TLC requires before it checks anything; `subst`
+/// checks the substitutions themselves
+fn check_constants(modules: &[Module], cfg: &cfg::Base) -> Result<()> {
     let given: BTreeSet<&str> = cfg
         .constants
         .iter()
@@ -1698,33 +2025,6 @@ fn check_constants(
         return Err(config_error(format!(
             "constant {c} has no value in the cfg"
         )));
-    }
-    // TLC replaces only a constant or a definition, not a variable or a name it cannot find;
-    // an operator symbol, such as `+`, is left to the standard modules TLC builds in
-    let declared = |n: &str| {
-        // a variable is never replaced, whatever standard operator it is named after
-        !modules.iter().any(|m| m.variables.iter().any(|v| v == n))
-            && (defs.contains_key(n)
-                || modules.iter().any(|m| m.constants.iter().any(|c| c == n))
-                || STANDARD_OPS.contains(&n)
-                || !n.chars().all(|c| c.is_alphanumeric() || c == '_'))
-    };
-    if let Some((x, _)) = cfg.substitutions.iter().find(|(x, _)| !declared(x)) {
-        return Err(config_error(format!(
-            "the cfg replaces {x}, which the spec neither declares as a constant nor defines, and TLC refuses that (\"the identifier {x} does not appear in the specification\")"
-        )));
-    }
-    if let Some((x, y)) = cfg
-        .substitutions
-        .iter()
-        .find(|(_, y)| !defs.contains_key(y.as_str()))
-    {
-        let variable = modules.iter().any(|m| m.variables.contains(y));
-        return Err(config_error(if variable {
-            format!("the cfg substitutes the variable {y} for {x}, which TLC refuses as undefined")
-        } else {
-            format!("the cfg substitutes {y}, which is not defined, for {x}")
-        }));
     }
     Ok(())
 }
@@ -2344,10 +2644,20 @@ struct Front {
     /// The definition the cfg's VIEW names (through a `<-`) as its module wrote it: TLC
     /// takes the view's body from there, past the cfg's module-scoped overrides
     view_written: Option<Rc<Def>>,
+    /// The definitions of the cfg's INIT and NEXT as their module wrote them, where a
+    /// module-scoped override replaces the body every use reads but not the one TLC
+    /// computes the behavior from
+    init_next_written: HashMap<String, Rc<Def>>,
     /// The order TLC sorts strings and model values in
     order: stage::TlcOrder,
     /// The constant function each cfg table `F(a, b) = v` became, by its constant's name
     tables: Vec<(String, CV)>,
+    /// The cfg's value other than TRUE for each INVARIANT or PROPERTY it names, which TLC
+    /// refuses where it reaches the name
+    valued: HashMap<String, String>,
+    /// The names in the root's scope whose definition a module-scoped override replaces,
+    /// which TLC checks on states rather than at startup
+    root_overridden: HashSet<String>,
 }
 
 /// Loads and checks `args.spec` and reads `args.cfg`, refusing what the generator does not
@@ -2362,7 +2672,7 @@ fn front(args: &Args) -> Result<Front> {
     let mut sources = check_spec(args, &mut uses)?;
     let cfg::Cfg {
         base: mut cfg,
-        scoped_values,
+        mut scoped_values,
     } = parsed.lower()?;
     load(&sources, &name, &mut modules, &mut uses, &mut skipped)?;
     check_identity(&modules, &uses.identity)?;
@@ -2372,8 +2682,82 @@ fn front(args: &Args) -> Result<Front> {
         .any(|d| writes_cdot(&d.body));
     // before the cfg's scoped overrides, which find a renamed definition by its origin and
     // then put the root module's names into it
-    let shared = rename_local_clashes(&mut modules, &mut uses, &name).shared;
-    let view_written = cfg.view.as_ref().and_then(|n| {
+    // the names the cfg replaces by a value or an unscoped `<-`, in the root module's scope only
+    let replaced: HashSet<&str> = cfg
+        .constants
+        .iter()
+        .map(|(n, _)| n.as_str())
+        .chain(cfg.substitutions.iter().map(|(x, _)| x.as_str()))
+        .collect();
+    let shared = rename_local_clashes(&mut modules, &mut uses, &name, &replaced).shared;
+    check_symbol_spellings(&cfg)?;
+    let scopes = subst::Scopes::new(&sources.modules, &sources.standard, &name);
+    scopes.check(&cfg).map_err(config_error)?;
+    if let Some((what, n)) = scopes.hidden(&cfg) {
+        return Err(config_error(format!(
+            "the {what} {n} named in the cfg is LOCAL to a module the root extends, so TLC finds no such definition (\"specified in the configuration file is not defined in the specification\")"
+        )));
+    }
+    // TLC sets an unscoped value or `<-` on the root's declaration itself, which its lookup
+    // reads before the body a module-scoped one replaces, so the scoped one is shadowed
+    let unscoped: HashSet<&str> = cfg
+        .substitutions
+        .iter()
+        .map(|(x, _)| x.as_str())
+        .chain(cfg.constants.iter().map(|(x, _)| x.as_str()))
+        .collect();
+    let shadowed = |m: &str, x: &str| {
+        unscoped.contains(x)
+            && scopes
+                .root_node(x)
+                .is_some_and(|r| scopes.node(m, x) == Some(r))
+    };
+    let scoped = std::mem::take(&mut cfg.scoped_substitutions)
+        .into_iter()
+        .filter(|(m, x, _)| !shadowed(m, x))
+        .collect();
+    cfg.scoped_substitutions = last_scoped(&scopes, scoped, |(m, x, _)| (m.as_str(), x.as_str()))?;
+    // TLC applies every module-scoped substitution after every module-scoped value, so a
+    // substitution of the same declaration wins
+    let substituted: Vec<Option<subst::DeclId>> = cfg
+        .scoped_substitutions
+        .iter()
+        .map(|(m, x, _)| scopes.node(m, x))
+        .collect();
+    let values = std::mem::take(&mut scoped_values)
+        .into_iter()
+        .filter(|s| !shadowed(&s.module, &s.name))
+        .filter(|s| {
+            let node = scopes.node(&s.module, &s.name);
+            node.is_none() || !substituted.contains(&node)
+        })
+        .collect();
+    scoped_values = last_scoped(&scopes, values, |s| (s.module.as_str(), s.name.as_str()))?;
+    drop(unscoped);
+    // a module-scoped override reaches the root's own definition only where both modules'
+    // scopes name the same declaration, as through EXTENDS; another module's definition of
+    // that name, such as an instance's, leaves the root's as it was written
+    let root_overridden: HashSet<String> = cfg
+        .scoped_substitutions
+        .iter()
+        .map(|(m, x, _)| (m.as_str(), x.as_str()))
+        .chain(
+            scoped_values
+                .iter()
+                .map(|s| (s.module.as_str(), s.name.as_str())),
+        )
+        .filter(|&(m, x)| {
+            scopes
+                .root_node(x)
+                .is_some_and(|r| scopes.node(m, x) == Some(r))
+        })
+        .map(|(_, x)| x.to_string())
+        .collect();
+    refuse_written_reads(&modules, &cfg, &root_overridden, &sources.levels)?;
+    resolve_standard_substitutions(&mut modules, &scopes, &mut cfg, &uses.standard_defs)?;
+    // the definition the cfg names (through a `<-`) as its module wrote it, before the
+    // module-scoped overrides replace its body
+    let written = |n: &String| {
         let r = cfg
             .substitutions
             .iter()
@@ -2385,14 +2769,26 @@ fn front(args: &Args) -> Result<Front> {
             .flat_map(|m| &m.defs)
             .rfind(|d| d.name == *r)
             .cloned()
-    });
-    for (m, x, y) in &cfg.scoped_substitutions {
+    };
+    let view_written = cfg.view.as_ref().and_then(written);
+    let init_next_written: HashMap<String, Rc<Def>> = cfg
+        .init
+        .iter()
+        .chain(&cfg.next)
+        .filter(|n| root_overridden.contains(*n))
+        .filter_map(|n| Some((n.clone(), written(n)?)))
+        .collect();
+    for (m, x, y) in &mut cfg.scoped_substitutions {
+        // `x <-[M] TRUE` names the built-in operator as an unscoped one does
+        if let Some(def) = cfg::install_builtin_subst(&mut modules, x, y) {
+            *y = def;
+        }
         if let Some((_, n)) = shared.iter().find(|(om, _)| om == m) {
             bail!(
                 "CONSTANT {x} <-[{m}] {y}: a module holds {m}'s {n} and another of that name (a LOCAL definition), which the generator cannot tell apart"
             );
         }
-        scope_subst(&mut modules, m, x, y)?;
+        scope_subst(&mut modules, &scopes, m, x, y)?;
     }
     for s in &scoped_values {
         // TLC lets the substitution override the value, in either order
@@ -2423,33 +2819,37 @@ fn front(args: &Args) -> Result<Front> {
         }
         cfg::scope_value(&mut modules, &uses.instance_params, s).map_err(|e| eyre!(e))?;
     }
-    // a PROPERTY or INVARIANT naming a declared constant the cfg gives a value, rather than
-    // a definition: TLC checks it once, at startup, ignoring one equal to TRUE and refusing
-    // any other value. A `<-` for the constant wins over its value, and the name is then
-    // checked on every state like a definition; a value for a name the spec does not declare
-    // leaves the name undefined
-    for (what, names) in [
-        ("property", &mut cfg.properties),
-        ("invariant", &mut cfg.invariants),
-    ] {
-        let mut refused = None;
+    // a PROPERTY or INVARIANT naming a declared constant or a definition the cfg gives a
+    // value: TLC checks it once, at startup, ignoring one equal to TRUE and refusing any
+    // other value where it reaches the name. A `<-` for the constant wins over its value,
+    // and the name is then checked on every state like a definition; a value for a name the
+    // spec does not declare leaves the name undefined
+    let mut valued = HashMap::new();
+    for names in [&mut cfg.properties, &mut cfg.invariants] {
         names.retain(|n| {
-            let declared = modules.iter().any(|m| m.constants.iter().any(|c| c == n));
-            if !declared || cfg.substitutions.iter().any(|(x, _)| x == n) {
+            // TLC holds the value for a definition the cfg gives one as for a constant
+            let declared = modules
+                .iter()
+                .any(|m| m.constants.iter().any(|c| c == n) || m.defs.iter().any(|d| d.name == *n));
+            if !declared {
                 return true;
             }
-            match cfg.constants.iter().find(|(c, _)| c == n) {
+            // `n <- y` holds what TLC holds for y: the cfg's value of a declared constant y,
+            // and otherwise y's definition, checked like any
+            let held = match cfg.substitutions.iter().find(|(x, _)| x == n) {
+                Some((_, y)) if modules.iter().any(|m| m.constants.contains(y)) => y,
+                Some(_) => return true,
+                None => n,
+            };
+            match cfg.constants.iter().find(|(c, _)| c == held) {
                 Some((_, cfg::Value::Bool(true))) => false,
                 Some((_, v)) => {
-                    refused.get_or_insert_with(|| format!("The {what} of {n} is equal to {v}"));
+                    valued.insert(n.clone(), v.to_string());
                     true
                 }
                 None => true,
             }
         });
-        if let Some(m) = refused {
-            return Err(config_error(m));
-        }
     }
     // `x <- FALSE` and the like name a built-in operator, which a definition stands for
     for (x, y) in &mut cfg.substitutions {
@@ -2474,6 +2874,60 @@ fn front(args: &Args) -> Result<Front> {
         tables.push((cfg::table_name(&t.name), CV::fun(graph.collect())));
         cfg.substitutions.push((t.name, def));
     }
+    // a value for a name only a LOCAL definition of a module the root extends has names
+    // nothing TLC sees, and the definition keeps its body
+    cfg.constants.retain(|(n, _)| {
+        let declared = modules.iter().any(|m| m.constants.contains(n));
+        let defined = modules.iter().any(|m| m.defs.iter().any(|d| d.name == *n));
+        declared || !defined || scopes.root_defines(n)
+    });
+    // a definition of the root module's scope the cfg gives a value is that value wherever
+    // it is applied, whatever arguments it takes, as TLC holds the value in place of the
+    // definition; a `<-` for the name wins
+    let mut standard_values = Vec::new();
+    for (n, v) in &cfg.constants {
+        if cfg.substitutions.iter().any(|(x, _)| x == n) {
+            continue;
+        }
+        let name = cfg::def_value_name(n);
+        // only the definition the root module's scope names, and its INSTANCE copies, as
+        // TLC overrides that one node: a LOCAL definition of the same name in a module the
+        // root extends keeps its body
+        let held = scopes
+            .root_node(n)
+            .map(|id| held_defs(&modules, &id, Overrides::Declaration))
+            .unwrap_or_default();
+        let mut found = !held.is_empty();
+        for (i, j) in held {
+            let d = &mut modules[i].defs[j];
+            *d = Rc::new(Def {
+                name: d.name.clone(),
+                params: d.params.clone(),
+                op_arity: d.op_arity.clone(),
+                body: Ast::Ident(name.clone()),
+            });
+        }
+        // a standard operator the root module's scope holds, such as Len, which no loaded
+        // definition writes: a definition of the root module reading the value replaces it
+        let standard =
+            !found && !modules.iter().any(|m| m.constants.contains(n)) && scopes.root_defines(n);
+        if standard && let Some(root) = modules.last_mut() {
+            let k = scopes.arity(None, n).unwrap_or(0);
+            let def = format!("{name}/{k}");
+            root.defs.push(Rc::new(Def {
+                name: def.clone(),
+                op_arity: vec![0; k],
+                params: (0..k).map(|i| format!("a{i}")).collect(),
+                body: Ast::Ident(name.clone()),
+            }));
+            standard_values.push((n.clone(), def));
+            found = true;
+        }
+        if found {
+            tables.push((name, cfg_cv(v)));
+        }
+    }
+    cfg.substitutions.extend(standard_values);
     // after the cfg's scoped overrides, which can tell apart two definitions that were alike
     check_one_definition(&modules)?;
     if let (Some(v), Some(s)) = (&cfg.view, &cfg.symmetry) {
@@ -2495,8 +2949,11 @@ fn front(args: &Args) -> Result<Front> {
         cdot,
         levels,
         view_written,
+        init_next_written,
         order,
         tables,
+        valued,
+        root_overridden,
     })
 }
 
@@ -2679,8 +3136,11 @@ fn compile_staged(
         cdot,
         levels,
         view_written,
+        init_next_written,
         order,
         tables,
+        valued,
+        root_overridden,
     } = front(args)?;
     let named = checked_names(&cfg);
     let mut g = new_gen(
@@ -2696,15 +3156,8 @@ fn compile_staged(
         const_eval::Builtins::new(builtins_config(args, &cfg, &scoped_values)?, order),
     );
     g.tlc_ints = args.tlc_ints;
-    check_constants(&modules, &g.defs, &cfg)?;
+    check_constants(&modules, &cfg)?;
     let e = |s: String| eyre!(s);
-    // TLC refuses the conflict while it reads the cfg, before it evaluates any ASSUME
-    if cfg.spec.is_some() && (cfg.init.is_some() || cfg.next.is_some()) {
-        return Err(config_error(
-            "the cfg names SPECIFICATION and INIT or NEXT, where TLC takes one or the other",
-        ));
-    }
-    check_cfg_names(&g, &cfg)?;
     // the cfg names the root module's scope: its constants and those of the modules it
     // extends, not those only a named instance declares
     let root_constants: HashSet<&str> = modules
@@ -2712,100 +3165,121 @@ fn compile_staged(
         .flat_map(|m| &m.constants)
         .map(String::as_str)
         .collect();
-    check_substitutions(&g, &cfg.substitutions, &root_constants, &uses.standard_defs)?;
-    // a SPECIFICATION over no variables has no state to compute, so TLC only checks the
-    // ASSUMEs, as it does with no behavior at all
-    let stateless = g.vars.is_empty() && cfg.spec.is_some();
     g.startup = startup_defs(&modules, &g)
         .into_iter()
         .map(String::from)
         .collect();
     // what the constants print and write from here on stands should the round fail
     let io = const_eval::KeepIo::new(&g.builtins);
-    check_assumes(&g, &modules)?;
+    // TLC's startup, in its order: the constant definitions and the substitutions for
+    // constants as it computes them, the cfg's INVARIANTs, its other names, its PROPERTYs,
+    // the liveness tableau, and last the ASSUMEs. The substitutions are checked after the
+    // definitions' writes, as a constant the generator memoizes would otherwise keep what a
+    // file held before them, where TLC computes it again
+    evaluate_startup(&g);
     check_substitutes(&g, &cfg.substitutions, &root_constants)?;
-    check_constant_checks(&g, &cfg, &levels, &root_constants)?;
-    // TLC's registers keep what the ASSUMEs set, so Init and the search start from them
-    for (i, v) in g.builtins.int_registers() {
-        g.rt.seed(i, &v);
+    let held: HashSet<&str> = root_constants
+        .iter()
+        .copied()
+        .chain(root_overridden.iter().map(String::as_str))
+        .collect();
+    check_invariants(&g, &cfg, &levels, &held, &valued)?;
+    // TLC refuses the conflict while it reads the cfg, before it evaluates any ASSUME
+    if cfg.spec.is_some() && (cfg.init.is_some() || cfg.next.is_some()) {
+        return Err(config_error(
+            "the cfg names SPECIFICATION and INIT or NEXT, where TLC takes one or the other",
+        ));
     }
-    let mut fair_src = Vec::new();
+    check_init_next(&g, &cfg, &held)?;
+    check_specification(&g, &cfg, &held)?;
+    // TLC splits the SPECIFICATION as it reads the cfg, after its INVARIANTs and before its
+    // PROPERTYs, and refuses a missing Init or Next only after the PROPERTYs
+    let parts = match (&cfg.spec, &cfg.init, &cfg.next) {
+        (Some(s), _, _) => Some(g.spec_parts(s).map_err(e)?),
+        _ => None,
+    };
+    check_cfg_names(&g, &cfg)?;
+    // a SPECIFICATION over no variables has no state to compute, so TLC only checks the
+    // ASSUMEs, as it does with no behavior at all
+    let stateless = g.vars.is_empty() && cfg.spec.is_some();
+    let startup_true = check_constant_properties(&g, &cfg, &held, &valued)?;
     let undefined = |what: &str, n: &str| {
         config_error(format!(
             "the {what} {n} named in the cfg is not defined in the spec"
         ))
     };
-    let (init_ast, next_ast): (&Ast, &Ast) = match (&cfg.spec, &cfg.init, &cfg.next) {
-        (Some(s), _, _) => {
-            if !g.defs.contains_key(s.as_str()) {
-                return Err(undefined("SPECIFICATION", s));
-            }
-            // TLC computes a constant SPECIFICATION as it computes the initial states, and
-            // refuses it with its value
-            let r = g.subst.get(s.as_str()).map_or(s.as_str(), String::as_str);
-            if let Some(body) = startup_constant(&g, &levels, r) {
-                match startup_value(&g, body) {
-                    Startup::Value(v) => {
-                        return Err(config_error(format!("The value of {s} is equal to {v}")));
+    let missing_init =
+        || config_error("The configuration file did not specify the initial state predicate.");
+    let none: &'static Ast = Box::leak(Box::new(Ast::Bool(false)));
+    let (init_ast, next_ast, spec_temporal): (&Ast, &Ast, Vec<SpecTemporal>) =
+        match (parts, &cfg.init, &cfg.next) {
+            (Some(parts), _, _) => {
+                // with no variables TLC drops Init as a constant, so a PROPERTY it checks on
+                // behaviors finds no initial predicate; one that is constant and TRUE it
+                // dropped at startup
+                let on_behaviors = |n: &&String| {
+                    constant_check(&g, &held, n).is_none_or(|b| {
+                        !matches!(startup_value(&g, b), Startup::Value(CV::Bool(true)))
+                    })
+                };
+                if stateless && cfg.properties.iter().any(|n| on_behaviors(&n)) {
+                    return Err(missing_init());
+                }
+                match parts {
+                    _ if stateless => (none, none, parts.temporal),
+                    SpecParts { init: None, .. } => return Err(missing_init()),
+                    SpecParts { next: None, .. } => {
+                        return Err(missing_next(&cfg));
                     }
-                    Startup::Error(m) => {
-                        return Err(Rejected::Init(format!(
-                            "{INIT_EVAL_ERROR}: evaluating the SPECIFICATION {s} raises TLC's error{m}"
-                        ))
-                        .into());
-                    }
-                    Startup::Unknown => {}
+                    SpecParts {
+                        init: Some(i),
+                        next: Some(n),
+                        temporal,
+                    } => (i, n, temporal),
                 }
             }
-            // with no variables TLC drops Init as a constant, so a PROPERTY it checks on
-            // behaviors finds no initial predicate; one that is constant and TRUE it dropped
-            // at startup
-            let on_behaviors = |n: &&String| {
-                constant_check(&g, &levels, &root_constants, n)
-                    .is_none_or(|b| !matches!(startup_value(&g, b), Startup::Value(CV::Bool(true))))
-            };
-            if stateless && cfg.properties.iter().any(|n| on_behaviors(&n)) {
+            // TLC reads the definition a cfg `<-` puts in place of the named one, and the
+            // written body where a module-scoped override replaced it
+            (None, Some(i), Some(n)) => {
+                let read = |what: &str, x: &String| {
+                    init_next_written
+                        .get(x)
+                        .map(|d| &d.body)
+                        .or_else(|| {
+                            let r = g.subst.get(x).unwrap_or(x);
+                            g.defs.get(r.as_str()).map(|d| &d.body)
+                        })
+                        .ok_or_else(|| undefined(what, x))
+                };
+                (read("INIT", i)?, read("NEXT", n)?, Vec::new())
+            }
+            (None, None, Some(_)) if !g.vars.is_empty() => return Err(missing_init()),
+            (None, Some(_), None) => return Err(missing_next(&cfg)),
+            (None, None, None) if g.vars.is_empty() => {
+                check_no_behavior(&modules, &cfg, &skipped)?;
+                // with no variables and no behavior, TLC checks the ASSUMEs and finds no state
+                (none, none, Vec::new())
+            }
+            _ => {
                 return Err(config_error(
-                    "The configuration file did not specify the initial state predicate",
+                    "the cfg names neither SPECIFICATION nor INIT and NEXT",
                 ));
             }
-            let (i, n, f) = g.spec_parts(s).map_err(e)?;
-            fair_src = f;
-            match i {
-                _ if stateless => {
-                    let none: &'static Ast = Box::leak(Box::new(Ast::Bool(false)));
-                    (none, none)
-                }
-                Some(i) => (i, n),
-                None => {
-                    return Err(config_error(
-                        "The configuration file did not specify the initial state predicate",
-                    ));
-                }
-            }
-        }
-        (None, Some(i), Some(n)) => (
-            &g.defs
-                .get(i.as_str())
-                .ok_or_else(|| undefined("INIT", i))?
-                .body,
-            &g.defs
-                .get(n.as_str())
-                .ok_or_else(|| undefined("NEXT", n))?
-                .body,
-        ),
-        (None, None, None) if g.vars.is_empty() => {
-            check_no_behavior(&modules, &g.defs, &cfg, &skipped)?;
-            // with no variables and no behavior, TLC checks the ASSUMEs and finds no state
-            let none: &'static Ast = Box::leak(Box::new(Ast::Bool(false)));
-            (none, none)
-        }
-        _ => {
-            return Err(config_error(
-                "the cfg names neither SPECIFICATION nor INIT and NEXT",
-            ));
-        }
-    };
+        };
+    check_constraints(&g, &modules, &cfg, &held, &uses.standard_defs)?;
+    check_tableau(&g, &cfg, &startup_true, &spec_temporal, args.skip_liveness)?;
+    check_assumes(&g, &modules)?;
+    // TLC's registers keep what the ASSUMEs set, so Init and the search start from them
+    for (i, v) in g.builtins.int_registers() {
+        g.rt.seed(i, &v);
+    }
+    let fair_src: Vec<&Ast> = spec_temporal
+        .iter()
+        .filter_map(|t| match t {
+            SpecTemporal::Fair(a) => Some(*a),
+            SpecTemporal::Unsupported(..) => None,
+        })
+        .collect();
 
     // a PROPERTY that is []P for a state predicate P is an invariant to TLC as well; the
     // rest is split by liveness.rs into initial predicates, action properties and temporal
@@ -2828,9 +3302,6 @@ fn compile_staged(
         } else if args.skip_liveness {
             unchecked.push(n.clone());
         } else {
-            if !d.params.is_empty() {
-                bail!("PROPERTY {n} takes parameters");
-            }
             live.property(&g, n, &d.body, &None).map_err(|m| {
                 let m = if m.starts_with("PROPERTY ") {
                     m
@@ -3545,6 +4016,10 @@ fn compile_staged(
                 Some(v) => {
                     if let Some(t) = inferred.get(n) {
                         g.want_shape(n, t, &v);
+                    }
+                    // under a VIEW, TLC fingerprints the view rather than the state
+                    if cfg.view.is_none() {
+                        g.fingerprint_check(&mut b, &v);
                     }
                     stage::STORE.with(|s| *s.borrow_mut() = Some(n.as_str().into()));
                     let wrote = g.write_lay(&mut b, l, &v, &mut writes);
@@ -5260,59 +5735,437 @@ fn lower_cpu(
     }
 }
 
-/// Applies the cfg's `x <-[M] y`: a definition of x that module M makes (directly or through an
-/// INSTANCE of M) becomes y, and when M defines no x, such as a built-in Nat it reads, M's own
-/// definitions read y wherever they name x
-fn scope_subst(modules: &mut [Module], m: &str, x: &str, y: &str) -> Result<()> {
-    use std::rc::Rc;
-    use warpspec_syntax::lower::Def;
-    // (module index, def index, name in its own module) of every definition M made
-    let mut owned = Vec::new();
-    for (i, md) in modules.iter().enumerate() {
-        for (j, d) in md.defs.iter().enumerate() {
-            match md.origins.get(&d.name) {
-                Some((om, on)) if om == m => owned.push((i, j, on.clone())),
-                None if md.name == m => owned.push((i, j, d.name.clone())),
-                _ => {}
+/// Whether `x` is an operator symbol, such as `++`, `\oplus` or `+`, rather than a name
+fn operator_symbol(x: &str) -> bool {
+    !x.starts_with(|c: char| c.is_alphanumeric() || c == '_')
+        && warpspec_syntax::lower::canonical_name(x).is_some()
+}
+
+/// Refuses an operator symbol the cfg writes other than as SANY names it, on either side of
+/// `<-`: TLC looks the symbol up as written, so `<=` or `(+)` names nothing where `\leq` and
+/// `\oplus` name the operators
+fn check_symbol_spellings(cfg: &cfg::Base) -> Result<()> {
+    let sides = cfg
+        .substitutions
+        .iter()
+        .flat_map(|(x, y)| [x, y])
+        .chain(cfg.scoped_substitutions.iter().flat_map(|(_, x, y)| [x, y]));
+    for x in sides {
+        if operator_symbol(x) && warpspec_syntax::lower::canonical_name(x) != Some(x.as_str()) {
+            return Err(config_error(format!(
+                "the cfg names {x}, which SANY spells {}, and TLC refuses that (\"the identifier {x} does not appear in the specification\")",
+                warpspec_syntax::lower::canonical_name(x).unwrap_or(x)
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Of the module-scoped overrides `items` that reach one declaration, the one TLC applies
+/// last: it applies them module by module, each after the modules it reads, as SANY finishes
+/// them, so the override scoped to the module that reads the others' wins, and of two scoped
+/// to one module the later. Two whose modules neither reads the other are refused, as only
+/// SANY's order of unrelated modules decides
+fn last_scoped<T>(
+    scopes: &subst::Scopes,
+    items: Vec<T>,
+    key: impl Fn(&T) -> (&str, &str),
+) -> Result<Vec<T>> {
+    let nodes: Vec<Option<subst::DeclId>> = items
+        .iter()
+        .map(|t| {
+            let (m, x) = key(t);
+            scopes.node(m, x)
+        })
+        .collect();
+    let mut keep = vec![true; items.len()];
+    for i in 0..items.len() {
+        for j in i + 1..items.len() {
+            if nodes[i].is_none() || nodes[i] != nodes[j] {
+                continue;
+            }
+            let ((a, x), (b, _)) = (key(&items[i]), key(&items[j]));
+            if a == b || scopes.reads(b, a) {
+                keep[i] = false;
+            } else if scopes.reads(a, b) {
+                keep[j] = false;
+            } else {
+                bail!(
+                    "the cfg overrides {x} in {a} and in {b}, which reach one definition: TLC applies the one scoped to the module SANY finishes last, which neither module reading the other leaves to SANY's order"
+                );
             }
         }
     }
-    if owned.is_empty() {
-        bail!("CONSTANT {x} <-[{m}] {y}: no module {m} is loaded");
+    Ok(items
+        .into_iter()
+        .zip(keep)
+        .filter_map(|(t, k)| k.then_some(t))
+        .collect())
+}
+
+/// Refuses what TLC reads past a module-scoped override, by the definition's written body,
+/// which the generator's one table of definitions cannot hold beside the override: a name
+/// the cfg checks (INIT, an INVARIANT, ...), which TLC evaluates from its own body, and the
+/// right-hand side of a `<-` that is itself overridden, which TLC reads as written, or a
+/// standard operator or one with parameters whose cfg value TLC takes in its place. VIEW,
+/// INIT and NEXT keep their written bodies (`view_written`, `init_next_written`)
+fn refuse_written_reads(
+    modules: &[Module],
+    cfg: &cfg::Base,
+    root_overridden: &HashSet<String>,
+    levels: &HashMap<String, Level>,
+) -> Result<()> {
+    let unscoped = |n: &str| {
+        cfg.substitutions.iter().any(|(x, _)| x == n) || cfg.constants.iter().any(|(c, _)| c == n)
+    };
+    let named: [(&str, &[String]); 10] = [
+        ("SPECIFICATION", cfg.spec.as_slice()),
+        ("INIT", cfg.init.as_slice()),
+        ("NEXT", cfg.next.as_slice()),
+        ("INVARIANT", &cfg.invariants),
+        ("PROPERTY", &cfg.properties),
+        ("CONSTRAINT", &cfg.constraints),
+        ("ACTION_CONSTRAINT", &cfg.action_constraints),
+        ("SYMMETRY", cfg.symmetry.as_slice()),
+        ("ALIAS", cfg.alias.as_slice()),
+        ("POSTCONDITION", &cfg.postconditions),
+    ];
+    for (what, names) in named {
+        for n in names {
+            // TLC refuses an INVARIANT whose written body is above a state predicate first,
+            // which `check_invariants` reports from that body's level
+            let above = what == "INVARIANT" && levels.get(n).is_some_and(|l| *l >= Level::Action);
+            // INIT and NEXT keep their written bodies (`init_next_written`)
+            let kept = matches!(what, "INIT" | "NEXT");
+            if root_overridden.contains(n) && !unscoped(n) && !above && !kept {
+                bail!(
+                    "the cfg's {what} {n} is overridden in a module's scope (`<-[M]` or `= [M]`), and TLC checks {n} by its written body rather than the override, which the generator does not keep beside it"
+                );
+            }
+        }
     }
-    let defines = owned.iter().any(|(_, _, n)| n == x);
-    for (i, j, n) in owned {
-        let d = modules[i].defs[j].clone();
-        let body = if defines {
-            if n != x {
+    let declared = |y: &str| modules.iter().any(|m| m.constants.iter().any(|c| c == y));
+    let rhs = cfg
+        .substitutions
+        .iter()
+        .map(|(x, y)| (x, y))
+        .chain(cfg.scoped_substitutions.iter().map(|(_, x, y)| (x, y)));
+    for (x, y) in rhs {
+        if declared(y) {
+            continue;
+        }
+        // a value for a definition without parameters is that value wherever the
+        // definition is read, as TLC holds it, so `x <- y` reads it too
+        let plain = modules
+            .iter()
+            .any(|m| m.defs.iter().any(|d| d.name == *y && d.params.is_empty()));
+        let valued = cfg.constants.iter().any(|(c, _)| c == y);
+        if root_overridden.contains(y) || (valued && !plain) {
+            bail!(
+                "the cfg substitutes {y} for {x} and also overrides {y}: TLC reads {y}'s written body for {x}, or the value it gives {y}, which the generator does not tell apart"
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Lets the cfg replace a standard module's operator symbol, as `+ <- Left` does, and replace
+/// an operator by one: TLC replaces it wherever the spec applies it, which the lowered
+/// modules write as `Ast::Bin` or `Ast::Neg`, in definitions and ASSUMEs alike, so those
+/// applications become calls of the symbol, which the substitution resolves as it resolves
+/// any definition's. Each such symbol takes its lowered spelling, on either side, whether a
+/// standard module or the spec defines it, as SANY names `\leq` and `<=` alike. A
+/// module-scoped replacement of a standard symbol (`+ <-[M] Left`) replaces it everywhere,
+/// as the standard module that defines it is the one every module reads it from; of two, TLC
+/// applies the one scoped to the module that reads the other's last, and the generator
+/// refuses two whose modules neither reads the other, which only SANY's order decides. A standard
+/// operator on the right, such as `Len` in `F <- Len`, becomes a definition `[cfg]Len` taking
+/// F's arguments, so every call of F and every use of F as an argument reaches the Java
+/// operator TLC calls
+fn resolve_standard_substitutions(
+    modules: &mut [Module],
+    scopes: &subst::Scopes,
+    cfg: &mut cfg::Base,
+    standard_defs: &HashSet<String>,
+) -> Result<()> {
+    use warpspec_syntax::lower::{resolve_def_symbols, resolve_symbols, spelling};
+    let defined: HashSet<String> = modules
+        .iter()
+        .flat_map(|m| m.defs.iter().map(|d| d.name.clone()))
+        .collect();
+    let lowered = |x: &str| spelling(x).filter(|_| operator_symbol(x));
+    let standard =
+        |x: &str| lowered(x).filter(|l| !defined.contains(*l) && standard_defs.contains(*l));
+    // a standard operator named by a word, which no definition of the spec's shadows
+    let named_standard =
+        |y: &str| !operator_symbol(y) && !defined.contains(y) && standard_defs.contains(y);
+    // a symbol the spec defines, by the name its lowered definition has
+    let spec_symbol = |x: &mut String| {
+        if let Some(l) = lowered(x).filter(|l| defined.contains(*l)) {
+            *x = l.to_string();
+        }
+    };
+    // an unscoped replacement of the symbol wins over a scoped one, in either order
+    let scoped = std::mem::take(&mut cfg.scoped_substitutions);
+    let mut symbols: Vec<(String, String, String)> = Vec::new();
+    for (m, x, y) in scoped {
+        if standard(&x).is_none() {
+            cfg.scoped_substitutions.push((m, x, y));
+            continue;
+        }
+        if cfg.substitutions.iter().any(|(u, _)| *u == x) {
+            // the unscoped one holds for the root's declaration, the scoped one for the body a
+            // named instance's copy shares, which the generator cannot give both
+            let lowered = standard(&x).unwrap_or_default();
+            let copied = modules.iter().any(|md| {
+                md.defs
+                    .iter()
+                    .any(|d| standard_copy(scopes, md, d).is_some_and(|o| o == lowered))
+            });
+            if copied {
+                bail!(
+                    "CONSTANT {x} <- and {x} <-[{m}] {y}: TLC applies the first to the root's {x} and the second to a named instance's copy of it, which the generator does not tell apart"
+                );
+            }
+            continue;
+        }
+        match symbols.iter_mut().find(|(_, u, _)| *u == x) {
+            None => symbols.push((m, x, y)),
+            Some(c) if c.0 == m || scopes.reads(&m, &c.0) => *c = (m, x, y),
+            Some(c) if scopes.reads(&c.0, &m) => {}
+            Some(c) => bail!(
+                "CONSTANT {x} <-[{}] {} and {x} <-[{m}] {y}: TLC applies the one whose module SANY finishes last, which neither module reading the other leaves to SANY's order",
+                c.0,
+                c.2
+            ),
+        }
+    }
+    // a scoped replacement reaches a named instance's own declaration `I!+` too, through the
+    // body it shares with the standard `+`; an unscoped one only the root's declaration, which
+    // every other definition, a named instance's copy included, calls
+    let scoped_symbols: HashSet<&str> =
+        symbols.iter().filter_map(|(_, x, _)| standard(x)).collect();
+    cfg.substitutions
+        .extend(symbols.into_iter().map(|(_, x, y)| (x, y)));
+    let mut applied = HashSet::new();
+    for (x, _) in &mut cfg.substitutions {
+        if let Some(lowered) = standard(x) {
+            *x = lowered.to_string();
+            applied.insert(lowered);
+        }
+    }
+    // `++ <- +` replaces ++ by the standard operator, which a definition
+    // `[cfg]+(l, r) == l + r` stands for, as `x <- FALSE` takes `[cfg]FALSE`
+    let mut operators = Vec::new();
+    let mut named = Vec::new();
+    let pairs = cfg
+        .substitutions
+        .iter_mut()
+        .map(|(x, y)| (None, x, y))
+        .chain(
+            cfg.scoped_substitutions
+                .iter_mut()
+                .map(|(m, x, y)| (Some(m.as_str()), x, y)),
+        );
+    for (m, x, y) in pairs {
+        // as many arguments as the declaration x names where the cfg replaces it takes
+        let k = scopes.arity(m, x).unwrap_or(0);
+        spec_symbol(x);
+        spec_symbol(y);
+        if let Some(lowered) = standard(y) {
+            operators.push(lowered);
+            *y = cfg::table_name(lowered);
+        } else if named_standard(y) {
+            // TLC calls the Java operator with as many arguments as x takes, whatever its own
+            // arity, so two replacements by it may take different numbers of them
+            let name = format!("{}/{k}", cfg::table_name(y));
+            named.push((std::mem::replace(y, name.clone()), k, name));
+        }
+    }
+    // the root module, loaded after every module it reads
+    if let Some(root) = modules.last_mut() {
+        let p = |n: &str| Ast::Ident(n.to_string());
+        let wrappers = operators.into_iter().map(|op| {
+            let (params, body) = match op {
+                "-." => (vec!["l".to_string()], Ast::Neg(Box::new(p("l")))),
+                _ => (
+                    vec!["l".to_string(), "r".to_string()],
+                    Ast::Bin(op, Box::new(p("l")), Box::new(p("r"))),
+                ),
+            };
+            (cfg::table_name(op), params, body)
+        });
+        let named = named.into_iter().map(|(op, k, name)| {
+            let params: Vec<String> = (0..k).map(|i| format!("a{i}")).collect();
+            let body = match k {
+                0 => p(&op),
+                _ => Ast::Apply(op.clone(), params.iter().map(|a| p(a)).collect()),
+            };
+            (name, params, body)
+        });
+        for (name, params, body) in wrappers.chain(named).collect::<Vec<_>>() {
+            if root.defs.iter().any(|d| d.name == name) {
                 continue;
             }
-            if d.params.iter().any(|p| p == y) {
-                bail!("CONSTANT {x} <-[{m}] {y}: {} binds {y} itself", d.name);
+            root.defs
+                .push(std::rc::Rc::new(warpspec_syntax::lower::Def {
+                    name,
+                    op_arity: vec![0; params.len()],
+                    params,
+                    body,
+                }));
+        }
+    }
+    if applied.is_empty() {
+        return Ok(());
+    }
+    let user = |op: &str| applied.contains(op);
+    let copied = |op: &str| scoped_symbols.contains(op);
+    for m in modules.iter_mut() {
+        let defs: Vec<_> = m
+            .defs
+            .iter()
+            .map(|d| {
+                std::rc::Rc::new(match standard_copy(scopes, m, d) {
+                    Some(_) => resolve_def_symbols(d, &copied),
+                    None => resolve_def_symbols(d, &user),
+                })
+            })
+            .collect();
+        m.defs = defs;
+        for a in &mut m.assumes {
+            a.expr = resolve_symbols(&a.expr, &user);
+        }
+    }
+    Ok(())
+}
+
+/// The standard operator whose own declaration a named instance copied as `d` (`I!+`), which
+/// SANY declares apart from the standard operator every other definition calls
+fn standard_copy<'m>(scopes: &subst::Scopes, md: &'m Module, d: &Def) -> Option<&'m str> {
+    let (om, on) = md.origins.get(&d.name)?;
+    (md.named_copies.contains(&d.name) && scopes.standard_module(om)).then_some(on.as_str())
+}
+
+/// The module and name the definition `d` of module `md` was written as
+fn written_as(md: &Module, d: &Def) -> (String, String) {
+    match md.origins.get(&d.name) {
+        Some((om, on)) => (om.clone(), on.clone()),
+        None => (md.name.clone(), d.name.clone()),
+    }
+}
+
+/// Which definitions an override of a declaration reaches
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Overrides {
+    /// An unscoped value or `<-`, which TLC sets on the declaration the root's scope names: the
+    /// definition that is that declaration, and no INSTANCE copy, which SANY declares apart
+    Declaration,
+    /// A module-scoped `<-[M]` or `= [M]`, which TLC sets on the declaration's body: the
+    /// definition and every INSTANCE copy sharing that body, a named instance's `I!Op`
+    /// included, a standard operator's too
+    Body,
+}
+
+/// (module index, definition index) of every loaded definition the override of declaration
+/// `id` reaches as `reach` says. None for a standard operator's declaration itself, which
+/// stands for an operator the generator implements, so the uses of it are what an override
+/// reaches; a named instance's copy of one is its definition `I!Op` (`standard_alias`)
+fn held_defs(modules: &[Module], id: &subst::DeclId, reach: Overrides) -> Vec<(usize, usize)> {
+    use subst::Node;
+    let holds = |md: &Module, d: &Def| {
+        let named = md.named_copies.contains(&d.name);
+        let by = md.copied_by.get(&d.name);
+        let (from, ok) = match &id.at {
+            Node::Written(e) => (e, reach == Overrides::Body || (!named && by.is_none())),
+            Node::Copied { by: b, from } => {
+                (from, by == Some(b) && (reach == Overrides::Body || !named))
             }
-            if d.params.is_empty() {
-                Ast::Ident(y.to_string())
-            } else {
-                Ast::Apply(
-                    y.to_string(),
-                    d.params.iter().map(|p| Ast::Ident(p.clone())).collect(),
-                )
+        };
+        ok && written_as(md, d) == (from.clone(), id.name.clone())
+    };
+    let mut held = Vec::new();
+    for (i, md) in modules.iter().enumerate() {
+        for (j, d) in md.defs.iter().enumerate() {
+            if holds(md, d) {
+                held.push((i, j));
             }
+        }
+    }
+    held
+}
+
+/// Applies the cfg's `x <-[M] y` as TLC does, by overriding the declaration x names in M's
+/// scope: one M writes or reaches through EXTENDS is shared by every module that reaches it
+/// and by every INSTANCE copy of it, and one a bare INSTANCE copied is that copy's alone. A
+/// declaration no loaded definition holds, such as a standard Len, is read as y wherever a
+/// module sharing it names it, ASSUMEs included
+fn scope_subst(
+    modules: &mut [Module],
+    scopes: &subst::Scopes,
+    m: &str,
+    x: &str,
+    y: &str,
+) -> Result<()> {
+    use std::rc::Rc;
+    use warpspec_syntax::lower::Def;
+    let Some(id) = scopes.node(m, x) else {
+        bail!("CONSTANT {x} <-[{m}] {y}: {m} defines no {x}");
+    };
+    let from = match &id.at {
+        subst::Node::Written(e) | subst::Node::Copied { from: e, .. } => e,
+    };
+    let standard = scopes.standard_module(from);
+    let held = held_defs(modules, &id, Overrides::Body);
+    let replace = |d: &Def, body| {
+        Rc::new(Def {
+            name: d.name.clone(),
+            params: d.params.clone(),
+            op_arity: d.op_arity.clone(),
+            body,
+        })
+    };
+    for (i, j) in held {
+        let d = modules[i].defs[j].clone();
+        if d.params.iter().any(|p| p == y) {
+            bail!("CONSTANT {x} <-[{m}] {y}: {} binds {y} itself", d.name);
+        }
+        let body = if d.params.is_empty() {
+            Ast::Ident(y.to_string())
         } else {
+            Ast::Apply(
+                y.to_string(),
+                d.params.iter().map(|p| Ast::Ident(p.clone())).collect(),
+            )
+        };
+        modules[i].defs[j] = replace(&d, body);
+    }
+    // a standard operator's own declaration is no definition, so its uses are renamed in
+    // every module sharing it, beside the named instances' copies above
+    if !standard {
+        return Ok(());
+    }
+    let sharing = scopes.sharing(&id);
+    let err = |w: String| eyre!("CONSTANT {x} <-[{m}] {y}: {w}");
+    for md in modules.iter_mut() {
+        for j in 0..md.defs.len() {
+            let d = md.defs[j].clone();
+            if !sharing.contains(&written_as(md, &d).0) {
+                continue;
+            }
             if d.params.iter().any(|p| p == x || p == y) {
                 bail!(
                     "CONSTANT {x} <-[{m}] {y}: {} binds {x} or {y} itself",
                     d.name
                 );
             }
-            rename(&d.body, x, y).map_err(|w| eyre!("CONSTANT {x} <-[{m}] {y}: {w}"))?
-        };
-        modules[i].defs[j] = Rc::new(Def {
-            name: d.name.clone(),
-            params: d.params.clone(),
-            op_arity: d.op_arity.clone(),
-            body,
-        });
+            md.defs[j] = replace(&d, rename(&d.body, x, y).map_err(err)?);
+        }
+        if sharing.contains(&md.name) {
+            for a in &mut md.assumes {
+                a.expr = rename(&a.expr, x, y).map_err(err)?;
+            }
+        }
     }
     Ok(())
 }
@@ -5618,45 +6471,6 @@ fn leaf_name((var, path): &(String, Vec<Step>)) -> String {
 /// The layout name of the VIEW's value, which no TLA+ variable can take
 const VIEW_PATH: &str = "(VIEW)";
 
-/// Refuses the cfg substitutions TLC refuses by their names: one for a name that is neither
-/// one of the root module's `constants` nor a definition it sees; a name on both sides of a
-/// `<-`, in any order, which a chain or a cycle needs; a variable as the replacement; and two
-/// definitions that take different numbers of arguments
-fn check_substitutions(
-    g: &Gen,
-    subs: &[(String, String)],
-    constants: &HashSet<&str>,
-    standard_defs: &HashSet<String>,
-) -> Result<()> {
-    // neither a variable nor a constant only a named instance declares is in the root's scope
-    let known =
-        |x: &str| constants.contains(x) || g.defs.contains_key(x) || standard_defs.contains(x);
-    if let Some((x, _)) = subs.iter().find(|(x, _)| !known(x)) {
-        bail!(
-            "the cfg substitutes for {x}, which the spec neither declares nor defines, and TLC refuses that (\"the identifier {x} does not appear in the specification\")"
-        );
-    }
-    let replaced: HashSet<&str> = subs.iter().map(|(x, _)| x.as_str()).collect();
-    if let Some((_, y)) = subs.iter().find(|(_, y)| replaced.contains(y.as_str())) {
-        bail!(
-            "the cfg substitutes {y} for a name and a name for {y}, which TLC refuses (\"the identifier {y} appears on the right-hand side of a <- after already appearing on the left-hand side of one\")"
-        );
-    }
-    if let Some((x, y)) = subs.iter().find(|(_, y)| g.vars.contains(y)) {
-        bail!("the cfg substitutes the variable {y} for {x}, which TLC refuses as undefined");
-    }
-    let arity = |n: &str| g.defs.get(n).map(|d| d.params.len());
-    if let Some((x, y)) = subs
-        .iter()
-        .find(|(x, y)| matches!((arity(x), arity(y)), (Some(a), Some(b)) if a != b))
-    {
-        bail!(
-            "the cfg substitutes {y} for {x}, which take different numbers of arguments, and TLC refuses that (\"substitutes for {x} with {y} of different number of arguments\")"
-        );
-    }
-    Ok(())
-}
-
 /// Refuses the cfg substitutions TLC refuses by their replacement's value: for a declared
 /// CONSTANT, a replacement whose evaluation reads a variable, unless the cfg gives the
 /// replacement a value, and a replacement that refers back to the name it replaces, on which
@@ -5673,41 +6487,93 @@ fn check_substitutes(g: &Gen, subs: &[(String, String)], constants: &HashSet<&st
             continue;
         }
         let before = g.state_reads.get();
-        let failed = g.ev(&mut Cx::default(), &None, &d.body).is_err();
+        // TLC computes it while it reads the spec, before its checker exists
+        g.builtins.set_substituting(true);
+        let result = g.ev(&mut Cx::default(), &None, &d.body);
+        g.builtins.set_substituting(false);
         if g.subst_cycle.get() {
             bail!(
                 "the cfg substitutes {y} for {x}, and {y} refers back to {x} through the cfg's substitutions, on which TLC overflows its stack"
             );
         }
-        // TLC fails only where its evaluation reaches a variable, so `IF TRUE THEN 2 ELSE x`
-        // and `ENABLED TRUE` stand, and an evaluation error of another kind is not this one
-        if constants.contains(x.as_str()) && failed && g.state_reads.get() > before {
+        // TLC fails only where its evaluation fails and the replacement is above constant
+        // level: it reached a variable, so `IF TRUE THEN 2 ELSE x` and `ENABLED TRUE` stand,
+        // or it calls a Java operator TLC levels above constant, such as `TLCGet("diameter")`,
+        // which is undefined before the checker exists; an error of a constant is not this one
+        let read_state = g.state_reads.get() > before;
+        let Err(m) = result else {
+            continue;
+        };
+        if !constants.contains(x.as_str())
+            || !(read_state || above_constant(g, &d.body, &mut HashSet::new()))
+        {
+            continue;
+        }
+        // an evaluation the generator cannot make with no variable read, such as
+        // `TLCGet("revision")`, which TLC answers, is no error of TLC's
+        if !read_state && !m.starts_with(EVAL_ERROR) {
             bail!(
-                "the cfg substitutes {y}, which is not a constant, for the constant {x}, which TLC refuses (\"substitutes constant {x} with non-constant {y}\")"
+                "the cfg substitutes {y} for the constant {x}, which TLC computes before its checker exists: {m}"
             );
         }
+        return Err(config_error(format!(
+            "the cfg substitutes {y}, which is not a constant, for the constant {x}, which TLC refuses (\"The configuration file substitutes constant {x} with non-constant {y}\")"
+        )));
     }
     Ok(())
 }
+
+/// The operators TLC implements in Java and levels above constant whatever their arguments,
+/// as they read the checker's state: TLC's `TLCGet` and TLCExt's `Trace` and `CounterExample`
+const STATE_LEVEL_JAVA: &[&str] = &["TLCGet", "Trace", "CounterExample"];
 
 /// Whether `a` is above SANY's constant level, through the definitions it names: it reads a
 /// variable, or primes, `UNCHANGED`, `[A]_v`, `\cdot`, `ENABLED` or a temporal operator raise
 /// it. TLC evaluates a constant-level definition once at startup and leaves the others be
 fn above_constant(g: &Gen, a: &Ast, seen: &mut HashSet<usize>) -> bool {
+    above_constant_in(g, a, seen, &mut Vec::new())
+}
+
+/// [`above_constant`] under the LET definitions in `local`, whose names shadow the module's
+fn above_constant_in(g: &Gen, a: &Ast, seen: &mut HashSet<usize>, local: &mut Vec<String>) -> bool {
+    if above_constant_shallow(a) {
+        return true;
+    }
+    if let Ast::Let(defs, body) = a {
+        let n = local.len();
+        local.extend(defs.iter().map(|d| d.name.clone()));
+        let above = defs
+            .iter()
+            .any(|d| above_constant_in(g, &d.body, seen, local))
+            || above_constant_in(g, body, seen, local);
+        local.truncate(n);
+        return above;
+    }
+    let shadowed = |local: &[String], n: &str| local.iter().any(|l| l == n);
     match a {
-        Ast::Prime(_) | Ast::Unchanged(_) | Ast::BoxAction(..) | Ast::Temporal(..) => return true,
-        Ast::Bin(op, ..) if *op == act::CDOT => return true,
+        // the Java operators TLC gives a level above constant (`minLevel = 1`), as they read
+        // the checker's state; a spec's own definition of the name is no such operator
+        Ast::Ident(n) | Ast::Apply(n, _)
+            if STATE_LEVEL_JAVA.contains(&n.as_str())
+                && !shadowed(local, n)
+                && !g.defs.contains_key(n.as_str()) =>
+        {
+            return true;
+        }
         _ => {}
     }
     if warpspec_syntax::lower::children(a)
         .into_iter()
-        .any(|c| above_constant(g, c, seen))
+        .any(|c| above_constant_in(g, c, seen, local))
     {
         return true;
     }
     let (Ast::Ident(n) | Ast::Apply(n, _)) = a else {
         return false;
     };
+    if shadowed(local, n) {
+        return false;
+    }
     let n = g.subst.get(n.as_str()).map_or(n.as_str(), String::as_str);
     if g.consts.contains_key(n) {
         return false;
@@ -5716,7 +6582,19 @@ fn above_constant(g: &Gen, a: &Ast, seen: &mut HashSet<usize>) -> bool {
         return true;
     }
     match g.defs.get(n) {
-        Some(d) if seen.insert(&d.body as *const Ast as usize) => above_constant(g, &d.body, seen),
+        Some(d) if seen.insert(&d.body as *const Ast as usize) => {
+            above_constant_in(g, &d.body, seen, &mut Vec::new())
+        }
+        _ => false,
+    }
+}
+
+/// Whether `a`'s own form, apart from what it names, is above constant level: a prime,
+/// `UNCHANGED`, `[A]_v`, `\cdot`, `ENABLED` or a temporal operator
+fn above_constant_shallow(a: &Ast) -> bool {
+    match a {
+        Ast::Prime(_) | Ast::Unchanged(_) | Ast::BoxAction(..) | Ast::Temporal(..) => true,
+        Ast::Bin(op, ..) => *op == act::CDOT,
         _ => false,
     }
 }
@@ -5771,9 +6649,9 @@ fn view_code<'a>(
         Ok(V::C(_))
             if !kept && cx.checks.is_empty() && !above_constant(g, body, &mut HashSet::new()) =>
         {
-            bail!(
+            return Err(config_error(format!(
                 "VIEW {n} is a constant, and TLC rejects such a view (\"The view function {n} cannot be a constant\")"
-            );
+            )));
         }
         Ok(v) if Gen::fingerprint_fails(&v) => {
             return failing_view(n, "TLC cannot fingerprint its value", notes);
@@ -7737,12 +8615,14 @@ mod tests {
                 cfg.replace("{p1, p2}", "{a_1, a_2}"),
                 None,
             ),
-            // TLC types a model value by its first character whatever that is
+            // TLC types a model value by its first character whatever that is, and stops
+            // sorting the cfg's {1_x, 2_x} at startup, so `[who |-> 1_x] \\in [who : P]`
+            // has no order TLC searches P in that the generator could follow
             (
                 "vardigit",
                 main("", "m # (CHOOSE p \\in P : TRUE)"),
                 cfg.replace("{p1, p2}", "{1_x, 2_x}"),
-                None,
+                Some("depends on the order"),
             ),
             // TLC: tests "val" \in Nat, its error, before it reaches the names x and z
             (
