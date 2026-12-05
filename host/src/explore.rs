@@ -696,10 +696,8 @@ struct Bound {
 /// The first `[][A]_v` conjunct the step `s -> t` fails or cannot evaluate, as the liveness
 /// pass decides it; `bits` is scratch space
 fn fails_action<P: Spec>(s: &P::St, t: &P::St, bits: &mut Vec<u64>) -> Option<ActionFail> {
-    bits.clear();
     bits.resize(P::meta().live.step_atoms.div_ceil(64).max(1), 0);
-    let e = P::live_step(s, t, true, bits);
-    ActionFail::first::<P>(e, bits)
+    crate::generated::action_fail::<P>(s, t, bits)
 }
 
 /// A state's successor that is not kept and fails: a pruned one whose check failed, at its
