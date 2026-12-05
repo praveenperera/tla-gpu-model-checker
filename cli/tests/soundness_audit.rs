@@ -43,3 +43,12 @@ mod sim_order;
 
 #[path = "soundness_audit/view.rs"]
 mod view;
+
+#[path = "soundness_audit/view_liveness.rs"]
+mod view_liveness;
+
+#[path = "soundness_audit/successor_order.rs"]
+mod successor_order;
+
+#[path = "soundness_audit/primed_split.rs"]
+mod primed_split;

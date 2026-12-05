@@ -479,41 +479,44 @@ fn init_copies(g: &Gen, cfg: &Base) -> Result<InitCopies, Uncounted> {
         if b.dead {
             continue;
         }
-        let mut vals = BTreeMap::new();
-        for v in &g.vars {
-            match b.assigns.get(v) {
-                Some(V::C(c)) => vals.insert(v.clone(), V::C(c.clone())),
-                _ => return Err(format!("Init leaves {v} unassigned or not constant").into()),
-            };
-        }
-        let vals = Rc::new(vals);
-        // TLC evaluates the CONSTRAINTs in order up to the first that is false, and the
-        // _POSSIBLE predicates, which follow them, only on a state they all keep
-        let mut kept = true;
-        for c in &cfg.constraints {
-            let mut cx = Cx {
-                over: Some(vals.clone()),
-                ..Default::default()
-            };
-            match g.ev(&mut cx, &None, &Ast::Ident(c.clone())) {
-                Ok(V::C(CV::Bool(x))) if cx.checks.is_empty() && cx.failed.is_none() => {
-                    if !x {
-                        kept = false;
-                        break;
+        // a branch over a set's members stands for one copy per member, in order
+        for assigns in b.init_states() {
+            let mut vals = BTreeMap::new();
+            for v in &g.vars {
+                match assigns.get(v) {
+                    Some(V::C(c)) => vals.insert(v.clone(), V::C(c.clone())),
+                    _ => return Err(format!("Init leaves {v} unassigned or not constant").into()),
+                };
+            }
+            let vals = Rc::new(vals);
+            // TLC evaluates the CONSTRAINTs in order up to the first that is false, and the
+            // _POSSIBLE predicates, which follow them, only on a state they all keep
+            let mut kept = true;
+            for c in &cfg.constraints {
+                let mut cx = Cx {
+                    over: Some(vals.clone()),
+                    ..Default::default()
+                };
+                match g.ev(&mut cx, &None, &Ast::Ident(c.clone())) {
+                    Ok(V::C(CV::Bool(x))) if cx.checks.is_empty() && cx.failed.is_none() => {
+                        if !x {
+                            kept = false;
+                            break;
+                        }
                     }
-                }
-                _ => {
-                    return Err(format!(
+                    _ => {
+                        return Err(format!(
                         "CONSTRAINT {c} cannot be evaluated on an initial state as TLC evaluates it"
                     )
                     .into());
+                    }
                 }
             }
-        }
-        if kept {
-            out.kept.push(vals);
-        } else {
-            out.pruned = true;
+            if kept {
+                out.kept.push(vals);
+            } else {
+                out.pruned = true;
+            }
         }
     }
     Ok(out)
