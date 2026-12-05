@@ -77,7 +77,9 @@ fn invariant_outranks_an_error_in_next_whichever_worker_found_them() {
         for _ in 0..4 {
             let (ok, stdout, stderr) = run("trace_samelevel", &mode, &[]);
             assert!(!ok, "{name}");
-            assert_eq!(error(&stderr).as_deref(), Some("invariant violated: Inv"), "{name}: {stderr}");
+            // the level's error in Next stays beside the invariant it is outranked by, as the
+            // successor it could not build might have failed an invariant TLC checks
+            assert_eq!(error(&stderr).as_deref(), Some("invariant violated: Inv, encoding overflow"), "{name}: {stderr}");
             let t = trace(&stdout);
             assert_eq!(t["violation"], serde_json::json!({"kind": "invariant", "name": "Inv"}), "{name}");
             assert_eq!(t["trace"].as_array().map(Vec::len), Some(62), "{name}");
@@ -96,7 +98,7 @@ fn error_in_next_prints_its_trace() {
         assert_eq!(error(&stderr).as_deref(), Some("encoding overflow"), "{name}: {stderr}");
         assert!(stderr.contains("Error: Evaluating action Div failed computing a successor of state 3.\nError: The behavior up to this point is:\n"), "{name}: {stderr}");
         let t = trace(&stdout);
-        assert_eq!(t["violation"], serde_json::json!({"kind": "evaluation error", "name": "Div"}), "{name}");
+        assert_eq!(t["violation"], serde_json::json!({"kind": "evaluation error", "name": "Div", "site": 0}), "{name}");
         let xs: Vec<i64> = t["trace"].as_array().unwrap().iter().map(|s| s["vars"]["x"].as_i64().unwrap()).collect();
         assert_eq!(xs, [0, 1, 2], "{name}");
 
@@ -106,7 +108,7 @@ fn error_in_next_prints_its_trace() {
         assert!(!ok, "{name}");
         let t = trace(&stdout);
         assert!(t["trace"].is_null(), "{name}: {stdout}");
-        assert_eq!(t["violation"], serde_json::json!({"kind": "evaluation error", "name": null}), "{name}: {stdout}");
+        assert_eq!(t["violation"], serde_json::json!({"kind": "evaluation error", "name": null, "site": 0}), "{name}: {stdout}");
     }
 }
 
