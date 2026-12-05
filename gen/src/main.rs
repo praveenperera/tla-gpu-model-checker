@@ -2660,6 +2660,7 @@ fn new_gen<'a>(
         quiet_sets: Default::default(),
         var_doms: Default::default(),
         var_set_reps: Default::default(),
+        memo_lazy: Default::default(),
         view: false,
         quiet_mem: Default::default(),
         cont: Default::default(),

@@ -1588,7 +1588,7 @@ impl<'a> Gen<'a> {
         rest: &[V],
         e: &'a Ast,
         how: super::IntDomain,
-        rest_doms: &[super::ExceptDom<'a>],
+        rest_doms: &[super::ExceptDom],
     ) -> R<V> {
         use super::IntDomain;
         // TLC looks a key up in a function built on an interval as an integer and in a

@@ -287,3 +287,110 @@ fn applications_through_except_and_nesting_stay_lazy() {
         ],
     );
 }
+
+/// TLC 2.19 evaluates a function constructor's lazy bound expression once and reuses that
+/// evaluated domain across `EXCEPT` updates: `Init` sees `v = 1` (register incremented once),
+/// `Next` sees `v = 1`, and `Print` fires once even with multiple updates in one `EXCEPT`
+#[test]
+fn except_reuses_evaluated_lazy_bounds_once() {
+    struct Case {
+        name: &'static str,
+        body: &'static str,
+        want: (u64, u64, u64),
+        prints: Option<&'static [&'static str]>,
+    }
+    let dir = tempfile::tempdir().expect("temp dir");
+    let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n";
+    let cases = [
+        Case {
+            name: "ExceptLazyInitRegister",
+            body: r"EXTENDS Integers, Sequences, TLC
+VARIABLE v
+ASSUME TLCSet(0, 0)
+Init == /\ DOMAIN [[k \in SUBSET {IF TLCSet(0, TLCGet(0) + 1) THEN 1 ELSE 0} |-> 0] EXCEPT ![{}] = 1] = SUBSET {1}
+        /\ v = TLCGet(0)
+Next == UNCHANGED v
+Inv == v = 1",
+            want: (1, 2, 1),
+            prints: None,
+        },
+        Case {
+            name: "ExceptLazyBoundPrint",
+            body: r"EXTENDS Integers, Sequences, TLC
+VARIABLE v
+ASSUME TLCSet(0, 0)
+Init == v = 0
+Next == v < 1 /\ v' = 1
+Inv == IF v = 0 THEN TRUE ELSE DOMAIN [[k \in SUBSET {Print(123, 1)} |-> 0] EXCEPT ![{}] = 1] = SUBSET {1}",
+            want: (2, 2, 2),
+            prints: Some(&["123  1"]),
+        },
+        Case {
+            name: "ExceptLazyBoundTwice",
+            body: r"EXTENDS Integers, Sequences, TLC
+VARIABLE v
+ASSUME TLCSet(0, 0)
+Init == v = 0
+Next == v < 1 /\ v' = 1
+Inv == IF v = 0 THEN TRUE ELSE DOMAIN [[k \in SUBSET {Print(123, 1)} |-> 0] EXCEPT ![{}] = 1, ![{1}] = 2] = SUBSET {1}",
+            want: (2, 2, 2),
+            prints: Some(&["123  1"]),
+        },
+        Case {
+            name: "NextExceptBoundPrint",
+            body: r"EXTENDS Integers, Sequences, TLC, FiniteSets
+VARIABLE v
+ASSUME TLCSet(0, 0)
+Init == v = 0
+Next == /\ v = 0
+        /\ v' = Cardinality(DOMAIN [[k \in SUBSET {Print(123, 1)} |-> 0] EXCEPT ![{}] = 1])
+Inv == v \in {0, 2}",
+            want: (2, 2, 2),
+            prints: Some(&["123  1"]),
+        },
+        Case {
+            name: "NextExceptBoundRegister",
+            body: r"EXTENDS Integers, Sequences, TLC, FiniteSets
+VARIABLE v
+ASSUME TLCSet(0, 0)
+Init == v = 0
+Next == /\ v = 0
+        /\ DOMAIN [[k \in SUBSET {IF TLCSet(0, TLCGet(0) + 1) THEN 1 ELSE 0} |-> 0] EXCEPT ![{}] = 1] = SUBSET {1}
+        /\ v' = TLCGet(0)
+Inv == v \in {0, 1}",
+            want: (2, 2, 2),
+            prints: None,
+        },
+    ];
+    for case in cases {
+        let tla = format!("---- MODULE {} ----\n{}\n====\n", case.name, case.body);
+        let (spec, conf) = crate::support::write_spec(dir.path(), case.name, &tla, cfg);
+        for backend in crate::support::BACKENDS {
+            let out = crate::harness::run(&[
+                "check",
+                crate::support::arg(&spec),
+                crate::support::arg(&conf),
+                "--cpu",
+                "--cpu-backend",
+                backend,
+                "--threads",
+                "1",
+                "--json",
+            ]);
+            let v = crate::harness::json(&out);
+            let at = format!("{} {backend}", case.name);
+            assert_eq!(out.status.code(), Some(0), "{at}: {v}");
+            assert_eq!(v["result"], "ok", "{at}: {v}");
+            assert_eq!(crate::harness::counts(&v), case.want, "{at}: {v}");
+            if let Some(expected) = case.prints {
+                let prints: Vec<&str> = v["prints"]
+                    .as_array()
+                    .expect("prints array")
+                    .iter()
+                    .map(|s| s.as_str().expect("string print"))
+                    .collect();
+                assert_eq!(prints, expected, "{at}: {v}");
+            }
+        }
+    }
+}

@@ -255,6 +255,7 @@ impl<'a> Gen<'a> {
     /// The name a nullary definition such as `x == v` stands for, as INSTANCE's `contents <- v`
     /// defines one; `x` is then the variable `v` wherever it is assigned
     fn alias(&self, n: &str) -> Option<&'a Ast> {
+        let n = self.resolve_subst(n)?;
         match self.defs.get(n).copied() {
             Some(d) if d.params.is_empty() && matches!(d.body, Ast::Ident(_)) => Some(&d.body),
             _ => None,
@@ -506,7 +507,7 @@ impl<'a> Gen<'a> {
                     let Some(val) = staged? else {
                         return Ok(vec![b]);
                     };
-                    if self.names_var(rhs, &v) {
+                    if !b.init && b.read_of.as_deref() == Some(v.as_str()) {
                         b.keeps.insert(v.clone());
                     }
                     let val = self.stored_value(env, rhs, val);
@@ -615,6 +616,7 @@ impl<'a> Gen<'a> {
             let mut b0 = ab;
             let mid = std::mem::replace(&mut b0.assigns, before.clone());
             b0.over = Some(Rc::new(mid));
+            b0.over_keeps = std::mem::take(&mut b0.keeps);
             b0.cdot_second = true;
             b0.src = None;
             b0.memo.clear();
@@ -919,7 +921,9 @@ impl<'a> Gen<'a> {
             let old = self.read_old(&mut b, &v)?;
             match b.assigns.get(&v).cloned() {
                 None => {
-                    b.keeps.insert(v.clone());
+                    if !b.init && (b.over.is_none() || b.over_keeps.contains(&v)) {
+                        b.keeps.insert(v.clone());
+                    }
                     b.assigns.insert(v, old);
                 }
                 Some(new) => guards.push(self.eq(&mut b, &new, &old)?),

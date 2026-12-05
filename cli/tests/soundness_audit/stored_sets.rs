@@ -99,3 +99,48 @@ Inv == IF v = 0 THEN TRUE ELSE ({1} \in f) /\ m \notin f",
         });
     }
 }
+
+/// TLC 2.19: `Inv is violated` at the second state, `f = {{2}}`, with 2 states generated
+/// and 2 distinct. A cfg override (`Alias <- Update`) changes `f' = Alias` from reading `f`
+/// to writing `{{2}}`, which must not be marked as keeping `f` even through nested or `LET`
+/// aliases
+#[test]
+fn a_cfg_override_is_not_mistaken_for_a_keep() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let cfg =
+        "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\nCONSTANT Alias <- Update\n";
+    let cases = [
+        (
+            "CfgOverrideSetKeep",
+            r"Alias == f
+Update == {{2}}
+Init == v = 0 /\ f = ((SUBSET {1}) \cap (SUBSET {1}))
+Next == v < 1 /\ v' = 1 /\ f' = Alias
+Inv == IF v = 0 THEN TRUE ELSE {1} \in f",
+        ),
+        (
+            "CfgOverrideTransitiveSetKeep",
+            r"Alias == f
+Outer == LET g == Alias IN g
+Update == {{2}}
+Init == v = 0 /\ f = ((SUBSET {1}) \cap (SUBSET {1}))
+Next == v < 1 /\ v' = 1 /\ f' = Outer
+Inv == IF v = 0 THEN TRUE ELSE {1} \in f",
+        ),
+    ];
+    for (name, body) in cases {
+        let tla = format!(
+            "---- MODULE {name} ----\nEXTENDS Integers, Sequences, TLC\nVARIABLES v, f\n{body}\n====\n"
+        );
+        check_all_modes(dir.path(), name, &tla, cfg, |at, code, v| {
+            assert_eq!(code, Some(12), "{at}: {v}");
+            assert_eq!(v["result"], "violation", "{at}: {v}");
+            assert_eq!(v["violation"]["property"], "Inv", "{at}: {v}");
+            let trace = v["trace"].as_array().expect("a trace");
+            assert_eq!(trace.len(), 2, "{at}: {v}");
+            assert_eq!(trace[0]["tla"]["f"], "{{}, {1}}", "{at}: {v}");
+            assert_eq!(trace[1]["tla"]["v"], "1", "{at}: {v}");
+            assert_eq!(trace[1]["tla"]["f"], "{{2}}", "{at}: {v}");
+        });
+    }
+}
