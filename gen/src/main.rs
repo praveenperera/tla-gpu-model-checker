@@ -2004,7 +2004,7 @@ fn init_checks(c: InitCheck<'_, '_, '_>) -> Result<InitChecked> {
         // the state's values are constants, so a check that is simply false, such as a
         // failed Assert's, is one TLC raises evaluating it
         let raised = cx.checks.iter().any(|(c, k)| c == "false" && k.raises());
-        Ok(Some(match held {
+        let verdict = match held {
             _ if raised => Some(true),
             Ok(V::C(CV::Bool(x))) if cx.checks.is_empty() => (!x).then_some(false),
             Ok(V::C(_)) if cx.checks.is_empty() => Some(true),
@@ -2016,6 +2016,14 @@ fn init_checks(c: InitCheck<'_, '_, '_>) -> Result<InitChecked> {
             Err(m) => {
                 bail!("{what} on an initial state the CONSTRAINT prunes, which TLC checks: {m}")
             }
+        };
+        // where a kept state's check raises an error, the order TLC meets its parts in, which
+        // the generator does not know, can decide it: the model stops the run there as an
+        // overflow, or TLC holds where this evaluation raised, so the run settles it. A false
+        // check raises nothing, and is false in any order
+        Ok(Some(match verdict {
+            Some(true) if kept => return Ok(None),
+            f => f,
         }))
     };
     // a kept state's check that calls TLC's Java would run it here and again in the model
