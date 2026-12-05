@@ -28,3 +28,6 @@ mod same_level;
 
 #[path = "soundness_audit/print_order.rs"]
 mod print_order;
+
+#[path = "soundness_audit/symmetry_storage.rs"]
+mod symmetry_storage;
