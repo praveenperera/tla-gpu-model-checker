@@ -9,7 +9,7 @@ use std::path::Path;
 use serde_json::Value;
 
 use crate::harness::{counts, json, run};
-use crate::support::{BACKENDS, arg, write_spec};
+use crate::support::{BACKENDS, arg, check_modes, write_spec};
 
 /// The exit code and report of checking module `M` with `tla` and `cfg` beside `helper`
 fn check(tla: &str, cfg: &str, helper: Option<&str>, backend: &str) -> (Option<i32>, Value) {
@@ -300,46 +300,6 @@ fn a_diamond_of_extends_is_scoped_once_per_module() {
         assert_ok(check_beside(tla, cfg, &others, b), 1, 2, b);
         assert!(start.elapsed().as_secs() < 60, "{b}: {:?}", start.elapsed());
     }
-}
-
-/// The exit code and report of checking module `M` with `tla` and `cfg` beside the modules
-/// `others`, on `backend` under each storage mode: exact, `--compact` and `--spill`, each
-/// with the label it is reported by
-fn check_modes(
-    tla: &str,
-    cfg: &str,
-    others: &[(&str, &str)],
-    backend: &str,
-) -> Vec<(String, (Option<i32>, Value))> {
-    let dir = tempfile::tempdir().expect("temp dir");
-    for (name, text) in others {
-        std::fs::write(dir.path().join(format!("{name}.tla")), text).expect("write a module");
-    }
-    let (spec, conf) = write_spec(dir.path(), "M", tla, cfg);
-    let spill = dir.path().join("spill");
-    let compact: &[&str] = &["--compact", "32", "--skip-liveness"];
-    let spilled = [compact, &["--spill", arg(&spill), "--spill-ram", "0"]].concat();
-    [
-        ("exact", &[][..]),
-        ("compact", compact),
-        ("spill", &spilled),
-    ]
-    .into_iter()
-    .map(|(mode, extra)| {
-        let mut args = vec![
-            "check",
-            arg(&spec),
-            arg(&conf),
-            "--cpu",
-            "--cpu-backend",
-            backend,
-            "--json",
-        ];
-        args.extend_from_slice(extra);
-        let out = run(&args);
-        (format!("{backend} {mode}"), (out.status.code(), json(&out)))
-    })
-    .collect()
 }
 
 /// Asserts each run of `check_modes` on every backend stops with exit `code` and no trace

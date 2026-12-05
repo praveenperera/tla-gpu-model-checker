@@ -2300,6 +2300,13 @@ impl<'a> Gen<'a> {
     /// two functions or sets TLC may not order (`order_stops`), such as a record and a tuple,
     /// stop the run, as a sort need not compare that pair, nor in a known direction
     fn check_sortable(&self, cx: &mut Cx, keys: &Univ, ws: &[(String, u64)]) -> R<()> {
+        let (sure, unsure) = self.unsortable(cx, keys, ws)?;
+        self.raise_sure(cx, (sure, unsure))
+    }
+
+    /// Where TLC's sort stops on the members bitset `ws` over `u` holds (`check_sortable`):
+    /// where it surely stops, then where it may
+    pub(super) fn unsortable(&self, cx: &mut Cx, keys: &Univ, ws: &[(String, u64)]) -> R<(V, V)> {
         let by = key_classes(keys);
         let mut sure = V::C(CV::Bool(false));
         let mut unsure = V::C(CV::Bool(false));
@@ -2322,7 +2329,7 @@ impl<'a> Gen<'a> {
                 }
             }
         }
-        self.raise_sure(cx, (sure, unsure))
+        Ok((sure, unsure))
     }
 
     /// The bits of a map value in a map type's universe: its domain, and each value present,

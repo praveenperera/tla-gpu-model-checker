@@ -28,3 +28,15 @@ mod same_level;
 
 #[path = "soundness_audit/startup.rs"]
 mod startup;
+
+#[path = "soundness_audit/instance_refs.rs"]
+mod instance_refs;
+
+#[path = "soundness_audit/fingerprint.rs"]
+mod fingerprint;
+
+#[path = "soundness_audit/membership.rs"]
+mod membership;
+
+#[path = "soundness_audit/config_props.rs"]
+mod config_props;

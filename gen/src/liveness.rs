@@ -389,6 +389,18 @@ pub struct Fair {
     pub step: usize,
 }
 
+/// A conjunct of a PROPERTY TLC refuses as it reads the cfg
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Refused {
+    /// A zero-argument name, or the Boolean, whose value is FALSE ("The spec is trivially
+    /// false because D is false")
+    False(String),
+    /// A zero-argument name whose value is no Boolean, with that value
+    Equals(String, String),
+    /// A bounded `\A` over no values, which TLC refuses as a tautology
+    EmptyForall,
+}
+
 /// The cfg's PROPERTIES split into their kinds, and the SPECIFICATION's fairness, before the
 /// state layout exists
 #[derive(Default)]
@@ -806,6 +818,64 @@ impl<'a> Live<'a> {
         }
     }
 
+    /// The first conjunct TLC refuses as it splits a PROPERTY into what it checks: a
+    /// zero-argument name or Boolean whose value is not TRUE, found through its conjuncts,
+    /// the bounded `\A`s it unrolls and the definitions it calls, at any level, so
+    /// `FALSE /\ x = 0` is refused before any state (`SpecProcessor.processConfigProps`).
+    /// `held` gives the value TLC computed at startup for a global name, None where it keeps
+    /// the definition
+    pub fn refused_conjunct(
+        g: &Gen<'a>,
+        a: &'a Ast,
+        env: &Env<'a>,
+        held: &dyn Fn(&str) -> Option<CV>,
+    ) -> Option<Refused> {
+        Self::refused_in(g, a, env, held, 0).err()
+    }
+
+    fn refused_in(
+        g: &Gen<'a>,
+        a: &'a Ast,
+        env: &Env<'a>,
+        held: &dyn Fn(&str) -> Option<CV>,
+        depth: usize,
+    ) -> Result<(), Refused> {
+        // TLC does not unroll a recursive operator here
+        if depth > 256 {
+            return Ok(());
+        }
+        let value = |n: &str, v: CV| match v {
+            CV::Bool(true) => Ok(()),
+            CV::Bool(false) => Err(Refused::False(n.to_string())),
+            v => Err(Refused::Equals(n.to_string(), v.to_string())),
+        };
+        match a {
+            Ast::And(xs) => xs
+                .iter()
+                .try_for_each(|x| Self::refused_in(g, x, env, held, depth + 1)),
+            Ast::Bool(b) => value(if *b { "TRUE" } else { "FALSE" }, CV::Bool(*b)),
+            Ast::Quant(true, bounds, body) => match Self::instances(g, env, bounds) {
+                Ok(all) if all.is_empty() => Err(Refused::EmptyForall),
+                Ok(all) => all
+                    .iter()
+                    .try_for_each(|e| Self::refused_in(g, body, e, held, depth + 1)),
+                Err(_) => Ok(()),
+            },
+            Ast::Ident(n) if lookup(env, n).is_none() && !g.vars.contains(n) => match held(n) {
+                Some(v) => value(n, v),
+                None => match Self::unfold(g, a, env) {
+                    Ok(Some((b, e))) => Self::refused_in(g, b, &e, held, depth + 1),
+                    _ => Ok(()),
+                },
+            },
+            Ast::Ident(_) | Ast::Apply(..) | Ast::Let(..) => match Self::unfold(g, a, env) {
+                Ok(Some((b, e))) => Self::refused_in(g, b, &e, held, depth + 1),
+                _ => Ok(()),
+            },
+            _ => Ok(()),
+        }
+    }
+
     /// One conjunct of PROPERTY `name`; `inner` is the innermost definition it came from, which
     /// TLC names a violated initial or action conjunct by
     fn conjunct(
@@ -959,6 +1029,9 @@ impl<'a> Live<'a> {
                 _ => Self::tlc_atom(g, a, env),
             },
             Ast::Bin("=>", p, q) => node(vec![not(live(p, env)?), live(q, env)?], false),
+            // `ENABLED A` is a state predicate, one atom with whatever it sits in below temporal
+            // level, so `TRUE \/ ENABLED A` is no constant TLC folds
+            Ast::Temporal("ENABLED", _) => Self::tlc_atom(g, a, env),
             // TLC builds what `[]`, `<>` and `~>` hold, evaluating its constant parts, and keeps
             // them; a fairness form or `<<A>>_v` is an action and an ENABLED atom, whose
             // subscript is no formula

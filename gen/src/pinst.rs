@@ -249,6 +249,7 @@ pub fn expand(inst: &Instance, ps: &[String], group: &[Module]) -> Result<Expand
         origins: x.origins,
         copied_by: x.copied_by,
         wrapped_by: x.wrapped_by,
+        internal_refs: x.internal_refs,
     })
 }
 

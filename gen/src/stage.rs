@@ -359,6 +359,18 @@ fn unfingerprintable() -> Kind {
     overflow(Why::Value, "fingerprint", "a value TLC can fingerprint")
 }
 
+/// What `Gen::write_lay` writes a value into, which decides whether TLC fingerprints it
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Store {
+    /// A state TLC fingerprints, which stops on a value it cannot: the run checks each
+    /// stored value as TLC's fingerprint would
+    State,
+    /// Words that are no state TLC fingerprints, such as a VIEW's (checked when staged) or a
+    /// state under a VIEW, which TLC fingerprints by the view instead, or a recursion's
+    /// scratch state
+    Scratch,
+}
+
 /// The kind of a check that fails for a value of kind `why` the encoding cannot hold where
 /// `op` builds it, which the site names by the variable being stored when there is one
 pub fn overflow(why: Why, op: &str, detail: impl Into<String>) -> Kind {
@@ -6401,15 +6413,25 @@ impl<'a> Gen<'a> {
         }
         // one of several constants, such as tuples Next stored into an inferred enum, is in
         // the set when the member it is lies in it
-        if let E(u, _) = x {
+        // set, and TLC's error testing a member, such as a typed model value in Nat, is raised
+        // where the enum holds it
+        if let E(u, c) = x {
             let s = CV::Sym(Box::new(sym.clone()));
-            let inside: Option<Vec<CV>> = u
-                .list
-                .iter()
-                .map(|v| v.member(&s, &self.order).ok().map(|m| m.then(|| v.clone())))
-                .collect::<Option<Vec<_>>>()
-                .map(|vs| vs.into_iter().flatten().collect());
-            if let Some(sub) = inside {
+            let mut sub = Vec::new();
+            let mut raises = Vec::new();
+            let mut known = true;
+            for (i, v) in u.list.iter().enumerate() {
+                match v.member(&s, &self.order) {
+                    Ok(true) => sub.push(v.clone()),
+                    Ok(false) => {}
+                    Err(m) if m.starts_with(crate::cv::EVAL_ERROR) => raises.push(i),
+                    Err(_) => known = false,
+                }
+            }
+            if known {
+                for i in raises {
+                    self.check(cx, format!("{c} != {i}"), Kind::Error);
+                }
                 return self.mem(cx, x, &C(CV::set(sub)));
             }
         }
@@ -7175,28 +7197,29 @@ impl<'a> Gen<'a> {
     /// the generator can tell: a set whose universe holds values TLC cannot compare, such as
     /// `{TRUE, 1}` or `{<<1>>, <<TRUE>>}`, fails only on the states where it holds two of them
     pub(crate) fn ty_may_fail(t: &Ty) -> bool {
+        Self::ty_may_fail_in(t, true)
+    }
+
+    /// `ty_may_fail` for a state's type, whose interned values the arena sorts as TLC does,
+    /// stopping on two it cannot compare, unless `dyn_fails`
+    fn ty_may_fail_in(t: &Ty, dyn_fails: bool) -> bool {
+        let rec = |t: &Ty| Self::ty_may_fail_in(t, dyn_fails);
         match t {
             Ty::Int { .. } | Ty::Bool => false,
             Ty::Enum(u) => u.list.iter().any(|c| SortShape::of(c).bad()),
             Ty::Set(u) => SortShape::all(u.list.iter()).bad(),
-            Ty::Rec(fs) | Ty::Var { fields: fs, .. } => {
-                fs.iter().any(|(_, t)| Self::ty_may_fail(t))
-            }
+            Ty::Rec(fs) | Ty::Var { fields: fs, .. } => fs.iter().any(|(_, t)| rec(t)),
             Ty::Fun(kv) => {
-                SortShape::all(kv.iter().map(|(k, _)| k)).bad()
-                    || kv.iter().any(|(_, t)| Self::ty_may_fail(t))
+                SortShape::all(kv.iter().map(|(k, _)| k)).bad() || kv.iter().any(|(_, t)| rec(t))
             }
-            Ty::Seq { elem, .. } => Self::ty_may_fail(elem),
+            Ty::Seq { elem, .. } => rec(elem),
             // one member type, so its members mix classes only where that type's values do
             Ty::Sparse { elem, .. } => {
-                Self::ty_may_fail(elem)
-                    || matches!(&**elem, Ty::Enum(u) if SortShape::all(u.list.iter()).bad())
+                rec(elem) || matches!(&**elem, Ty::Enum(u) if SortShape::all(u.list.iter()).bad())
             }
-            Ty::Map { keys, val } => {
-                SortShape::all(keys.list.iter()).bad() || Self::ty_may_fail(val)
-            }
+            Ty::Map { keys, val } => SortShape::all(keys.list.iter()).bad() || rec(val),
             // an interned value may be any set
-            Ty::Dyn => true,
+            Ty::Dyn => dyn_fails,
         }
     }
 
@@ -8355,26 +8378,42 @@ impl<'a> Gen<'a> {
         self.reads.borrow().get(code) == Some(&("s", id))
     }
 
-    /// Stops branch `cx` where it would keep `v` in a state TLC cannot fingerprint
-    /// (`CV::fingerprintable`), as TLC's error computing the successor. The check fails as the
-    /// encoding's do, only on a successor the constraints keep, since TLC fingerprints no
-    /// other; a value of several constants is checked against each such member
-    pub fn fingerprint_check(&self, cx: &mut Cx, v: &V) {
-        match v {
-            V::C(c) => {
-                if c.fingerprintable(self.tlc_ints).is_err() {
-                    cx.checks.push(("false".into(), unfingerprintable()));
-                }
+    /// Whether TLC fails to fingerprint the constant `c` as part of a state
+    /// (`CV::fingerprintable`)
+    pub fn unfingerprintable_cv(&self, c: &CV) -> bool {
+        c.fingerprintable(self.tlc_ints, &self.order).is_err()
+    }
+
+    /// Stops branch `cx` where the bitset `ws` over `u` (per word, its code and the bits that
+    /// may be set) would keep a set TLC cannot fingerprint in a state: one holding a member it
+    /// cannot fingerprint, or two members its sort cannot compare, which it sorts as it sorts
+    /// a function's domain (`unsortable`). The check fails as the encoding's do, only on
+    /// a successor the constraints keep
+    fn mask_fingerprint_check(&self, cx: &mut Cx, u: &Univ, ws: &[(String, u64)]) -> R<()> {
+        let mut bad = vec![0u64; ws.len()];
+        for (i, c) in u.list.iter().enumerate() {
+            if self.unfingerprintable_cv(c) {
+                bad[i / 64] |= 1 << (i % 64);
             }
-            V::E(u, c) => {
-                for (i, x) in u.list.iter().enumerate() {
-                    if x.fingerprintable(self.tlc_ints).is_err() {
-                        self.check(cx, format!("{c} != {i}"), unfingerprintable());
-                    }
-                }
-            }
-            _ => {}
         }
+        let held: Vec<String> = ws
+            .iter()
+            .zip(&bad)
+            .filter(|((_, may), b)| *may & **b != 0)
+            .map(|((w, may), b)| format!("(({w} & {:#x}u64) != 0)", may & b))
+            .collect();
+        if !held.is_empty() {
+            self.check(cx, format!("!({})", held.join(" || ")), unfingerprintable());
+        }
+        // TLC sorts a set as it fingerprints the state, after the CONSTRAINT kept it, where a
+        // function's domain is sorted as the function is built
+        let (sure, unsure) = self.unsortable(cx, u, ws)?;
+        let either = self.or(cx, sure, unsure)?;
+        if !matches!(either, V::C(CV::Bool(false))) {
+            let ok = self.not(cx, either)?;
+            self.check(cx, bv(&ok)?, unfingerprintable());
+        }
+        Ok(())
     }
 
     /// Writes of `v` into `t`, skipping leaves that still hold what was read from `s`
@@ -8383,8 +8422,18 @@ impl<'a> Gen<'a> {
         cx: &mut Cx,
         lay: &Lay,
         v: &V,
+        store: Store,
         out: &mut Vec<(usize, u32, u32, String)>,
     ) -> R<()> {
+        // a constant TLC cannot fingerprint stops the run wherever a state stores it
+        let state = store == Store::State;
+        if state
+            && let V::C(c) = v
+            && self.unfingerprintable_cv(c)
+        {
+            self.check(cx, "false".into(), unfingerprintable());
+        }
+        let checks = state && !matches!(v, V::C(_));
         match lay {
             Lay::Leaf(p, t) => {
                 if let V::I(c) | V::B(c) | V::E(_, c) | V::Seq(_, c) = v
@@ -8393,6 +8442,28 @@ impl<'a> Gen<'a> {
                     return Ok(());
                 }
                 let raw = self.encode(cx, t, v)?;
+                match t {
+                    // the members of the universe TLC cannot fingerprint, by their index
+                    Ty::Enum(u) if checks => {
+                        let raw = self.t(cx, "u64", format!("({raw}) as u64"));
+                        for (i, c) in u.list.iter().enumerate() {
+                            if self.unfingerprintable_cv(c) {
+                                self.check(cx, format!("{raw} != {i}u64"), unfingerprintable());
+                            }
+                        }
+                        if p.width > 0 {
+                            out.push((p.w, p.off, p.width, raw));
+                        }
+                        return Ok(());
+                    }
+                    Ty::Int { .. } | Ty::Bool | Ty::Enum(_) | Ty::Dyn => {}
+                    _ if checks && Self::ty_may_fail_in(t, false) => {
+                        return Err(format!(
+                            "a value of type {t:?} may hold a set TLC cannot fingerprint, which the generator does not check where a state stores it"
+                        ));
+                    }
+                    _ => {}
+                }
                 if p.width > 0 {
                     out.push((p.w, p.off, p.width, raw));
                 }
@@ -8402,6 +8473,11 @@ impl<'a> Gen<'a> {
                     && self.is_read(c, ps[0].id)
                 {
                     return Ok(());
+                }
+                if checks && Self::ty_may_fail_in(t, false) {
+                    return Err(format!(
+                        "a value of type {t:?} may hold a set TLC cannot fingerprint, which the generator does not check where a state stores it"
+                    ));
                 }
                 let w = Word::of(t);
                 let raw = self.encode(cx, t, v)?;
@@ -8417,23 +8493,38 @@ impl<'a> Gen<'a> {
             }
             Lay::Set(u, ps) => {
                 let ws = self.to_mask(cx, v, u)?;
+                let unchanged = ws
+                    .iter()
+                    .zip(ps)
+                    .all(|((code, _), p)| self.is_read(code, p.id));
+                if checks && !unchanged {
+                    self.mask_fingerprint_check(cx, u, &ws)?;
+                }
                 for ((code, _), p) in ws.iter().zip(ps) {
                     if !self.is_read(code, p.id) {
                         out.push((p.w, p.off, p.width, code.clone()));
                     }
                 }
             }
-            Lay::Map { .. } => self.write_map(cx, lay, v, out)?,
+            Lay::Map { val, .. } => {
+                // `write_map` checks the domain's order as TLC's sort meets it
+                if checks && Self::ty_may_fail_in(val, false) {
+                    return Err(format!(
+                        "a function whose values are of type {val:?} may hold a set TLC cannot fingerprint, which the generator does not check where a state stores it"
+                    ));
+                }
+                self.write_map(cx, lay, v, out)?
+            }
             Lay::Rec(fs) if matches!(v, V::Map { .. }) => {
                 let ks: Vec<CV> = fs.iter().map(|(n, _)| CV::Str(n.clone())).collect();
                 if let Some(fixed) = self.map_fixed(cx, &ks, true, v)? {
-                    self.write_lay(cx, lay, &fixed, out)?;
+                    self.write_lay(cx, lay, &fixed, store, out)?;
                 }
             }
             Lay::Fun(kv) if matches!(v, V::Map { .. }) => {
                 let ks: Vec<CV> = kv.iter().map(|(k, _)| k.clone()).collect();
                 if let Some(fixed) = self.map_fixed(cx, &ks, false, v)? {
-                    self.write_lay(cx, lay, &fixed, out)?;
+                    self.write_lay(cx, lay, &fixed, store, out)?;
                 }
             }
             Lay::Rec(_) | Lay::Fun(_) if matches!(v, V::Seq(..)) => {
@@ -8443,10 +8534,19 @@ impl<'a> Gen<'a> {
                     _ => unreachable!(),
                 };
                 if let Some(fixed) = self.seq_fixed(cx, &ks, v)? {
-                    self.write_lay(cx, lay, &fixed, out)?;
+                    self.write_lay(cx, lay, &fixed, store, out)?;
                 }
             }
-            Lay::Sparse(..) => {
+            Lay::Sparse(elem, ..) => {
+                let sparse = Ty::Sparse {
+                    elem: Box::new((**elem).clone()),
+                    cap: None,
+                };
+                if checks && Self::ty_may_fail_in(&sparse, false) {
+                    return Err(format!(
+                        "a set of {elem:?} may hold members TLC cannot fingerprint or compare, which the generator does not check where a state stores it"
+                    ));
+                }
                 let v = self.materialize(cx, v)?;
                 self.write_sparse(cx, lay, &v, out)?
             }
@@ -8484,7 +8584,7 @@ impl<'a> Gen<'a> {
                     return Ok(());
                 }
                 for ((_, x), (_, l)) in g.iter().zip(kl) {
-                    self.write_lay(cx, l, x, out)?;
+                    self.write_lay(cx, l, x, store, out)?;
                 }
             }
         }
@@ -13277,12 +13377,14 @@ impl<'a> Gen<'a> {
         }
     }
 
-    /// Whether `x` is among `ys` as TLC scans them, in order: it stops on the first member it
-    /// cannot compare `x` with, unless it met one equal to `x` before
+    /// Whether `x` is among `ys` as TLC scans them, in order: it asks each member whether it
+    /// equals `x` (`y.equals(x)`, which can differ from `x.equals(y)`, as `Any.equals(a_A)` is
+    /// false where `a_A.equals(Any)` stops), and stops on the first member that cannot
+    /// compare itself with `x`, unless it met one equal to `x` before
     fn mem_in_order(&self, cx: &mut Cx, x: &V, ys: &[CV]) -> R<V> {
         if let V::C(xc) = x {
             for y in ys {
-                if crate::cv::eq_stops(xc, y, &self.order) {
+                if crate::cv::eq_stops(y, xc, &self.order) {
                     return Err(crate::cv::eval_error(format!(
                         "{xc} compared with the members of {}",
                         CV::set(ys.to_vec())
@@ -13296,7 +13398,7 @@ impl<'a> Gen<'a> {
         }
         let mut found = V::C(CV::Bool(false));
         for y in ys {
-            let t = self.tri(cx, x, &V::C(y.clone()))?;
+            let t = self.tri(cx, &V::C(y.clone()), x)?;
             let missing = self.not(cx, found.clone())?;
             let stops = self.and(cx, missing, t.err)?;
             self.raise_if(cx, stops, Kind::Error)?;
@@ -13305,9 +13407,10 @@ impl<'a> Gen<'a> {
         Ok(found)
     }
 
-    /// Evaluates `set` once, and when it is a set enumeration containing unsortable set
-    /// enumerations, captures each member's written element order from that single evaluation
-    /// so effects in set members run once in written order
+    /// Evaluates the domain `set` of a binder once, and when it is a set enumeration
+    /// containing unsortable set enumerations, captures each member's written element order
+    /// from that single evaluation so effects in set members run once in written order. TLC
+    /// sorts the domain before it ranges over it (`domain_sort_check`)
     fn eval_set_with_written(
         &self,
         cx: &mut Cx,
@@ -13315,7 +13418,11 @@ impl<'a> Gen<'a> {
         set: &'a Ast,
     ) -> R<(V, WrittenOrders)> {
         let Ast::SetEnum(items) = set else {
-            return Ok((self.ev(cx, env, set)?, HashMap::new()));
+            let s = self.ev(cx, env, set)?;
+            if let V::C(CV::Set(xs)) = &s {
+                self.domain_sort_check(cx, &xs.iter().cloned().map(V::C).collect::<Vec<_>>());
+            }
+            return Ok((s, HashMap::new()));
         };
         let mut vs = Vec::with_capacity(items.len());
         let mut written: WrittenOrders = HashMap::new();
@@ -13356,7 +13463,38 @@ impl<'a> Gen<'a> {
                 vs.push(v);
             }
         }
+        self.domain_sort_check(cx, &vs);
         Ok((norm(V::Elems(vs)), written))
+    }
+
+    /// Raises TLC's error ranging over a set whose members `vs`, as the spec wrote them,
+    /// duplicates included, its sort stops on: TLC normalizes the domain before it ranges
+    /// over it, and comparing a set member with another sorts that member too, so `\A s \in
+    /// {{0, TRUE}, {0, TRUE}}` stops though `{0, TRUE}` alone would only be scanned. Where
+    /// some member is known only at run time, a member set TLC cannot sort stops the run
+    /// once the domain has two members, which TLC's sort compares it with
+    fn domain_sort_check(&self, cx: &mut Cx, vs: &[V]) {
+        let consts: Option<Vec<CV>> = vs
+            .iter()
+            .map(|v| match v {
+                V::C(c) => Some(c.clone()),
+                _ => None,
+            })
+            .collect();
+        match consts {
+            Some(cs) if sort_stops(&cs, &self.order) => {
+                self.check(cx, "false".into(), Kind::Error);
+            }
+            Some(_) => {}
+            None if vs.len() >= 2
+                && vs
+                    .iter()
+                    .any(|v| matches!(v, V::C(CV::Set(ys)) if sort_stops(ys, &self.order))) =>
+            {
+                self.check(cx, "false".into(), unordered_kind("\\in"));
+            }
+            None => {}
+        }
     }
 
     /// Like `domain_vals`, also returning each unsortable set-enumeration member's written

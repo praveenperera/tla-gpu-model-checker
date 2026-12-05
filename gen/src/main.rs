@@ -48,7 +48,7 @@ use ty::{Edge, Layout, Promotion, Reach, Step, Ty};
 use warpspec_lir::gpu::{Blocker, Kind};
 use warpspec_lir::{Dialect, LiveOff};
 use warpspec_modules::Standard;
-use warpspec_syntax::lower::{Assume, Ast, Def, Module};
+use warpspec_syntax::lower::{Assume, Ast, Def, InternalRef, Module};
 use warpspec_syntax::resolved::Level;
 use warpspec_syntax::{Library, SearchDir, check_file};
 
@@ -912,6 +912,7 @@ fn load(
                         .extend(x.defs.iter().skip(subs).map(|d| d.name.clone()));
                 }
                 m.wrapped_by.extend(wrapped);
+                m.internal_refs.extend(x.internal_refs);
                 m.defs.extend(x.defs);
                 m.origins.extend(x.origins);
             }
@@ -1313,6 +1314,29 @@ fn rename_local_clashes(
         let (Ok(renamed), Ok(assumes)) = (renamed, assumes) else {
             continue;
         };
+        // a copy's record of what it reads follows the rename; one for another definition of
+        // the same name is kept too, which only adds a name the redirect finds unread
+        let touched: HashSet<&str> = m.defs[range.clone()]
+            .iter()
+            .zip(range.clone())
+            .filter(|(_, k)| reads(*k))
+            .map(|(d, _)| d.name.as_str())
+            .collect();
+        let follow: Vec<InternalRef> = m
+            .internal_refs
+            .iter()
+            .filter(|r| touched.contains(r.def.as_str()) && (r.def == x || r.names == x))
+            .map(|r| {
+                let mut r = r.clone();
+                for n in [&mut r.def, &mut r.names] {
+                    if *n == x {
+                        n.clone_from(&y);
+                    }
+                }
+                r
+            })
+            .collect();
+        m.internal_refs.extend(follow);
         m.defs.splice(range, renamed);
         m.assumes = assumes;
         renamed_names.insert((m.name.clone(), x.clone()));
@@ -1450,10 +1474,10 @@ fn check_invariants(
     cfg: &cfg::Base,
     levels: &HashMap<String, Level>,
     startup: &StartupScope<'_>,
-    valued: &HashMap<String, String>,
+    held: &HashMap<String, cfg::Value>,
 ) -> Result<()> {
     for n in &cfg.invariants {
-        if let Some(v) = valued.get(n) {
+        if let Some(v) = held.get(n) {
             return Err(config_error(format!(
                 "The invariant of {n} is equal to {v}"
             )));
@@ -1872,19 +1896,57 @@ fn check_constant_properties<'c>(
     g: &Gen,
     cfg: &'c cfg::Base,
     startup: &StartupScope<'_>,
-    valued: &HashMap<String, String>,
+    held: &HashMap<String, cfg::Value>,
 ) -> Result<HashSet<&'c str>> {
     let mut startup_true = HashSet::new();
     for n in &cfg.properties {
-        if let Some(v) = valued.get(n) {
+        if let Some(v) = held.get(n) {
             return Err(config_error(format!("The property of {n} is equal to {v}")));
         }
         // TLC checks at startup only a direct constant definition or built-in substitution;
         // a declared constant or a definition supplied via `<-` is checked on states
-        if let Some(body) = startup.binding(g, n).constant_body()
-            && constant_value(g, "property", n, body)?
-        {
-            startup_true.insert(n.as_str());
+        if let Some(body) = startup.binding(g, n).constant_body() {
+            if constant_value(g, "property", n, body)? {
+                startup_true.insert(n.as_str());
+            }
+            continue;
+        }
+        let Some(d) = g.cfg_def(n) else { continue };
+        // TLC splits the property's conjunctions as it reads it, at any level, and refuses a
+        // zero-argument conjunct it holds as a value other than TRUE
+        let value = |m: &str| {
+            if let Some(v) = held.get(m) {
+                return Some(cfg_cv(v));
+            }
+            // TLC computes each constant-level definition with no `<-` once, at startup, a
+            // numeral or string too, and the walk reads that value
+            let body = match startup.binding(g, m) {
+                StartupBinding::StateDef if !startup.held.contains(m) => g
+                    .defs
+                    .get(m)
+                    .filter(|d| d.params.is_empty() && matches!(d.body, Ast::Num(_) | Ast::Str(_)))
+                    .map(|d| &d.body),
+                b => b.constant_body(),
+            }?;
+            match startup_value(g, body) {
+                Startup::Value(c) => Some(c),
+                _ => None,
+            }
+        };
+        match liveness::Live::refused_conjunct(g, &d.body, &None, &value) {
+            None => {}
+            Some(liveness::Refused::False(m)) => {
+                return Err(config_error(format!(
+                    "The spec is trivially false because {m} is false."
+                )));
+            }
+            Some(liveness::Refused::Equals(m, v)) => {
+                return Err(config_error(format!(
+                    "The operator {m}, which equals {v},\ncannot be used as a property"
+                )));
+            }
+            // the tautology TLC stops on here is reported with the others below
+            Some(liveness::Refused::EmptyForall) => break,
         }
     }
     Ok(startup_true)
@@ -2771,9 +2833,10 @@ struct Front {
     order: stage::TlcOrder,
     /// The constant function each cfg table `F(a, b) = v` became, by its constant's name
     tables: Vec<(String, CV)>,
-    /// The cfg's value other than TRUE for each INVARIANT or PROPERTY it names, which TLC
-    /// refuses where it reaches the name
-    valued: HashMap<String, String>,
+    /// The cfg's value TLC holds for each declared constant or definition, through `<-`,
+    /// which it reads in place of the name: one other than TRUE for an INVARIANT or PROPERTY
+    /// is refused where TLC reaches the name, as is a conjunct of a PROPERTY not TRUE
+    held: HashMap<String, cfg::Value>,
     /// LHS names of unscoped `x <- y` where `y` is a built-in constant (`TRUE`, `FALSE`,
     /// `BOOLEAN`, `STRING`), which TLC holds as a value in `defns` rather than an OpDefNode
     builtin_substs: HashSet<String>,
@@ -2932,43 +2995,33 @@ fn front(args: &Args) -> Result<Front> {
         let defined = modules.iter().any(|m| m.defs.iter().any(|d| d.name == *n));
         declared || !defined || scopes.root_defines(n)
     });
-    // a PROPERTY or INVARIANT naming a declared constant or a definition the cfg gives a
-    // value: TLC checks it once, at startup, ignoring one equal to TRUE and refusing any
-    // other value where it reaches the name. A `<-` for the constant wins over its value,
-    // and the name is then checked on every state like a definition unless its target holds
-    // a cfg value; a value for a name the spec does not declare leaves the name undefined
-    let mut valued = HashMap::new();
+    // the value TLC holds for each declared constant or definition the cfg gives one, which
+    // it reads in place of the name. A `<-` for the name wins over its value and holds
+    // what TLC holds for its target: the cfg's value if the target has one (whether it is a
+    // declared constant or a root definition), and otherwise the target's definition
+    let mut held: HashMap<String, cfg::Value> = HashMap::new();
+    for n in modules
+        .iter()
+        .flat_map(|m| m.constants.iter().chain(m.defs.iter().map(|d| &d.name)))
+    {
+        let target = match cfg.substitutions.iter().find(|(x, _)| x == n) {
+            Some((_, y))
+                if modules.iter().any(|m| m.constants.contains(y)) || scopes.root_defines(y) =>
+            {
+                y
+            }
+            Some(_) => continue,
+            None => n,
+        };
+        if let Some((_, v)) = cfg.constants.iter().find(|(c, _)| c == target) {
+            held.insert(n.clone(), v.clone());
+        }
+    }
+    // a PROPERTY or INVARIANT naming a name TLC holds a value for: TLC checks it once, at
+    // startup, ignoring one equal to TRUE and refusing any other value where it reaches the
+    // name; a value for a name the spec does not declare leaves the name undefined
     for names in [&mut cfg.properties, &mut cfg.invariants] {
-        names.retain(|n| {
-            // TLC holds the value for a definition the cfg gives one as for a constant
-            let declared = modules
-                .iter()
-                .any(|m| m.constants.iter().any(|c| c == n) || m.defs.iter().any(|d| d.name == *n));
-            if !declared {
-                return true;
-            }
-            // `n <- y` holds what TLC holds for y: the cfg's value if y has one (whether y
-            // is a declared constant or a root definition), and otherwise y's definition,
-            // checked on states
-            let held = match cfg.substitutions.iter().find(|(x, _)| x == n) {
-                Some((_, y))
-                    if modules.iter().any(|m| m.constants.contains(y))
-                        || scopes.root_defines(y) =>
-                {
-                    y
-                }
-                Some(_) => return true,
-                None => n,
-            };
-            match cfg.constants.iter().find(|(c, _)| c == held) {
-                Some((_, cfg::Value::Bool(true))) => false,
-                Some((_, v)) => {
-                    valued.insert(n.clone(), v.to_string());
-                    true
-                }
-                None => true,
-            }
-        });
+        names.retain(|n| !matches!(held.get(n), Some(cfg::Value::Bool(true))));
     }
     // `x <- FALSE` and the like name a built-in operator, which a definition stands for
     let mut builtin_substs = HashSet::new();
@@ -3042,6 +3095,13 @@ fn front(args: &Args) -> Result<Front> {
         }
     }
     cfg.substitutions.extend(standard_values);
+    let unscoped: Vec<&str> = cfg
+        .substitutions
+        .iter()
+        .map(|(x, _)| x.as_str())
+        .chain(cfg.constants.iter().map(|(x, _)| x.as_str()))
+        .collect();
+    follow_internal_refs(&mut modules, &scopes, &unscoped, &uses.instance_params)?;
     // after the cfg's scoped overrides, which can tell apart two definitions that were alike
     check_one_definition(&modules)?;
     if let (Some(v), Some(s)) = (&cfg.view, &cfg.symmetry) {
@@ -3066,7 +3126,7 @@ fn front(args: &Args) -> Result<Front> {
         init_next_written,
         order,
         tables,
-        valued,
+        held,
         builtin_substs,
         root_overridden,
     })
@@ -3254,7 +3314,7 @@ fn compile_staged(
         init_next_written,
         order,
         tables,
-        valued,
+        held,
         builtin_substs,
         root_overridden,
     } = front(args)?;
@@ -3302,7 +3362,7 @@ fn compile_staged(
             .collect(),
         builtin_substs: &builtin_substs,
     };
-    check_invariants(&g, &cfg, &levels, &startup, &valued)?;
+    check_invariants(&g, &cfg, &levels, &startup, &held)?;
     // TLC refuses the conflict while it reads the cfg, before it evaluates any ASSUME
     if cfg.spec.is_some() && (cfg.init.is_some() || cfg.next.is_some()) {
         return Err(config_error(
@@ -3321,7 +3381,7 @@ fn compile_staged(
     // a SPECIFICATION over no variables has no state to compute, so TLC only checks the
     // ASSUMEs, as it does with no behavior at all
     let stateless = g.vars.is_empty() && cfg.spec.is_some();
-    let startup_true = check_constant_properties(&g, &cfg, &startup, &valued)?;
+    let startup_true = check_constant_properties(&g, &cfg, &startup, &held)?;
     check_empty_forall(&g, &cfg, &startup_true, args.skip_liveness)?;
     let undefined = |what: &str, n: &str| {
         config_error(format!(
@@ -3925,6 +3985,20 @@ fn compile_staged(
             }
             continue;
         }
+        // TLC fingerprints an initial state the CONSTRAINT keeps, by its view when the cfg has
+        // one, and stops on a value it cannot fingerprint with an error whose exit code
+        // depends on where its sort fails, which the generator does not reproduce
+        if view_def.is_none() {
+            for (n, _) in &lay.vars {
+                if let Some(V::C(v)) = b.assigns.get(n)
+                    && g.unfingerprintable_cv(v)
+                {
+                    bail!(
+                        "an initial state gives {n} the value {v}, which TLC cannot fingerprint (a set it cannot enumerate, or whose members it cannot compare), so TLC stops computing the initial states with an error the generator does not reproduce"
+                    );
+                }
+            }
+        }
         // TLC fingerprints an initial state the CONSTRAINT keeps, so it evaluates the view
         // there, and keeps only the first state found with each view; `--all-init` keeps
         // them all, as a log may start in any of them
@@ -4138,11 +4212,12 @@ fn compile_staged(
                         g.want_shape(n, t, &v);
                     }
                     // under a VIEW, TLC fingerprints the view rather than the state
-                    if cfg.view.is_none() {
-                        g.fingerprint_check(&mut b, &v);
-                    }
+                    let store = match cfg.view {
+                        None => stage::Store::State,
+                        Some(_) => stage::Store::Scratch,
+                    };
                     stage::STORE.with(|s| *s.borrow_mut() = Some(n.as_str().into()));
-                    let wrote = g.write_lay(&mut b, l, &v, &mut writes);
+                    let wrote = g.write_lay(&mut b, l, &v, store, &mut writes);
                     stage::STORE.with(|s| *s.borrow_mut() = None);
                     wrote.map_err(e)?
                 }
@@ -6160,6 +6235,108 @@ fn declaration_defs(modules: &[Module], id: &subst::DeclId) -> Vec<(usize, usize
     held
 }
 
+/// Points each INSTANCE copy's reference at the unscoped override TLC reads there. SANY
+/// points a copied body at the declarations its own module sees, and an unscoped value or
+/// `<-` sits on the root's declaration, so `I!F`'s reference to `G`, which the expansion
+/// names `I!G`, reads the override of `G` exactly when the root's `G` is the declaration `F`
+/// was written against, while `I!G`, a declaration of its own, keeps its body. A reference
+/// whose name reads an override its declaration does not hold, as a substituting bare
+/// INSTANCE's copy of `G` does for the copy of `F` reading the `G` it wrapped, is refused
+fn follow_internal_refs(
+    modules: &mut [Module],
+    scopes: &subst::Scopes,
+    unscoped: &[&str],
+    instance_params: &HashMap<(String, String), usize>,
+) -> Result<()> {
+    /// An overridden declaration: the root's name for it and the definitions holding it
+    struct Overridden<'n> {
+        name: &'n str,
+        id: subst::DeclId,
+        held: Vec<(usize, usize)>,
+    }
+    let overridden: Vec<Overridden> = unscoped
+        .iter()
+        .filter_map(|&name| {
+            let id = scopes.root_node(name)?;
+            let held = declaration_defs(modules, &id);
+            (!held.is_empty()).then_some(Overridden { name, id, held })
+        })
+        .collect();
+    if overridden.is_empty() {
+        return Ok(());
+    }
+    for (i, md) in modules.iter_mut().enumerate() {
+        for r in md.internal_refs.clone() {
+            let Some(x) = md.defs.iter().rposition(|d| d.name == r.def) else {
+                continue;
+            };
+            let at = match &r.copied_by {
+                Some(by) => subst::Node::Copied {
+                    by: by.clone(),
+                    from: r.module.clone(),
+                },
+                None => subst::Node::Written(r.module.clone()),
+            };
+            let stands_for = subst::DeclId {
+                name: r.name.clone(),
+                at,
+            };
+            let follows = overridden
+                .iter()
+                .find(|o| o.id == stands_for)
+                .map(|o| o.name);
+            let reads = md
+                .defs
+                .iter()
+                .rposition(|d| d.name == r.names)
+                .and_then(|c| {
+                    overridden
+                        .iter()
+                        .find(|o| o.held.contains(&(i, c)))
+                        .map(|o| o.name)
+                });
+            let d = md.defs[x].clone();
+            let unread = |body: &Ast| rename(body, &r.names, "\0").is_ok_and(|b| b == *body);
+            match (follows, reads) {
+                (Some(n), Some(m)) if n == m => {}
+                (Some(n), _) => {
+                    if unread(&d.body) {
+                        continue;
+                    }
+                    let twice = md.defs.iter().filter(|e| e.name == r.def).count() > 1;
+                    let leading = instance_params
+                        .get(&(md.name.clone(), r.names.clone()))
+                        .copied()
+                        .unwrap_or(0);
+                    if twice || leading > 0 || d.params.iter().any(|p| p == n) {
+                        bail!(
+                            "CONSTANT {n}: {} reads the root's {n} through {}, which TLC overrides there and the generator cannot point it at",
+                            r.def,
+                            r.names
+                        );
+                    }
+                    let body = rename(&d.body, &r.names, n)
+                        .map_err(|w| eyre!("CONSTANT {n}: {}: {w}", r.def))?;
+                    md.defs[x] = Rc::new(Def {
+                        name: d.name.clone(),
+                        params: d.params.clone(),
+                        op_arity: d.op_arity.clone(),
+                        body,
+                    });
+                }
+                (None, Some(m)) if !unread(&d.body) => bail!(
+                    "CONSTANT {m}: {} reads {}, which an INSTANCE copied apart from the declaration {} was written against, so TLC does not read the override there and the generator cannot tell the two apart",
+                    r.def,
+                    r.names,
+                    r.def
+                ),
+                _ => {}
+            }
+        }
+    }
+    Ok(())
+}
+
 /// A module-scoped override of the cfg, which TLC sets on the body of the definition it names
 /// in its module's scope (`SpecProcessor.processSpec`)
 #[derive(Clone, Debug)]
@@ -6649,10 +6826,15 @@ fn bounded_rec_subset<'a>(
         if set != v || stage::lookup(env, v).is_some() {
             continue;
         }
-        let atoms: Vec<&Ast> = match &**body {
-            Ast::And(xs) => xs.iter().collect(),
-            e => vec![e],
-        };
+        // an infix chain nests to the left, so collect the conjuncts at every depth
+        fn conjuncts<'b>(a: &'b Ast, out: &mut Vec<&'b Ast>) {
+            match a {
+                Ast::And(xs) => xs.iter().for_each(|x| conjuncts(x, out)),
+                e => out.push(e),
+            }
+        }
+        let mut atoms = Vec::new();
+        conjuncts(body, &mut atoms);
         for atom in atoms {
             for (f, (lo, hi)) in bounds.iter_mut() {
                 let is_field = |a: &Ast| matches!(a, Ast::Field(r, n) if n == f && matches!(&**r, Ast::Ident(y) if y == x));
@@ -6726,8 +6908,17 @@ fn check_substitutes(g: &Gen, subs: &[(String, String)], constants: &HashSet<&st
         let before = g.state_reads.get();
         // TLC computes it while it reads the spec, before its checker exists
         g.builtins.set_substituting(true);
-        let result = g.ev(&mut Cx::default(), &None, &d.body);
+        let mut cx = Cx::default();
+        let result = g.ev(&mut cx, &None, &d.body);
         g.builtins.set_substituting(false);
+        // a constant's guards fold away, so an error check that is simply false, such as
+        // `Assert(FALSE, msg)`'s in the branch an `IF TRUE` takes, is one TLC raises
+        let result = match result {
+            Ok(_) if cx.checks.iter().any(|(c, k)| c == "false" && k.raises()) => {
+                Err(format!("{EVAL_ERROR}: evaluating {y} raises an error"))
+            }
+            r => r,
+        };
         if g.subst_cycle.get() {
             bail!(
                 "the cfg substitutes {y} for {x}, and {y} refers back to {x} through the cfg's substitutions, on which TLC overflows its stack"
@@ -6921,7 +7112,8 @@ fn view_code<'a>(
     }
     lay.shift_ids(ps.iter().map(|p| p.id + 1).max().unwrap_or(0));
     let mut writes = Vec::new();
-    g.write_lay(&mut cx, &lay, &v, &mut writes)
+    // the view's type admits no value TLC fails to fingerprint, checked above
+    g.write_lay(&mut cx, &lay, &v, stage::Store::Scratch, &mut writes)
         .map_err(|m| eyre!("VIEW {n}: {m}"))?;
     // any check failing is an error TLC raises evaluating the view, or a value its encoding
     // cannot hold; either stops the run

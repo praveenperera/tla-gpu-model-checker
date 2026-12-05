@@ -149,28 +149,43 @@ pub enum Unfingerprintable {
     /// `--tlc-ints`: a set whose number of elements is past TLC's 32-bit integers, which it
     /// fails computing as it enumerates the set (`EC.TLC_MODULE_OVERFLOW`)
     TooLarge(CV),
+    /// A set, or a function's domain, holding two values TLC cannot compare, such as
+    /// `{1, TRUE}`, which its sort stops on as it normalizes the value
+    Unordered(CV),
 }
 
 impl CV {
     /// Whether TLC can fingerprint this value as a state's: it normalizes every set it holds
     /// by listing its members, so a described set must be finite and, with `tlc_ints`, have a
-    /// number of elements TLC's 32-bit integers hold
-    pub fn fingerprintable(&self, tlc_ints: bool) -> Result<(), Unfingerprintable> {
+    /// number of elements TLC's 32-bit integers hold, and it sorts every set and function
+    /// domain, which stops on two members it cannot compare in its order `ord`
+    /// (`stage::sort_stops`)
+    pub fn fingerprintable(&self, tlc_ints: bool, ord: &TlcOrder) -> Result<(), Unfingerprintable> {
+        let each = |xs: &mut dyn Iterator<Item = &CV>| {
+            xs.map(|x| x.fingerprintable(tlc_ints, ord))
+                .find(Result::is_err)
+                .unwrap_or(Ok(()))
+        };
         match self {
             CV::Bool(_) | CV::Int(_) | CV::Str(_) | CV::Model(_) => Ok(()),
-            CV::Tup(xs) | CV::Set(xs) => xs.iter().try_for_each(|x| x.fingerprintable(tlc_ints)),
-            CV::Rec(fs) => fs.iter().try_for_each(|(_, x)| x.fingerprintable(tlc_ints)),
-            CV::Fun(kv) => kv.iter().try_for_each(|(k, v)| {
-                k.fingerprintable(tlc_ints)?;
-                v.fingerprintable(tlc_ints)
-            }),
-            CV::Sym(_) => self.tlc_size(tlc_ints).map(|_| ()),
+            CV::Tup(xs) => each(&mut xs.iter()),
+            CV::Set(_) => self.tlc_size(tlc_ints, ord).map(|_| ()),
+            CV::Rec(fs) => each(&mut fs.iter().map(|(_, x)| x)),
+            CV::Fun(kv) => {
+                each(&mut kv.iter().flat_map(|(k, v)| [k, v]))?;
+                let keys: Vec<CV> = kv.iter().map(|(k, _)| k.clone()).collect();
+                if crate::stage::sort_stops(&keys, ord) {
+                    return Err(Unfingerprintable::Unordered(self.clone()));
+                }
+                Ok(())
+            }
+            CV::Sym(_) => self.tlc_size(tlc_ints, ord).map(|_| ()),
         }
     }
 
     /// The number of elements TLC computes for the set, past its integers an error with
     /// `tlc_ints`; its members are checked as `fingerprintable` checks them
-    fn tlc_size(&self, tlc_ints: bool) -> Result<u128, Unfingerprintable> {
+    fn tlc_size(&self, tlc_ints: bool, ord: &TlcOrder) -> Result<u128, Unfingerprintable> {
         let too_large = || Unfingerprintable::TooLarge(self.clone());
         let fits = |n: Option<u128>| match n {
             Some(n) if !tlc_ints || n <= i32::MAX as u128 => Ok(n),
@@ -178,7 +193,7 @@ impl CV {
         };
         // an empty factor empties the product, whatever the others hold
         let product = |xs: &mut dyn Iterator<Item = &CV>| -> Result<u128, Unfingerprintable> {
-            let sizes: Vec<_> = xs.map(|x| x.tlc_size(tlc_ints)).collect();
+            let sizes: Vec<_> = xs.map(|x| x.tlc_size(tlc_ints, ord)).collect();
             if sizes.iter().any(|n| matches!(n, Ok(0))) {
                 return Ok(0);
             }
@@ -190,7 +205,11 @@ impl CV {
         };
         match self {
             CV::Set(xs) => {
-                xs.iter().try_for_each(|x| x.fingerprintable(tlc_ints))?;
+                xs.iter()
+                    .try_for_each(|x| x.fingerprintable(tlc_ints, ord))?;
+                if crate::stage::sort_stops(xs, ord) {
+                    return Err(Unfingerprintable::Unordered(self.clone()));
+                }
                 Ok(xs.len() as u128)
             }
             CV::Sym(s) => match &**s {
@@ -204,18 +223,18 @@ impl CV {
                 | Sym::Cup(_)
                 | Sym::Diff(..) => Err(Unfingerprintable::Infinite(self.clone())),
                 // TLC's SubsetValue overflows past 30 elements, as 2^31 is past its integers
-                Sym::Subset(b) => match b.tlc_size(tlc_ints)? {
+                Sym::Subset(b) => match b.tlc_size(tlc_ints, ord)? {
                     n if n < 31 => Ok(1 << n),
                     n if !tlc_ints && n < 127 => Ok(1 << n),
                     _ => Err(too_large()),
                 },
                 Sym::FuncSet(d, c) => {
                     // `[{} -> S]` is `{<<>>}`, and `[D -> {}]` empty, whatever the other side
-                    let d = d.tlc_size(tlc_ints);
+                    let d = d.tlc_size(tlc_ints, ord);
                     if matches!(d, Ok(0)) {
                         return Ok(1);
                     }
-                    let c = c.tlc_size(tlc_ints);
+                    let c = c.tlc_size(tlc_ints, ord);
                     if matches!(c, Ok(0)) {
                         return Ok(0);
                     }
@@ -233,7 +252,7 @@ impl CV {
                 Sym::Product(xs) => product(&mut xs.iter()),
                 Sym::Perms(b) => {
                     let mut n: u128 = 1;
-                    for k in 1..=b.tlc_size(tlc_ints)? {
+                    for k in 1..=b.tlc_size(tlc_ints, ord)? {
                         n = fits(n.checked_mul(k))?;
                     }
                     Ok(n)
@@ -685,10 +704,9 @@ impl CV {
                 Sym::Nat | Sym::Int | Sym::Str => match (&**sym, self) {
                     (Sym::Nat, CV::Int(i)) => Ok(*i >= 0),
                     (Sym::Int, CV::Int(_)) | (Sym::Str, CV::Str(_)) => Ok(true),
-                    (_, CV::Model(_)) => Ok(false),
-                    _ => Err(eval_error(format!(
-                        "{self} compared with the members of {s}"
-                    ))),
+                    // an untyped model value is in none of them, and a typed one stops TLC
+                    // ("Attempted to check if the typed model value a_A is an element of")
+                    _ => self.wrong_kind(s),
                 },
                 Sym::Seq(e) => match self {
                     CV::Tup(xs) => {
@@ -811,19 +829,30 @@ pub fn eq_stops(a: &CV, b: &CV, ord: &TlcOrder) -> bool {
         None => {}
     }
     match (a, b) {
+        // two sets of sequences compare their element sets
+        (CV::Sym(x), CV::Sym(y)) if matches!((&**x, &**y), (Sym::Seq(_), Sym::Seq(_))) => {
+            let (Sym::Seq(p), Sym::Seq(q)) = (&**x, &**y) else {
+                unreachable!()
+            };
+            eq_stops(p, q, ord)
+        }
         (CV::Sym(x), CV::Sym(y)) => match (java_set(x), java_set(y)) {
             (Some(p), Some(q)) => p != q,
             (None, None) => false,
             _ => true,
         },
         (CV::Sym(x), _) | (_, CV::Sym(x)) => java_set(x).is_some(),
+        // TLC normalizes both sets before it compares their sizes, so either one it cannot
+        // sort stops it, as `{1, TRUE} = {1, TRUE}` does
         (CV::Set(xs), CV::Set(ys)) => {
-            xs.len() == ys.len()
-                && ordered_stop(
-                    &xs.iter().collect::<Vec<_>>(),
-                    &ys.iter().collect::<Vec<_>>(),
-                    ord,
-                )
+            crate::stage::sort_stops(xs, ord)
+                || crate::stage::sort_stops(ys, ord)
+                || xs.len() == ys.len()
+                    && ordered_stop(
+                        &xs.iter().collect::<Vec<_>>(),
+                        &ys.iter().collect::<Vec<_>>(),
+                        ord,
+                    )
         }
         _ => match (a.graph(), b.graph()) {
             (Some(g), Some(h)) if g.len() == h.len() => {

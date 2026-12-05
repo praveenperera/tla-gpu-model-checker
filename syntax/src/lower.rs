@@ -7,7 +7,8 @@
 //! `tla-mc` without rewriting its evaluator:
 //!
 //! - parentheses and labels disappear; bulleted and infix `/\` and `\/` become [`Ast::And`]
-//!   and [`Ast::Or`], an infix one extending a list on its left
+//!   and [`Ast::Or`], a bulleted list one node with every item and an infix chain nested
+//!   to the left with two items per node, as SANY builds it
 //! - a bound `x, y \in S` becomes one [`Bound`] per name, each with its own copy of `S`
 //! - operator symbols take one spelling ([`spelling`]): `#` for `/=` and `≠`, `<=` for
 //!   `=<` and `\leq`, `>=` for `\geq`, `<=>` for `\equiv`, `\cup`, `\cap` and `\X` for their
@@ -273,8 +274,30 @@ pub struct Module {
     /// M's `Op`, and so reaches it, while an unscoped one, set on the root's declaration,
     /// does not; empty after [`lower`]
     pub named_copies: HashSet<String>,
+    /// Each name an INSTANCE copy's body reads that stands for the declaration of the module
+    /// that wrote the body, not for the copy of it the INSTANCE made: SANY points a copied
+    /// body at the declarations its own module sees, so a cfg override set on the root's
+    /// declaration reaches `I!F`'s reference to `G` exactly when that declaration is the one
+    /// `F` was written against; empty after [`lower`]
+    pub internal_refs: Vec<InternalRef>,
     /// The modules nested in this one, in order, each lowered on its own
     pub inner: Vec<Module>,
+}
+
+/// A name an INSTANCE copy's body reads, and the declaration it stands for ([`Module::internal_refs`])
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InternalRef {
+    /// The copy whose body reads the name
+    pub def: String,
+    /// The name the body reads, the copy of the declaration in this module
+    pub names: String,
+    /// The module that wrote the declaration the name stands for
+    pub module: String,
+    /// The declaration's name there
+    pub name: String,
+    /// The module whose bare INSTANCE holds the declaration as a copy of its own, where the
+    /// body's module saw it as one
+    pub copied_by: Option<String>,
 }
 
 /// Lowers a parsed module and the modules nested in it
