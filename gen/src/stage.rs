@@ -10,7 +10,10 @@
 //! Every runtime piece is bound to a fresh `let vN` in the current block, so code size
 //! stays linear in the spec; LLVM removes what a block doesn't use and merges repeats
 
-use crate::cv::{CV, R, Sym, Univ, eval_error, model_type, set_eq};
+use crate::cv::{
+    CV, CapSide, R, Sym, TlcEnumerableClass, Univ, cap_enumerated_side, eval_error, model_type,
+    set_eq,
+};
 use crate::ty::{Edge, Lay, Layout, Past, Pos, Reach, Ty, clog2};
 use std::cell::{Cell, RefCell};
 use std::cmp::Ordering;
@@ -247,6 +250,11 @@ impl SharedBuilt {
         self.touched.set(true);
     }
 
+    /// Whether a use has already been recorded that may have normalized this set in place
+    pub fn touched(&self) -> bool {
+        self.touched.get()
+    }
+
     /// The order still provable for this set (`Exact` downgrades to `Unknown` once touched)
     pub fn order(&self) -> BuiltOrder {
         match &self.order {
@@ -260,13 +268,32 @@ impl SharedBuilt {
 /// fingerprinting (`Init`, `Next`, `ENABLED`)
 #[derive(Clone, Debug)]
 pub enum AssignedHeld {
-    Built(V, BuiltOrder),
+    Built(V, Rc<SharedBuilt>),
     Lazy(V),
     Normalized(V),
     Cup(Box<AssignedHeld>, Box<AssignedHeld>),
     Cap(Box<AssignedHeld>, Box<AssignedHeld>),
     Diff(Box<AssignedHeld>, Box<AssignedHeld>),
     Product(Vec<AssignedHeld>),
+}
+
+impl AssignedHeld {
+    /// Records that a use may have normalized any built set operands held inside this tree
+    pub fn touch_built(&self) {
+        match self {
+            AssignedHeld::Built(_, sb) => sb.touch(),
+            AssignedHeld::Lazy(_) | AssignedHeld::Normalized(_) => {}
+            AssignedHeld::Cup(a, b) | AssignedHeld::Cap(a, b) | AssignedHeld::Diff(a, b) => {
+                a.touch_built();
+                b.touch_built();
+            }
+            AssignedHeld::Product(ps) => {
+                for p in ps {
+                    p.touch_built();
+                }
+            }
+        }
+    }
 }
 
 /// The one set object TLC holds for a variable assigned earlier in an `Init`, `Next` or
@@ -290,9 +317,11 @@ impl SharedSet {
         }
     }
 
-    /// Records a use that may have normalized the object for every alias and later fork
+    /// Records a use that may have normalized the object (and its built operands) for every
+    /// alias and later fork
     pub fn touch(&self) {
         self.touched.set(true);
+        self.tree.touch_built();
     }
 
     pub fn touched(&self) -> bool {
@@ -315,25 +344,35 @@ pub enum AssignedSet {
     Opaque,
 }
 
-/// Whether TLC's value for `v` is a set that is not `Enumerable`: `Int`, `Nat` and `STRING`,
-/// Whether TLC holds `v` as a set that is not `Enumerable` (`Int`, `Nat`, `STRING`, a
-/// difference whose left operand is not enumerable, or an intersection whose operands are
-/// both not enumerable), so `SetCapValue$Enumerator` lists the other operand
-pub fn unenumerable(v: &V) -> bool {
+/// TLC's outer `Enumerable` value class for staged value `v` (`val instanceof Enumerable` in
+/// `SetCapValue$Enumerator`), never recursing into inner operands of lazy wrappers
+pub fn tlc_enumerable_class(v: &V) -> TlcEnumerableClass {
     match v {
-        V::C(CV::Sym(s)) => match &**s {
-            Sym::Nat | Sym::Int | Sym::Str => true,
-            Sym::Diff(a, _) => {
-                matches!(a, CV::Sym(s) if matches!(**s, Sym::Nat | Sym::Int | Sym::Str))
+        V::C(c) => c.tlc_enumerable_class(),
+        // every staged set wrapper (`Product`, `FuncSet`, `RecSet`, `Subset`, `Cap`, `Diff`,
+        // `Cup`, `Guarded`) maps to a TLC `EnumerableValue` subclass
+        V::X(_) | V::Set(..) | V::Elems(_) | V::Sparse(..) => TlcEnumerableClass::Enumerable,
+        V::I(..)
+        | V::B(..)
+        | V::Tup(_)
+        | V::Rec(_)
+        | V::Fun(_)
+        | V::Map { .. }
+        | V::Seq(..)
+        | V::Var(..)
+        | V::RtFun(..) => TlcEnumerableClass::NonEnumerable,
+        V::E(u, _) => {
+            let mut iter = u.list.iter().map(CV::tlc_enumerable_class);
+            let Some(first) = iter.next() else {
+                return TlcEnumerableClass::Unknown;
+            };
+            if iter.all(|c| c == first) {
+                first
+            } else {
+                TlcEnumerableClass::Unknown
             }
-            _ => false,
-        },
-        V::X(sx) => match &**sx {
-            SetX::Cap(a, b) => unenumerable(a) && unenumerable(b),
-            SetX::Diff(a, _) => unenumerable(a),
-            _ => false,
-        },
-        _ => false,
+        }
+        V::H(_) => TlcEnumerableClass::Unknown,
     }
 }
 
@@ -483,6 +522,18 @@ impl Cx {
                 b.touch();
             }
             _ => {}
+        }
+    }
+
+    /// Marks every tracked set assigned on this branch as touched when a completed successor
+    /// state is fingerprinted by TLC, normalizing its sets in place for any sibling disjunct
+    pub(crate) fn touch_assigned(&self) {
+        for aset in self.assigned_sets.values() {
+            match aset {
+                AssignedSet::Held(s) => s.touch(),
+                AssignedSet::Built(b) => b.touch(),
+                AssignedSet::LazyFlat | AssignedSet::Normalized | AssignedSet::Opaque => {}
+            }
         }
     }
 }
@@ -5529,22 +5580,10 @@ impl<'a> Gen<'a> {
         }
         // TLC reduces `S \cap T` over a built `SetEnumValue` by iterating that built set and
         // testing membership in the other operand, and `S \ T` over a built `S` the same way,
-        // so an unvisited lazy operand on the other side is never enumerated
-        if op == "\\cap" {
-            let pair = match (&a, &b) {
-                (V::C(CV::Set(_)), V::X(_)) => Some((&a, &b)),
-                (V::X(_), V::C(CV::Set(_))) => Some((&b, &a)),
-                _ => None,
-            };
-            if let Some((built, lazy)) = pair {
-                return self.materialize(
-                    cx,
-                    &V::X(Box::new(SetX::Cap(
-                        Box::new(built.clone()),
-                        Box::new(lazy.clone()),
-                    ))),
-                );
-            }
+        // so an unvisited lazy operand on the other side is never enumerated; callers already
+        // put a Reducible right operand of `\cap` in `a`
+        if op == "\\cap" && matches!((&a, &b), (V::C(CV::Set(_)), V::X(_))) {
+            return self.materialize(cx, &V::X(Box::new(SetX::Cap(Box::new(a), Box::new(b)))));
         } else if op == "\\" && matches!((&a, &b), (V::C(CV::Set(_)), V::X(_))) {
             return self.materialize(cx, &V::X(Box::new(SetX::Diff(Box::new(a), Box::new(b)))));
         }
@@ -5575,12 +5614,16 @@ impl<'a> Gen<'a> {
                 let (x, y) = (x.elems()?, y.elems()?);
                 return Ok(V::C(CV::set(x.into_iter().chain(y).collect())));
             }
-            // TLC lists the built operand of `\\cap` (the left one of `\\`) and tests each
-            // member with the other's `member`, which for a described set such as a product
-            // is TLC's own test, errors included, not equality with its members
-            let (listed, other) = match (x, y) {
-                (CV::Sym(_), CV::Set(_)) if op == "\\cap" => (y, x),
-                _ => (x, y),
+            // TLC lists the left operand of `\cap` (callers already put a Reducible right
+            // operand in `a`), switching to `b` only when `a`'s outer value class is not
+            // `Enumerable` and `b`'s is (`SetCapValue$Enumerator`), and always lists `a` for `\`
+            let (listed, other) = if op == "\\cap" {
+                match cap_enumerated_side(x.tlc_enumerable_class(), y.tlc_enumerable_class())? {
+                    CapSide::Left => (x, y),
+                    CapSide::Right => (y, x),
+                }
+            } else {
+                (x, y)
             };
             let mut kept = Vec::new();
             for e in listed.elems()? {
@@ -10642,12 +10685,16 @@ impl<'a> Gen<'a> {
                 }
                 Ok(out)
             }
-            // TLC's SetCapValue$Enumerator lists `a` and tests each element with
-            // `b.member(elem)`, unless `a` is not Enumerable (`Int`, `Nat`, `STRING`), when it
-            // lists `b` and tests each element with `a.member(elem)`; SetDiffValue$Enumerator
-            // always lists `a`
+            // TLC's SetCapValue$Enumerator chooses the enumerated side by the outer operand's
+            // `Enumerable` class (`if (set1 instanceof Enumerable) ... else if (set2 instanceof
+            // Enumerable) ...`), never by whether inner enumeration succeeds; SetDiffValue always
+            // lists `a`
             SetX::Cap(a, b) => {
-                let (a, b) = if unenumerable(a) { (b, a) } else { (a, b) };
+                let (a, b) =
+                    match cap_enumerated_side(tlc_enumerable_class(a), tlc_enumerable_class(b))? {
+                        CapSide::Left => (a, b),
+                        CapSide::Right => (b, a),
+                    };
                 let dom = self.domain_of(cx, a)?;
                 let mut out = Vec::new();
                 for (m, g) in dom {
@@ -13966,23 +14013,45 @@ impl<'a> Gen<'a> {
             ".." => self.range(cx, &x, &y),
             "\\cup" => self.set_op(cx, op, x, y),
             "\\cap" | "\\" => {
-                // TLC leaves `A \cap B` lazy (`SetCapValue`) when neither operand is `Reducible`,
-                // and `A \ B` lazy (`SetDiffValue`) when `A` is not `Reducible`. Keep constant
-                // folding when `set_op` succeeds cleanly without errors, and defer as `SetX`
-                // otherwise so unused lazy intersections/differences do not fail eagerly
+                // TLC's OPCODE_cap calls `val1.cap(val2)` when `val1` is Reducible, else
+                // `val2.cap(val1)` when `val2` is Reducible, else `new SetCapValue(val1, val2)`;
+                // OPCODE_setdiff leaves `A \ B` lazy (`SetDiffValue`) when `A` is not Reducible.
+                // Constant-fold via `materialize` on the `SetX` when it succeeds cleanly without
+                // errors or runtime effects, and defer as `SetX` otherwise
                 let sa = self.set_shape(cx, env, a);
-                let lazy = if op == "\\cap" {
+                if op == "\\cap" {
                     let sb = self.set_shape(cx, env, b);
-                    sa.is_lazy() && (sb.is_lazy() || sb == crate::act::listing::SetShape::NotSet)
-                } else {
-                    sa.is_lazy()
-                };
-                if lazy {
+                    if sa.is_built() {
+                        return self.set_op(cx, "\\cap", x, y);
+                    }
+                    if sb.is_built() {
+                        return self.set_op(cx, "\\cap", y, x);
+                    }
+                    let neither_reducible = (sa.is_lazy()
+                        && (sb.is_lazy() || sb == crate::act::listing::SetShape::NotSet))
+                        || (sa == crate::act::listing::SetShape::NotSet && sb.is_lazy());
+                    if neither_reducible {
+                        let cap = V::X(Box::new(SetX::Cap(Box::new(x), Box::new(y))));
+                        let mut probe = cx.clone();
+                        let before = (probe.checks.len(), probe.err_at.len());
+                        let (res, used_rt) = self.rt.probe(|| self.materialize(&mut probe, &cap));
+                        if !used_rt
+                            && let Ok(v) = res
+                            && probe.checks.len() == before.0
+                            && probe.err_at.len() == before.1
+                        {
+                            *cx = probe;
+                            return Ok(v);
+                        }
+                        return Ok(cap);
+                    }
+                    return self.set_op(cx, "\\cap", x, y);
+                }
+                if sa.is_lazy() {
+                    let diff = V::X(Box::new(SetX::Diff(Box::new(x), Box::new(y))));
                     let mut probe = cx.clone();
                     let before = (probe.checks.len(), probe.err_at.len());
-                    let (res, used_rt) = self
-                        .rt
-                        .probe(|| self.set_op(&mut probe, op, x.clone(), y.clone()));
+                    let (res, used_rt) = self.rt.probe(|| self.materialize(&mut probe, &diff));
                     if !used_rt
                         && let Ok(v) = res
                         && probe.checks.len() == before.0
@@ -13991,12 +14060,7 @@ impl<'a> Gen<'a> {
                         *cx = probe;
                         return Ok(v);
                     }
-                    let sx = if op == "\\cap" {
-                        SetX::Cap(Box::new(x), Box::new(y))
-                    } else {
-                        SetX::Diff(Box::new(x), Box::new(y))
-                    };
-                    return Ok(V::X(Box::new(sx)));
+                    return Ok(diff);
                 }
                 self.set_op(cx, op, x, y)
             }

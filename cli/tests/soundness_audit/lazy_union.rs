@@ -7,8 +7,8 @@
 //! continuation, while membership/intersection/difference test only the candidate at hand.
 //! Unknown, recursive, or opaque set forms refuse cleanly instead of losing repeats or order
 
-use crate::harness::counts;
-use crate::support::{BACKENDS, check, modes, write_spec};
+use crate::harness::{counts, run};
+use crate::support::{BACKENDS, arg, check, modes, write_spec};
 
 fn spec(name: &str, vars: &str, defs: &str) -> String {
     format!("---- MODULE {name} ----\nEXTENDS Naturals\nVARIABLES {vars}\n{defs}\n====\n")
@@ -1214,6 +1214,208 @@ fn a_cap_with_an_unenumerable_left_operand_lists_the_right() {
                         assert_eq!(v["error"]["kind"], "init_evaluation", "{what}");
                     }
                 }
+            }
+        }
+    }
+}
+
+/// TLC's `SetCapValue$Enumerator` selects which operand to enumerate by the outer value's
+/// `Enumerable` class (`SetDiffValue`, `SetCapValue` and `SetCupValue` all implement `Enumerable`
+/// even when enumerating an inner `Int`/`Nat` fails). Never silently switch to the right operand
+/// to skip an inner error, while keeping pruned and direct non-`Enumerable` controls passing.
+/// Confirmed against TLC 2026.11.28
+#[test]
+fn nested_lazy_intersection_respects_outer_enumerable_class() {
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let refused = [
+        (
+            "NestedInfinite",
+            "VARIABLES x, y\nInit == x = 0 /\\ y = {}\nNext == x = 0 /\\ x' = 1 /\\ y' = (Int \\ {0}) \\cap ({} \\X {})",
+        ),
+        (
+            "NestedInfiniteCap",
+            "VARIABLES x, y\nInit == x = 0 /\\ y = {}\nNext == x = 0 /\\ x' = 1 /\\ y' = (Int \\cap Nat) \\cap ({} \\X {})",
+        ),
+        (
+            "NestedAction",
+            "VARIABLE x\nInit == x = <<0,0>>\nNext == x' \\in ((Int \\ {0}) \\cap ({} \\X {}))",
+        ),
+        (
+            "DiffCapCapEmpty",
+            "VARIABLES x, y\nInit == x = 0 /\\ y = {}\nNext == x = 0 /\\ x' = 1 /\\ y' = (Int \\ {0}) \\cap (({} \\X {}) \\cap ({} \\X {}))",
+        ),
+        (
+            "DiffCapCupEmpty",
+            "VARIABLES x, y\nInit == x = 0 /\\ y = {}\nNext == x = 0 /\\ x' = 1 /\\ y' = (Int \\ {0}) \\cap (({} \\X {}) \\cup ({} \\X {}))",
+        ),
+    ];
+    for (name, body) in refused {
+        let (tla, cfg) = write_spec(
+            dir.path(),
+            name,
+            &format!("---- MODULE {name} ----\nEXTENDS Integers\n{body}\n====\n"),
+            "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n",
+        );
+        for backend in BACKENDS {
+            for (i, mode) in modes(dir.path(), name).iter().enumerate() {
+                let (code, v) = check(&tla, &cfg, backend, mode);
+                let what = format!("{name} mode {i} {backend}: {v}");
+                assert_eq!(code, Some(1), "{what}");
+                assert_eq!(v["error"]["kind"], "generation", "{what}");
+            }
+        }
+    }
+
+    let passing = [
+        (
+            "NestedPruned",
+            "VARIABLES x, y\nInit == x = 0 /\\ y = {}\nNext == x = 0 /\\ x' = 1 /\\ y' = (Int \\ {0}) \\cap ({} \\X {})\nKeep == x = 0",
+            "INIT Init\nNEXT Next\nCONSTRAINT Keep\nCHECK_DEADLOCK FALSE\n",
+            (1, 2, 1),
+        ),
+        (
+            "NestedCapPruned",
+            "VARIABLES x, y\nInit == x = 0 /\\ y = {}\nNext == x = 0 /\\ x' = 1 /\\ y' = (Int \\cap Nat) \\cap ({} \\X {})\nKeep == x = 0",
+            "INIT Init\nNEXT Next\nCONSTRAINT Keep\nCHECK_DEADLOCK FALSE\n",
+            (1, 2, 1),
+        ),
+        (
+            "DirectIntCap",
+            "VARIABLES x, y\nInit == x = 0 /\\ y = {}\nNext == x = 0 /\\ x' = 1 /\\ y' = Int \\cap ({} \\X {})",
+            "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n",
+            (2, 2, 2),
+        ),
+        (
+            "BuiltEmptyCap",
+            "VARIABLES x, y\nInit == x = 0 /\\ y = {}\nNext == x = 0 /\\ x' = 1 /\\ y' = (Int \\ {0}) \\cap {}",
+            "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n",
+            (2, 2, 2),
+        ),
+    ];
+    for (name, body, cfg_src, want) in passing {
+        let (tla, cfg) = write_spec(
+            dir.path(),
+            name,
+            &format!("---- MODULE {name} ----\nEXTENDS Integers\n{body}\n====\n"),
+            cfg_src,
+        );
+        for backend in BACKENDS {
+            for (i, mode) in modes(dir.path(), name).iter().enumerate() {
+                let (code, v) = check(&tla, &cfg, backend, mode);
+                let what = format!("{name} mode {i} {backend}: {v}");
+                assert_eq!(code, Some(0), "{what}");
+                assert_eq!(counts(&v), want, "{what}");
+            }
+        }
+    }
+}
+
+/// TLC's `SetEnumValue.cup` returns `b` directly when `a` is empty (`{} \cup s'` aliases `s'`),
+/// normalizes `b` in place when `a` is non-empty (`{e} \cup s'`), and copies `a.elems` into a new
+/// `SetEnumValue` (`s' \cup {}` does not alias `s'`). Fingerprinting a sibling disjunct's
+/// successor also normalizes `s'` in place. Confirmed against TLC 2026.11.28
+#[test]
+fn empty_union_preserves_shared_built_and_lazy_alias_identity() {
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let refused = [
+        (
+            "UnionAliasPrint",
+            "VARIABLES x, s, u\nInit == x = <<0,0>> /\\ s = {} /\\ u = {}\nNext == /\\ x = <<0,0>>\n        /\\ s' = {<<2,0>>, <<1,0>>, <<2,0>>}\n        /\\ u' = {} \\cup s'\n        /\\ Cardinality(s') = 2\n        /\\ x' \\in (u' \\cap {m \\in ((1..2) \\X {0}) : PrintT(m)})",
+            "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n",
+        ),
+        (
+            "UnionAliasVerdict",
+            "VARIABLES x, s, u\nASSUME TLCSet(0, 0)\nInit == x = <<0,0>> /\\ s = {} /\\ u = {}\nNext == /\\ x = <<0,0>>\n        /\\ s' = {<<2,0>>, <<1,0>>, <<2,0>>}\n        /\\ u' = {} \\cup s'\n        /\\ Cardinality(s') = 2\n        /\\ x' \\in (u' \\cap {m \\in ((1..2) \\X {0}) : TLCSet(0, TLCGet(0) + 1)})\nInv == x = <<0,0>> \\/ TLCGet(0) = 2",
+            "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n",
+        ),
+        (
+            "NonEmptyLeftNormsRight",
+            "VARIABLES x, s, u\nInit == x = <<0,0>> /\\ s = {} /\\ u = {}\nNext == /\\ x = <<0,0>>\n        /\\ s' = {<<2,0>>, <<1,0>>, <<2,0>>}\n        /\\ u' = {<<3,0>>} \\cup s'\n        /\\ x' \\in (s' \\cap {m \\in ((1..3) \\X {0}) : PrintT(m)})",
+            "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n",
+        ),
+        (
+            "EmptyCupLazyAlias",
+            "VARIABLES x, s, u\nInit == x = <<0,0>> /\\ s = {} /\\ u = {}\nNext == /\\ x = <<0,0>>\n        /\\ s' = {<<2,0>>} \\cup ((1..2) \\X {0})\n        /\\ u' = {} \\cup s'\n        /\\ Cardinality(s') = 2\n        /\\ x' \\in u'",
+            "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n",
+        ),
+        (
+            "LazyCupEmptyAlias",
+            "VARIABLES x, s, u\nInit == x = <<0,0>> /\\ s = {} /\\ u = {}\nNext == /\\ x = <<0,0>>\n        /\\ s' = {<<2,0>>} \\cup ((1..2) \\X {0})\n        /\\ u' = s' \\cup {}\n        /\\ Cardinality(s') = 2\n        /\\ x' \\in u'",
+            "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n",
+        ),
+        (
+            "ForkFingerprintTouch",
+            "VARIABLES x, s\nInit == x = <<0,0>> /\\ s = {}\nNext == /\\ x = <<0,0>>\n        /\\ s' = {<<2,0>>, <<1,0>>, <<2,0>>}\n        /\\ ( /\\ x' = <<3,0>>\n          \\/ /\\ x' \\in (s' \\cap {m \\in ((1..2) \\X {0}) : PrintT(m)}) )",
+            "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n",
+        ),
+        (
+            "ForkLazyFingerprintTouch",
+            "VARIABLES x, s\nInit == x = <<0,0>> /\\ s = {}\nNext == /\\ x = <<0,0>>\n        /\\ s' = {<<1,1>>} \\cup ((1..1) \\X (1..1))\n        /\\ (x' = <<3,0>> \\/ x' \\in s')",
+            "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n",
+        ),
+    ];
+    for (name, body, cfg_src) in refused {
+        let (tla, cfg) = write_spec(
+            dir.path(),
+            name,
+            &format!("---- MODULE {name} ----\nEXTENDS Integers, TLC, FiniteSets\n{body}\n====\n"),
+            cfg_src,
+        );
+        for backend in BACKENDS {
+            for (i, mode) in modes(dir.path(), name).iter().enumerate() {
+                let (code, v) = check(&tla, &cfg, backend, mode);
+                let what = format!("{name} mode {i} {backend}: {v}");
+                assert_eq!(code, Some(1), "{what}");
+                assert_eq!(v["error"]["kind"], "generation", "{what}");
+            }
+        }
+    }
+
+    // without normalizing `s'`, `{} \cup s'` keeps `s'`'s exact stored order and repeats; and
+    // `s' \cup {}` copies `s'.elems` into a distinct SetEnumValue unaffected by `Cardinality(s')`
+    let passing = [
+        (
+            "UnionAliasNoCard",
+            "VARIABLES x, s, u\nInit == x = <<0,0>> /\\ s = {} /\\ u = {}\nNext == /\\ x = <<0,0>>\n        /\\ s' = {<<2,0>>, <<1,0>>, <<2,0>>}\n        /\\ u' = {} \\cup s'\n        /\\ x' \\in (u' \\cap {m \\in ((1..2) \\X {0}) : PrintT(m)})",
+        ),
+        (
+            "RightEmptyCupCopies",
+            "VARIABLES x, s, u\nInit == x = <<0,0>> /\\ s = {} /\\ u = {}\nNext == /\\ x = <<0,0>>\n        /\\ s' = {<<2,0>>, <<1,0>>, <<2,0>>}\n        /\\ u' = s' \\cup {}\n        /\\ Cardinality(s') = 2\n        /\\ x' \\in (u' \\cap {m \\in ((1..2) \\X {0}) : PrintT(m)})",
+        ),
+    ];
+    for (name, body) in passing {
+        let (tla, cfg) = write_spec(
+            dir.path(),
+            name,
+            &format!("---- MODULE {name} ----\nEXTENDS Integers, TLC, FiniteSets\n{body}\n====\n"),
+            "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n",
+        );
+        for backend in BACKENDS {
+            for (i, mode) in modes(dir.path(), name).iter().enumerate() {
+                let (code, v) = check(&tla, &cfg, backend, mode);
+                let what = format!("{name} mode {i} {backend}: {v}");
+                assert_eq!(code, Some(0), "{what}");
+                assert_eq!(counts(&v), (3, 3, 2), "{what}");
+                let mut args = vec![
+                    "check",
+                    arg(&tla),
+                    arg(&cfg),
+                    "--cpu",
+                    "--cpu-backend",
+                    backend,
+                    "--threads",
+                    "1",
+                ];
+                args.extend(mode.iter().map(String::as_str));
+                let out = run(&args);
+                assert_eq!(out.status.code(), Some(0), "{what}");
+                let printed: Vec<&str> = std::str::from_utf8(&out.stdout)
+                    .unwrap()
+                    .lines()
+                    .map(str::trim)
+                    .filter(|l| l.starts_with("<<"))
+                    .collect();
+                assert_eq!(printed, vec!["<<2, 0>>", "<<1, 0>>", "<<2, 0>>"], "{what}");
             }
         }
     }

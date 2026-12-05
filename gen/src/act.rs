@@ -510,7 +510,12 @@ impl<'a> Gen<'a> {
             return Ok(vec![br].into());
         }
         match cont.as_ref() {
-            Cont::Done => Ok(vec![br].into()),
+            Cont::Done => {
+                if !self.cont.get() && !br.witness && !br.ghost {
+                    br.touch_assigned();
+                }
+                Ok(vec![br].into())
+            }
             Cont::RestoreFresh(was, next) => {
                 br.fresh = was.clone();
                 self.run_cont(br, next)
@@ -588,6 +593,13 @@ impl<'a> Gen<'a> {
     /// Runs `cont` on every branch in `brs` in order
     pub(super) fn run_cont_all(&self, brs: Vec<Cx>, cont: &Rc<Cont<'a>>) -> R<Walk<'a>> {
         if matches!(cont.as_ref(), Cont::Done) {
+            if !self.cont.get() {
+                for b in &brs {
+                    if !b.dead && b.failed.is_none() && !b.witness && !b.ghost {
+                        b.touch_assigned();
+                    }
+                }
+            }
             return Ok(brs.into());
         }
         let mut out = Vec::new();

@@ -448,6 +448,72 @@ impl CV {
             _ => Err(format!("expected a set, got {self}")),
         }
     }
+}
+
+/// TLC's outer `Enumerable` value-class classification (`val instanceof Enumerable` in
+/// `SetCapValue$Enumerator`), independent of whether enumerating inner operands succeeds
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TlcEnumerableClass {
+    /// Implements `tlc2.value.impl.Enumerable` (`SetEnumValue`, `IntervalValue`, `SetCapValue`,
+    /// `SetDiffValue`, `SetCupValue`, `SetPredValue`, `SetOfTuplesValue`, `SetOfFcnsValue`,
+    /// `SetOfRcdsValue`, `SubsetValue`, `UnionValue`)
+    Enumerable,
+    /// Does not implement `Enumerable` (`UserValue` such as `Int`, `Nat`, `STRING`, `Seq(S)`,
+    /// `ANY`, and non-set values)
+    NonEnumerable,
+    /// Outer `Enumerable` class varies across runtime values and cannot be fixed statically
+    Unknown,
+}
+
+/// Which operand TLC's `SetCapValue$Enumerator` enumerates
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CapSide {
+    Left,
+    Right,
+}
+
+/// Chooses which operand TLC's `SetCapValue$Enumerator` lists, matching
+/// `if (set1 instanceof Enumerable) ... else if (set2 instanceof Enumerable) ...`
+pub fn cap_enumerated_side(left: TlcEnumerableClass, right: TlcEnumerableClass) -> R<CapSide> {
+    match (left, right) {
+        (TlcEnumerableClass::Enumerable, _) => Ok(CapSide::Left),
+        (TlcEnumerableClass::NonEnumerable, TlcEnumerableClass::Enumerable) => Ok(CapSide::Right),
+        (TlcEnumerableClass::NonEnumerable, TlcEnumerableClass::NonEnumerable) => {
+            Err("cannot enumerate intersection when neither operand is Enumerable in TLC".into())
+        }
+        (TlcEnumerableClass::Unknown, _)
+        | (TlcEnumerableClass::NonEnumerable, TlcEnumerableClass::Unknown) => {
+            Err("cannot determine whether intersection operand implements Enumerable in TLC".into())
+        }
+    }
+}
+
+impl CV {
+    /// Whether TLC's outer value class for this constant implements `Enumerable`
+    pub fn tlc_enumerable_class(&self) -> TlcEnumerableClass {
+        match self {
+            CV::Set(_) => TlcEnumerableClass::Enumerable,
+            CV::Sym(sym) => match &**sym {
+                Sym::Nat | Sym::Int | Sym::Str | Sym::Seq(_) | Sym::Any => {
+                    TlcEnumerableClass::NonEnumerable
+                }
+                Sym::Product(_)
+                | Sym::FuncSet(..)
+                | Sym::RecSet(_)
+                | Sym::Subset(_)
+                | Sym::Perms(_)
+                | Sym::Cup(_)
+                | Sym::Diff(..) => TlcEnumerableClass::Enumerable,
+            },
+            CV::Int(_)
+            | CV::Bool(_)
+            | CV::Str(_)
+            | CV::Model(_)
+            | CV::Tup(_)
+            | CV::Rec(_)
+            | CV::Fun(_) => TlcEnumerableClass::NonEnumerable,
+        }
+    }
 
     /// Whether this is TLC's `Any`
     pub fn is_any(&self) -> bool {

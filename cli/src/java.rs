@@ -288,6 +288,13 @@ const ENV_BEFORE: &[&str] = &["JAVA_TOOL_OPTIONS", "JDK_JAVA_OPTIONS"];
 /// system properties override the command line's
 const ENV_AFTER: &str = "_JAVA_OPTIONS";
 
+/// Whether `c` is an ASCII whitespace separator in OpenJDK's `isspace()` option-env splitter
+/// (`JAVA_TOOL_OPTIONS`, `JDK_JAVA_OPTIONS`, `_JAVA_OPTIONS`); Rust's `split_ascii_whitespace`
+/// omits `\x0b` (vertical tab), which OpenJDK treats as an option separator
+fn is_jvm_env_whitespace(c: char) -> bool {
+    matches!(c, ' ' | '\t' | '\n' | '\r' | '\x0b' | '\x0c')
+}
+
 /// Sets the system properties the options of environment variable `var` set, as the JVM
 /// splits them at white space; an option whose properties that split cannot tell (quoting, or
 /// an options file, see [`JvmOption::OptionsFile`]) is refused
@@ -300,7 +307,7 @@ fn env_properties(
         return Ok(());
     };
     let source = OptionSource::Env(var);
-    for option in value.split_ascii_whitespace() {
+    for option in value.split(is_jvm_env_whitespace).filter(|s| !s.is_empty()) {
         if option.contains(['"', '\'']) {
             return Err(ArgError::Unreadable {
                 source,
@@ -752,5 +759,36 @@ mod tests {
         assert_eq!(inv.properties.get("java.vendor"), None);
         assert_eq!(inv.properties.get("sun.java.command"), None);
         assert_eq!(inv.properties.get("os.name"), None);
+    }
+
+    /// OpenJDK's `isspace()` splits `JAVA_TOOL_OPTIONS`, `JDK_JAVA_OPTIONS` and `_JAVA_OPTIONS`
+    /// on vertical tab (`\x0b`) and form feed (`\x0c`) in addition to spaces, tabs and newlines
+    #[test]
+    fn splits_jvm_env_options_on_vertical_tab_and_form_feed() {
+        for var in ["JAVA_TOOL_OPTIONS", "JDK_JAVA_OPTIONS", "_JAVA_OPTIONS"] {
+            for sep in ['\x0b', '\x0c'] {
+                let raw = format!("-Xmx512m{sep}-Dreview.mode=enabled");
+                let env = |name: &str| (name == var).then(|| raw.clone());
+                let inv =
+                    super::parse(&args(&["tlc2.TLC", "S"]), &env).expect("the arguments parse");
+                assert_eq!(
+                    inv.properties.get("review.mode"),
+                    Some("enabled"),
+                    "{var} with separator {sep:?}"
+                );
+            }
+            for unreadable in ["@args.txt", "-XX:VMOptionsFile=o.txt"] {
+                let raw = format!("-Xmx512m\x0b{unreadable}");
+                let env = |name: &str| (name == var).then(|| raw.clone());
+                assert_eq!(
+                    super::parse(&args(&["tlc2.TLC", "S"]), &env),
+                    Err(ArgError::Unreadable {
+                        source: OptionSource::Env(var),
+                        option: unreadable.into(),
+                    }),
+                    "{var} with {unreadable}"
+                );
+            }
+        }
     }
 }

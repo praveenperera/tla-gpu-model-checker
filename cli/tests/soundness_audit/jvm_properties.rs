@@ -475,3 +475,62 @@ fn warpspec_java_refuses_jvm_owned_properties_even_with_cli_override() {
         );
     }
 }
+
+/// OpenJDK splits `JDK_JAVA_OPTIONS`, `JAVA_TOOL_OPTIONS` and `_JAVA_OPTIONS` with `isspace()`,
+/// including vertical tab (`\x0b`) and form feed (`\x0c`). Confirmed against TLC 2026.11.28
+#[test]
+fn warpspec_java_splits_jvm_env_options_on_vertical_tab_and_form_feed() {
+    let dir = tempfile::tempdir().expect("a temp dir");
+    write_spec(
+        dir.path(),
+        "JdkVerticalTab",
+        "---- MODULE JdkVerticalTab ----\nEXTENDS TLC\nVARIABLE x\nInit == x = TLCGet(\"-Dreview.mode\")\nNext == UNCHANGED x\nInv == x = \"enabled\"\n====\n",
+        "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\nINVARIANT Inv\n",
+    );
+    let text = |o: &Output| {
+        format!(
+            "{}{}",
+            String::from_utf8_lossy(&o.stdout),
+            String::from_utf8_lossy(&o.stderr)
+        )
+    };
+    for backend in BACKENDS {
+        for var in ["JDK_JAVA_OPTIONS", "JAVA_TOOL_OPTIONS", "_JAVA_OPTIONS"] {
+            for sep in ['\x0b', '\x0c'] {
+                let val = format!("-Xmx512m{sep}-Dreview.mode=enabled");
+                let out = java_with(
+                    dir.path(),
+                    backend,
+                    &[],
+                    "JdkVerticalTab.tla",
+                    &[(var, &val)],
+                );
+                assert_eq!(
+                    out.status.code(),
+                    Some(0),
+                    "{var} {sep:?} {backend}: {}",
+                    text(&out)
+                );
+            }
+            let unreadable = "-Xmx512m\x0b@opts";
+            let out = java_with(
+                dir.path(),
+                backend,
+                &[],
+                "JdkVerticalTab.tla",
+                &[(var, unreadable)],
+            );
+            assert_eq!(
+                out.status.code(),
+                Some(1),
+                "{var} @opts {backend}: {}",
+                text(&out)
+            );
+            assert!(
+                text(&out).contains(var),
+                "{var} @opts {backend}: {}",
+                text(&out)
+            );
+        }
+    }
+}

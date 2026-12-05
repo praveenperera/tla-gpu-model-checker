@@ -3360,20 +3360,17 @@ fn compile_staged(
         let mut lazy_raises = false;
         if g.holds_lazy_sets(b) {
             let mut m = b.clone();
-            match g
-                .materialize_assigned(&mut m)
-                .map_err(|m| init_failed("", m))?
-            {
-                None => {
+            match g.materialize_assigned(&mut m) {
+                Ok(None) => {
                     materialized = m;
                     b = &materialized;
                 }
                 // under a VIEW TLC fingerprints the view, so the set raises its error only where
                 // something reads it
-                Some(why) if ok && view_def.is_some() => bail!(
+                Ok(Some(why)) if ok && view_def.is_some() => bail!(
                     "an initial state the CONSTRAINT keeps holds a lazy \\cap or \\ that raises TLC's error when evaluated ({why}), which TLC under the VIEW stores unevaluated"
                 ),
-                Some(why) if ok => {
+                Ok(Some(why)) if ok => {
                     if init.is_empty() && init_pruned.is_empty() {
                         return Err(init_eval_error(&why));
                     }
@@ -3384,7 +3381,10 @@ fn compile_staged(
                     cut = Some(i);
                     break;
                 }
-                Some(_) => lazy_raises = true,
+                Err(m) if ok => return Err(init_failed("", m)),
+                // TLC never fingerprints a pruned initial state, so a lazy set whose enumeration
+                // fails stays unevaluated unless a failing invariant needs to print the state
+                Ok(Some(_)) | Err(_) => lazy_raises = true,
             }
         }
         if !lazy_raises {
@@ -3786,8 +3786,14 @@ fn compile_staged(
                 );
             }
             // TLC fingerprints a successor both constraints keep, which evaluates any lazy
-            // \cap or \ it holds, so the errors of that come after all the pruning
-            if lazy {
+            // \cap or \ it holds, so the errors of that come after all the pruning; a slot that
+            // static constraints already prune never reaches fingerprinting
+            let statically_pruned = !rt_checks
+                && (constraint.as_ref().is_some_and(|c| c.holds == "false")
+                    || b.checks[ac_from.unwrap_or(b.checks.len())..]
+                        .iter()
+                        .any(|(c, k)| c == "false" && k.prunes()));
+            if lazy && !statically_pruned {
                 let lazy_vars: Vec<String> = lay
                     .vars
                     .iter()
