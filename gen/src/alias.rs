@@ -539,8 +539,21 @@ fn shaped<'a>(
             }
             Some(_) => leaf(cx).map(Shaped::plain),
             // a definition TLC computed once at startup keeps both its cached value and its
-            // record field order without re-evaluating its body
+            // record field order without re-evaluating its body, except while computing a
+            // cfg-substituted definition that redraws what its dependencies drew
             None if g.startup.iter().any(|s| s == n) => {
+                if in_startup
+                    && g.builtins.redrawing()
+                    && (g.builtins.drew(n) || g.builtins.draws_via(n))
+                    && let Some(def) = g.defs.get(n).copied()
+                    && def.params.is_empty()
+                {
+                    let name = g.builtins.redraw_name(n);
+                    g.builtins.enter(crate::const_eval::FrameKind::Def, &name);
+                    let v = shaped(g, cx, &None, &def.body, d, true);
+                    g.builtins.leave(v.is_ok(), &name)?;
+                    return v;
+                }
                 if in_startup && !g.memo.borrow().contains_key(n) {
                     eval_one_startup(g, n);
                 }
