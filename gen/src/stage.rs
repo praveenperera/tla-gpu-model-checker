@@ -6769,6 +6769,20 @@ impl<'a> Gen<'a> {
     /// The set of the values in `picked` whose guard holds
     fn set_of_picked(&self, cx: &mut Cx, picked: Vec<(V, V)>) -> R<V> {
         use V::C;
+        // an image constant but for the form of an empty function it holds is that constant,
+        // as a set keeps only the value; folding notes the form dropped (`fold_const_cv`)
+        let picked: Vec<(V, V)> = picked
+            .into_iter()
+            .map(|(v, g)| {
+                if !is_const(&v)
+                    && let Some(c) = self.fold_const_cv(&v)
+                {
+                    (C(c), g)
+                } else {
+                    (v, g)
+                }
+            })
+            .collect();
         // each binding maps to one member at most
         let members = picked
             .iter()
@@ -11729,14 +11743,15 @@ impl<'a> Gen<'a> {
             SetX::Guarded(ms) => {
                 let mut out: Vec<(CV, V)> = Vec::new();
                 for (m, g) in ms {
-                    let V::C(c) = m else {
+                    // an empty function in some form is `<<>>`, its form noted as dropped
+                    let Some(c) = self.fold_const_cv(m) else {
                         return Err(format!(
                             "ranging over a set of runtime values with no listing, such as functions whose domain varies, outside \\A and \\E: {m:?}"
                         ));
                     };
-                    match out.iter_mut().find(|(x, _)| x == c) {
+                    match out.iter_mut().find(|(x, _)| *x == c) {
                         Some((_, h)) => *h = self.or(cx, h.clone(), g.clone())?,
-                        None => out.push((c.clone(), g.clone())),
+                        None => out.push((c, g.clone())),
                     }
                 }
                 out.sort_by(|a, b| a.0.cmp(&b.0));
@@ -14166,10 +14181,15 @@ impl<'a> Gen<'a> {
                 // the element a bound names, or the tuple a tuple bound takes apart
                 let mut parts = Vec::new();
                 for n in &b.names {
-                    let Some(Bind::Val(V::C(x))) = lookup(&e2, n) else {
+                    let Some(Bind::Val(x)) = lookup(&e2, n) else {
                         unreachable!()
                     };
-                    parts.push(x.clone());
+                    // an empty function the set holds in some form is kept as `<<>>`, which
+                    // notes that form as dropped (`fold_const_cv`)
+                    let Some(x) = self.fold_const_cv(x) else {
+                        unreachable!()
+                    };
+                    parts.push(x);
                 }
                 let x = if b.tuple {
                     CV::Tup(parts)
