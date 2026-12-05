@@ -378,6 +378,11 @@ enum Wanted<'a> {
 impl Owner {
     /// The command that installs `wanted` where this install is
     fn upgrade_command(&self, wanted: Wanted<'_>) -> String {
+        self.upgrade_command_for(wanted, cfg!(windows))
+    }
+
+    fn upgrade_command_for(&self, wanted: Wanted<'_>, windows: bool) -> String {
+        let quote = |path: &Path| quote_arg(&path.to_string_lossy(), windows);
         let npm_spec = match wanted {
             Wanted::Latest => "warpspec@latest".to_owned(),
             Wanted::Tag(v) => format!("warpspec@{v}"),
@@ -398,36 +403,35 @@ impl Owner {
                 };
                 format!(
                     "cargo install --locked --force --root {} --git https://github.com/{REPO}{tag} warpspec tla-gpu-gen",
-                    shell_quote(root)
+                    quote(root)
                 )
             }
             // --prefix names this install's prefix, which `npm install -g` alone may not
             Self::Npm(NpmScope::Global { prefix }) => {
-                format!("npm install -g --prefix {} {npm_spec}", shell_quote(prefix))
+                format!("npm install -g --prefix {} {npm_spec}", quote(prefix))
             }
+            // --prefix targets the project without `cd ... &&`, which Windows PowerShell 5.1
+            // rejects and cmd.exe refuses for UNC paths
             Self::Npm(NpmScope::Local { project, manifest }) => {
                 let flags = match manifest {
                     Manifest::PackageJson => "",
                     Manifest::Absent => " --no-save --package-lock=false",
                 };
-                format!(
-                    "cd {} && npm install{flags} {npm_spec}",
-                    shell_quote(project)
-                )
+                format!("npm --prefix {} install{flags} {npm_spec}", quote(project))
             }
             Self::Npm(NpmScope::Workspace { root, target }) => match target {
                 WorkspaceTarget::Member(member) => format!(
-                    "cd {} && npm install --workspace={} {npm_spec}",
-                    shell_quote(root),
-                    shell_quote(Path::new(member))
+                    "npm --prefix {} install --workspace={} {npm_spec}",
+                    quote(root),
+                    quote(Path::new(member))
                 ),
                 WorkspaceTarget::Ambiguous {
                     includes_root,
                     members,
                 } => {
                     let base = format!(
-                        "cd {} && npm install --workspace=<member> {npm_spec}",
-                        shell_quote(root)
+                        "npm --prefix {} install --workspace=<member> {npm_spec}",
+                        quote(root)
                     );
                     if members.is_empty() {
                         base
@@ -462,11 +466,6 @@ impl Owner {
             Self::Npm(_) => "npm",
         }
     }
-}
-
-/// `path` as a shell argument for this platform's shells
-fn shell_quote(path: &Path) -> String {
-    quote_arg(&path.to_string_lossy(), cfg!(windows))
 }
 
 /// `text` as one shell argument: bare when it holds only characters no shell treats specially,
@@ -2183,17 +2182,17 @@ mod tests {
                     project: PathBuf::from("/srv/app"),
                     manifest: Manifest::PackageJson,
                 }),
-                "cd /srv/app && npm install warpspec@latest".to_owned(),
-                "cd /srv/app && npm install warpspec@0.3.0-rc.1".to_owned(),
+                "npm --prefix /srv/app install warpspec@latest".to_owned(),
+                "npm --prefix /srv/app install warpspec@0.3.0-rc.1".to_owned(),
             ),
             (
                 Owner::Npm(NpmScope::Local {
                     project: PathBuf::from("/srv/bare"),
                     manifest: Manifest::Absent,
                 }),
-                "cd /srv/bare && npm install --no-save --package-lock=false warpspec@latest"
+                "npm --prefix /srv/bare install --no-save --package-lock=false warpspec@latest"
                     .to_owned(),
-                "cd /srv/bare && npm install --no-save --package-lock=false warpspec@0.3.0-rc.1"
+                "npm --prefix /srv/bare install --no-save --package-lock=false warpspec@0.3.0-rc.1"
                     .to_owned(),
             ),
             (
@@ -2575,8 +2574,8 @@ mod tests {
         assert_eq!(
             owner.upgrade_command(Wanted::Tag(&v)),
             format!(
-                "cd {} && npm install --workspace=@acme/tool warpspec@0.3.0",
-                shell_quote(&ws)
+                "npm --prefix {} install --workspace=@acme/tool warpspec@0.3.0",
+                quote_arg(&ws.to_string_lossy(), cfg!(windows))
             )
         );
 
@@ -2601,8 +2600,8 @@ mod tests {
         assert_eq!(
             owner.upgrade_command(Wanted::Tag(&v)),
             format!(
-                "cd {} && npm install --workspace=<member> warpspec@0.3.0 (members: @acme/tool, other)",
-                shell_quote(&ws)
+                "npm --prefix {} install --workspace=<member> warpspec@0.3.0 (members: @acme/tool, other)",
+                quote_arg(&ws.to_string_lossy(), cfg!(windows))
             )
         );
 
@@ -2668,8 +2667,8 @@ mod tests {
         assert_eq!(
             owner.upgrade_command(Wanted::Tag(&v)),
             format!(
-                "cd {} && npm install --workspace=<member> warpspec@0.3.0",
-                shell_quote(&ws)
+                "npm --prefix {} install --workspace=<member> warpspec@0.3.0",
+                quote_arg(&ws.to_string_lossy(), cfg!(windows))
             )
         );
     }
@@ -2782,7 +2781,7 @@ mod tests {
             owner.upgrade_command(Wanted::Latest),
             format!(
                 "npm install -g --prefix {} warpspec@latest",
-                shell_quote(&prefix)
+                quote_arg(&prefix.to_string_lossy(), cfg!(windows))
             )
         );
     }
@@ -2854,6 +2853,55 @@ mod tests {
         assert_eq!(quote_arg(r"\\?\UNC\x", false), r"'\\?\UNC\x'");
     }
 
+    /// Windows npm upgrade commands avoid shell chaining (`&&`), so Windows PowerShell 5.1,
+    /// PowerShell 7 and cmd.exe all parse them for local projects, workspaces, spaces and UNC paths
+    #[test]
+    fn windows_npm_upgrade_commands_are_powershell_5_1_safe() {
+        let v = Version::parse("v0.3.0").unwrap();
+        let cases = [
+            (
+                Owner::Npm(NpmScope::Local {
+                    project: PathBuf::from(r"\\?\C:\Users\dev\my app"),
+                    manifest: Manifest::PackageJson,
+                }),
+                Wanted::Latest,
+                r#"npm --prefix "C:\Users\dev\my app" install warpspec@latest"#,
+            ),
+            (
+                Owner::Npm(NpmScope::Local {
+                    project: PathBuf::from(r"\\?\UNC\server\my share\bare"),
+                    manifest: Manifest::Absent,
+                }),
+                Wanted::Tag(&v),
+                r#"npm --prefix "\\server\my share\bare" install --no-save --package-lock=false warpspec@0.3.0"#,
+            ),
+            (
+                Owner::Npm(NpmScope::Workspace {
+                    root: PathBuf::from(r"\\?\C:\work\mono repo"),
+                    target: WorkspaceTarget::Member("@acme/tool".to_owned()),
+                }),
+                Wanted::Tag(&v),
+                r#"npm --prefix "C:\work\mono repo" install --workspace=@acme/tool warpspec@0.3.0"#,
+            ),
+            (
+                Owner::Npm(NpmScope::Workspace {
+                    root: PathBuf::from(r"\\?\UNC\server\share\mono"),
+                    target: WorkspaceTarget::Ambiguous {
+                        includes_root: true,
+                        members: vec!["@acme/tool".to_owned(), "other".to_owned()],
+                    },
+                }),
+                Wanted::Latest,
+                r"npm --prefix \\server\share\mono install --workspace=<member> warpspec@latest (workspace root and members: @acme/tool, other)",
+            ),
+        ];
+        for (owner, wanted, expected) in cases {
+            let cmd = owner.upgrade_command_for(wanted, true);
+            assert!(!cmd.contains("&&"), "unexpected shell chain in {cmd}");
+            assert_eq!(cmd, expected);
+        }
+    }
+
     /// npm expands braces in workspace patterns, so the one member they name is found
     #[test]
     fn workspace_brace_patterns_find_the_member() {
@@ -2894,8 +2942,8 @@ mod tests {
         assert_eq!(
             owner.upgrade_command(Wanted::Latest),
             format!(
-                "cd {} && npm install --workspace=checker warpspec@latest",
-                shell_quote(&ws)
+                "npm --prefix {} install --workspace=checker warpspec@latest",
+                quote_arg(&ws.to_string_lossy(), cfg!(windows))
             )
         );
 

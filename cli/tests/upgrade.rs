@@ -666,7 +666,7 @@ fn package_manager_installs_get_their_own_command() {
         (
             t.path().join("bare/node_modules/@warpspec/linux-x64-gnu"),
             format!(
-                "cd {} && npm install --no-save --package-lock=false warpspec@latest",
+                "npm --prefix {} install --no-save --package-lock=false warpspec@latest",
                 root.join("bare").display()
             ),
         ),
@@ -678,7 +678,7 @@ fn package_manager_installs_get_their_own_command() {
         (
             t.path().join("app/node_modules/@warpspec/linux-x64-gnu"),
             format!(
-                "cd {} && npm install warpspec@latest",
+                "npm --prefix {} install warpspec@latest",
                 root.join("app").display()
             ),
         ),
@@ -1019,8 +1019,12 @@ fn hoisted_npm_workspace_upgrade_names_member() {
     let out = upgrade(&server, &exe, t.path(), &["--version", "v0.1.0"]);
     assert_eq!(out.status.code(), Some(1), "{}", text(&out));
     let stderr = String::from_utf8_lossy(&out.stderr);
+    let ws_canon = std::fs::canonicalize(&ws).unwrap();
     assert!(
-        stderr.contains("npm install --workspace=tool warpspec@0.1.0"),
+        stderr.contains(&format!(
+            "npm --prefix {} install --workspace=tool warpspec@0.1.0",
+            ws_canon.display()
+        )),
         "{}",
         text(&out)
     );
@@ -1036,7 +1040,10 @@ fn hoisted_npm_workspace_upgrade_names_member() {
     assert_eq!(out.status.code(), Some(1), "{}", text(&out));
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(
-        stderr.contains("npm install --workspace=<member> warpspec@0.1.0 (members: other, tool)"),
+        stderr.contains(&format!(
+            "npm --prefix {} install --workspace=<member> warpspec@0.1.0 (members: other, tool)",
+            ws_canon.display()
+        )),
         "{}",
         text(&out)
     );
