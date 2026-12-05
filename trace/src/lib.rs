@@ -35,7 +35,8 @@ pub use value::Val;
 /// prints another or none, which would write what warpspec misreads, such as a first state word
 /// that is no overflow site. Bump it with any change that either side reads differently
 ///
-/// - 2: each initial state's place in Init's order (`init_at`), which a model without it
+/// - 2: liveness tables list `TABLEAU_ATOMS` and models emit `live::tableau` for VIEW liveness
+/// - 3: each initial state's place in Init's order (`init_at`), which a model without it
 ///   lists kept states first, so a search reports a later state's failure before an earlier
 ///   pruned one's; and `--emitted-init`, which keeps every state Init emits for simulation
-pub const GENERATOR_CONTRACT: u32 = 2;
+pub const GENERATOR_CONTRACT: u32 = 3;

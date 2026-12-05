@@ -15,6 +15,7 @@
 - The CPU liveness pass spills to disk past its memory budget instead of stopping, and runs its checks on up to `--threads` workers. `--spill DIR` no longer needs `--compact` for it.
 - The Cranelift JIT checks liveness up to 25% faster (`cf1s_folklore`: 2.0 s instead of 2.7 s), small CPU checks finish about 20 ms sooner, a one-worker check that prints keeps TLC's print order when its table grows (stopping with a capacity error at its memory budget instead of spilling out of order), and `--continue` reports every invariant an initial state the `CONSTRAINT` prunes fails while stopping inside Init on an initial state's invariant evaluation error, as TLC does.
 - Removed the C99 CPU backend (`--cpu-backend c`, `WARPSPEC_CPU_BACKEND=c`, `tla-gpu-gen --emit-c`). Use `jit` or `rustc`; a checkpoint saved under `c` resumes under either.
+- Model libraries loaded with the runner's `gen-cpu-bfs --lib PATH` (not `warpspec check --lib DIR`, which adds a module search directory) use model ABI version 12. Versions 1 to 11 still load, but `--dump-dot` and `--coverage` need version 3 or later, liveness `PROPERTIES` under a `VIEW` need version 11 or later (which lists tableau atoms and provides `live_tableau`) and are refused on pre-11 libraries, and version 12 adds `init_at` so initial states and Init effects run in Init's order.
 
 ### CLI and tools
 
@@ -41,6 +42,7 @@
 - The generator handles more specs: variables that start as a model value and later hold records, per-key `TypeOK` bounds, Init values of differing shapes, and more.
 - A false `Assert` in an action exits 14, as in TLC, and `--coverage` lists each action where the spec defines it.
 - A malformed cfg gets TLC's own `-tool` message code, and `warpspec tlc -continue` exits 0 after invariant violations, as TLC does.
+- Liveness `PROPERTIES` are checked under a cfg's `VIEW`, as TLC checks them, `[A]_v` and `<<A>>_v` inside an action (MCRealTimeHourClock's `RTnow`) work, and specs with huge Init or constant sets (`CoffeeCan3000Beans`, `MCQuicksort`) or recursion over a state's data (`MCNano`) generate instead of running out of memory.
 
 ### Fixes
 
@@ -58,8 +60,13 @@
 - `--simulate` keeps every state Init emits, duplicates included, and checks every initial state's invariants before any initial-state property, as TLC's simulator does.
 - An error in a temporal property's state predicate on an initial state no longer stops Init: as TLC does, warpspec reports it, checks Init again with every check, and reports the first failure the second pass finds (exit 255, or 75 for an evaluation error the second pass raises) on the CPU, `warpspec tlc`, and CUDA and Metal, which hand these to the CPU. Under `SYMMETRY`, the default liveness check traces an initial state that violates a property.
 - A fixed table (`--slots`) that fills stops at once a model that runs `TLCSet`, `PrintT` or other effects, or has a `SYMMETRY` or `VIEW`, and otherwise still checks the invariants of the state that did not fit before stopping with a capacity error, so an invariant violation on it is reported (exit 12). Under `--continue`, a table that fills during Init stops the run before any later initial state.
-- warpspec refuses a `tla-gpu-gen` that writes an older generator contract (now 2), whose models list initial states out of Init's order.
+- warpspec refuses a `tla-gpu-gen` that writes an older generator contract (now 3), whose models list initial states out of Init's order.
 - On one worker, explicit `--compact` and `--spill` refuse a model that prints, as the memory budget already did; a pruned successor's failure stops later actions' prints; and a search that spills mid-level prints each state's invariants once.
+- Multi-bound action `\E` varies its first bound fastest, and an action's `\A` over a set known only while checking walks its members in TLC's order (first, then the rest last first) when its body forks, raises, or runs effects (`TLCSet`, `Print`/`PrintT`), so the first trace, register values, and the state a `VIEW` keeps match TLC's. That holds for a set of interned values too, which used to stop generation.
+- An action's `\E` over `SUBSET S` tries the subsets in TLC's order, smallest first, and a set of strings is taken in TLC's order, by when TLC interned each string, not alphabetically. Under a `VIEW` the wrong order could keep a different state for a view and pass a property TLC finds violated.
+- Under a `VIEW`, a liveness check stops with an error when any fair accepting component, not only the one it reports, has a step whose concrete replay TLC can fail on, or when multiple incomparable fair accepting components make TLC's counterexample depend on its fingerprint order.
+- `Init`, and an action's `x' \in S` over a set of records, functions, tuples or subsets, take strings in TLC's order too. `Init == x \in {"zz", "aa"}` under a `VIEW` every state shares kept `"aa"` and could pass a property TLC finds violated on `"zz"`; without a `VIEW` the first trace could differ from TLC's.
+- Under a `VIEW`, a liveness check also stops with an error when some shortest stem into the reported component, which TLC may replay in place of the reported one depending on its fingerprint order, reaches a concrete state with no step to the stem's next view, where TLC fails with "Failed to recover the next state from its fingerprint".
 
 ## [0.2.1] - 2026-12-03
 
