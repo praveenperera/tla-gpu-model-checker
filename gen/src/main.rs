@@ -152,6 +152,13 @@ struct Args {
     /// caller set for the generator alone, such as `RUST_BACKTRACE`
     #[arg(long = "ioenv", value_name = "KEY[=VALUE]")]
     ioenv: Vec<String>,
+    /// `NAME=VALUE`: a Java system property the TLC run was given (`java -DNAME=VALUE`), which
+    /// `TLCGet("-DNAME")` reads; a name given twice takes its last value. Without one, TLCGet
+    /// reads the run warpspec matches: `tlc2.tool.impl.Tool.cdot` is `true`, and any other
+    /// name is unset. Setting `tlc2.tool.impl.Tool.cdot` to anything but `true` refuses a spec
+    /// that writes `\cdot`, which TLC then does not evaluate
+    #[arg(long = "jvm-property", value_name = "NAME=VALUE")]
+    jvm_property: Vec<String>,
     /// Leaves Init gives integers, by path, that stay integers when Next also stores a value
     /// of another kind there, so storing it stops the run as an overflow, rather than being
     /// typed as an enum of every value; set for leaves whose enum fails (see `generate`)
@@ -2370,6 +2377,12 @@ fn front(args: &Args) -> Result<Front> {
         .iter()
         .flat_map(|m| &m.defs)
         .any(|d| writes_cdot(&d.body));
+    if cdot && let Some(v) = jvm_properties(args)?.cdot_disabled() {
+        bail!(
+            "the spec writes action composition (\\cdot), which TLC evaluates only with -D{}=true, and the command line sets it to {v:?}",
+            const_eval::CDOT_PROPERTY
+        );
+    }
     // before the cfg's scoped overrides, which find a renamed definition by its origin and
     // then put the root module's names into it
     let shared = rename_local_clashes(&mut modules, &mut uses, &name).shared;
@@ -2526,7 +2539,14 @@ fn builtins_config(
         } else {
             const_eval::Effects::Perform
         },
+        jvm: jvm_properties(args)?,
     })
+}
+
+/// The Java system properties `args` gives (`--jvm-property`)
+fn jvm_properties(args: &Args) -> Result<const_eval::JvmProperties> {
+    const_eval::JvmProperties::parse(args.jvm_property.iter().map(String::as_str))
+        .map_err(|m| eyre!(m))
 }
 
 /// The model values a cfg's constants, scoped values (`X = [M]v`) and operator tables name

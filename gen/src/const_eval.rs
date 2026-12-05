@@ -44,6 +44,8 @@ pub struct Config {
     pub models: BTreeSet<String>,
     /// Whether this run may write files and start processes
     pub effects: Effects,
+    /// The Java system properties `TLCGet("-D...")` reads
+    pub jvm: JvmProperties,
 }
 
 /// Whether a generator run may change what lies outside the spec
@@ -67,6 +69,7 @@ impl Default for Config {
             env: Vec::new(),
             models: BTreeSet::new(),
             effects: Effects::Perform,
+            jvm: JvmProperties::default(),
         }
     }
 }
@@ -1017,7 +1020,7 @@ impl Builtins {
                         eval_error(format!("TLCGet(\"{s}\") of a register never set"))
                     })
                 }
-                _ if s.starts_with("-D") => Ok(jvm_property(s)),
+                _ if s.starts_with("-D") => Ok(self.config.jvm.get(s)),
                 _ => Err(format!("TLCGet(\"{s}\") is not supported")),
             },
             _ => Err(eval_error(format!("TLCGet of {k}"))),
@@ -1053,7 +1056,7 @@ impl Builtins {
                 (None, Some(why)) => Err(format!("TLCGet(\"stats\") in a POSTCONDITION: {why}")),
                 (None, None) => Err(eval_error(format!("TLCGet({s}) was undefined."))),
             },
-            _ if s.starts_with("-D") => Ok(jvm_property(s)),
+            _ if s.starts_with("-D") => Ok(self.config.jvm.get(s)),
             _ => match (run.counters.get(s.as_str()), &run.missing) {
                 (Some(v), _) => Ok(v.clone()),
                 (None, Some(why)) if COUNTERS.contains(&s.as_str()) => {
@@ -3421,18 +3424,53 @@ fn bytes_tuple(bytes: Vec<u8>) -> CV {
     CV::Tup(bytes.into_iter().map(|b| CV::Int(b.into())).collect())
 }
 
-/// The Java system properties of the TLC run whose semantics warpspec implements, as
-/// `TLCGet("-D<name>")` reads them: warpspec evaluates `\cdot` as TLC does only with
-/// `-Dtlc2.tool.impl.Tool.cdot=true` (without it TLC refuses the operator)
-const JVM_PROPERTIES: &[(&str, &str)] = &[("tlc2.tool.impl.Tool.cdot", "true")];
+/// The Java property that makes TLC evaluate action composition (`Tool.CDOT_KEY`)
+pub const CDOT_PROPERTY: &str = "tlc2.tool.impl.Tool.cdot";
 
-/// `TLCGet(key)` of a `-D` key: the property's value, or, for a property TLC would run
-/// without, TLC's default, the key itself
-fn jvm_property(key: &str) -> CV {
-    let name = key.strip_prefix("-D").unwrap_or(key);
-    match JVM_PROPERTIES.iter().find(|(n, _)| *n == name) {
-        Some((_, v)) => CV::Str((*v).to_string()),
-        None => CV::Str(key.to_string()),
+/// The Java system properties of the TLC run whose semantics warpspec implements, which
+/// `TLCGet("-D<name>")` reads: warpspec evaluates `\cdot` as TLC does only with
+/// `-Dtlc2.tool.impl.Tool.cdot=true` (without it TLC refuses the operator)
+const PROFILE: &[(&str, &str)] = &[(CDOT_PROPERTY, "true")];
+
+/// The Java system properties of the TLC run, as `TLCGet("-D<name>")` reads them: those a
+/// `java` command line set (`warpspec java -Dname=value`), else the profile warpspec matches
+/// (`PROFILE`), else none, for which TLC answers the key itself
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct JvmProperties {
+    given: BTreeMap<String, String>,
+}
+
+impl JvmProperties {
+    /// The properties of `NAME=VALUE` pairs, the last value of a name winning
+    pub fn parse<'s>(pairs: impl IntoIterator<Item = &'s str>) -> Result<Self, String> {
+        let mut given = BTreeMap::new();
+        for pair in pairs {
+            let (name, value) = pair
+                .split_once('=')
+                .ok_or_else(|| format!("--jvm-property {pair}: expected NAME=VALUE"))?;
+            given.insert(name.to_string(), value.to_string());
+        }
+        Ok(Self { given })
+    }
+
+    /// `TLCGet(key)` of a `-D` key: `System.getProperty(name, key)`
+    fn get(&self, key: &str) -> CV {
+        let name = key.strip_prefix("-D").unwrap_or(key);
+        let value = self
+            .given
+            .get(name)
+            .map(String::as_str)
+            .or_else(|| PROFILE.iter().find(|(n, _)| *n == name).map(|(_, v)| *v));
+        CV::Str(value.unwrap_or(key).to_string())
+    }
+
+    /// The value the command line set `CDOT_PROPERTY` to when TLC would then refuse `\cdot`
+    /// (`Boolean.getBoolean`, which takes only `true` in any case)
+    pub fn cdot_disabled(&self) -> Option<&str> {
+        self.given
+            .get(CDOT_PROPERTY)
+            .map(String::as_str)
+            .filter(|v| !v.eq_ignore_ascii_case("true"))
     }
 }
 

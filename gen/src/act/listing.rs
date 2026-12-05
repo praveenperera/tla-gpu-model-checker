@@ -14,7 +14,8 @@
 use super::{Cont, Cx, Env, Gen, V};
 use crate::cv::{CV, EVAL_ERROR, R, Sym, UNDECIDED_ORDER};
 use crate::stage::{
-    AssignedHeld, AssignedSet, Bind, Kind, SetX, bind, is_const, lookup, op_scope_id, sort_stops,
+    AssignedHeld, AssignedSet, Bind, Kind, SetX, SharedSet, bind, is_const, lookup, op_scope_id,
+    sort_stops,
 };
 use std::cmp::Ordering;
 use std::collections::HashMap;
@@ -144,15 +145,33 @@ fn flookup(env: &FormEnv, name: &str) -> Option<ArgVal> {
     None
 }
 
+/// The induction hypothesis of a recursive operator's `BuiltFlat` proof: a call of the body at
+/// `body` whose arguments have the forms `args` returns `BuiltFlat`. A recursive call whose
+/// argument form differs from the assumed one (`drift`) is outside the hypothesis, so the proof
+/// runs again with that parameter assumed `Opaque`
+struct RecAssume {
+    body: usize,
+    args: Vec<ArgVal>,
+    drift: Vec<bool>,
+}
+
+impl RecAssume {
+    /// Whether a recursive call whose argument `i` has form `actual` stays inside the
+    /// hypothesis: the same form, or any form where the proof assumed nothing (`Opaque`)
+    fn covers(&self, i: usize, actual: ArgVal) -> bool {
+        self.args[i] == actual || self.args[i] == ArgVal::Shape(SetShape::Opaque)
+    }
+}
+
 /// Shared state for one `Gen::set_shape` call: memo table, active call stack for cycle
 /// detection, and whether an active recursive operator is being checked inductively for `BuiltFlat`
 struct FormCtx<'b> {
     br: &'b Cx,
     memo: HashMap<MemoKey, SetShape>,
     active: Vec<MemoKey>,
-    /// Name of a recursive operator being checked inductively under the assumption it returns
-    /// `BuiltFlat`, with its body pointer
-    assume_built_rec: Option<usize>,
+    /// The recursive operator being checked inductively under the assumption that it returns
+    /// `BuiltFlat` for arguments of the assumed forms
+    assume_built_rec: Option<RecAssume>,
     /// Set when a sub-walk hit `MAX_FORM_DEPTH` or a cycle, so intermediate results are not
     /// cached globally as depth-independent
     tainted: bool,
@@ -188,13 +207,16 @@ pub(crate) enum Held<'a> {
     /// `SetOfTuplesValue`: `s_1 \X ... \X s_n` where at least one factor is structured
     /// (without lazy filters)
     Product(Vec<Held<'a>>),
+    /// The set object a variable assigned earlier in this walk holds, shared with its aliases
+    /// and later forks, so a use through any of them is a use of this one
+    Shared(Rc<SharedSet>),
 }
 
 impl<'a> Held<'a> {
     /// Whether this tree contains any unevaluated lazy `SetPredValue`
     fn has_filter(&self) -> bool {
         match self {
-            Held::Built(_) | Held::Lazy(_) | Held::Normalized(_) => false,
+            Held::Built(_) | Held::Lazy(_) | Held::Normalized(_) | Held::Shared(_) => false,
             Held::Filter { .. } => true,
             Held::Cup(a, b) | Held::Cap(a, b) | Held::Diff(a, b) => {
                 a.has_filter() || b.has_filter()
@@ -203,7 +225,8 @@ impl<'a> Held<'a> {
         }
     }
 
-    /// Converts a filter-free `Held` into an owned `AssignedHeld` stored on `Cx`
+    /// Converts a filter-free `Held` into an owned `AssignedHeld` stored on `Cx`; None for a
+    /// tree holding a filter, or a shared set, whose identity a copy would lose
     fn to_assigned(&self) -> Option<AssignedHeld> {
         Some(match self {
             Held::Built(v) => AssignedHeld::Built(v.clone()),
@@ -223,7 +246,7 @@ impl<'a> Held<'a> {
                     .map(Held::to_assigned)
                     .collect::<Option<Vec<_>>>()?,
             ),
-            Held::Filter { .. } => return None,
+            Held::Filter { .. } | Held::Shared(_) => return None,
         })
     }
 
@@ -327,8 +350,10 @@ impl<'a> Gen<'a> {
                         Held::Built(_) => AssignedSet::Built,
                         Held::Lazy(_) => AssignedSet::LazyFlat,
                         Held::Normalized(_) => AssignedSet::Normalized,
+                        // `a' = s'`: the one object both name
+                        Held::Shared(set) => AssignedSet::Held(set.clone()),
                         _ => match h.to_assigned() {
-                            Some(ah) => AssignedSet::Held(Rc::new(ah)),
+                            Some(ah) => AssignedSet::Held(Rc::new(SharedSet::new(ah))),
                             None => AssignedSet::Opaque,
                         },
                     };
@@ -376,6 +401,14 @@ impl<'a> Gen<'a> {
             Held::Lazy(s) => self.assign_value(b0, v, s.clone(), false, elem_form, cont),
             Held::Normalized(s) => self.assign_value(b0, v, s.clone(), true, elem_form, cont),
             _ => {
+                // TLC runs the conjuncts after `v' \in S` before it tests a lazy filter's next
+                // candidate, which a walk that does not carry them cannot order
+                if h.has_filter() && self.cont.get() {
+                    return Err(
+                        "a lazy set filter enumerated in an action whose later conjuncts the walk does not carry (such as the body of \\E over a runtime domain): TLC tests each candidate only after the conjuncts after it ran for the one before"
+                            .into(),
+                    );
+                }
                 let mut produced = Vec::new();
                 let mut any_member = false;
                 let res = self.walk_held(b0.clone(), h, &mut |mut b, m| {
@@ -595,6 +628,16 @@ impl<'a> Gen<'a> {
                 let mut acc = Vec::with_capacity(ps.len());
                 self.walk_product(b0, ps, &mut acc, on_member)
             }
+            Held::Shared(set) => {
+                if set.touched() {
+                    return Err(
+                        "enumerating a set a state variable holds after another use of it, here or through an alias or an earlier disjunct: TLC's object for it may be normalized by then (a successor fingerprinted, a count or comparison), dropping the repeats of its unbuilt unions"
+                            .into(),
+                    );
+                }
+                set.touch();
+                self.walk_held(b0, &Held::from_assigned(&set.tree), on_member)
+            }
         }
     }
 
@@ -626,6 +669,8 @@ impl<'a> Gen<'a> {
         }
         match h {
             Held::Built(v) | Held::Lazy(v) | Held::Normalized(v) => self.mem_under(cx, reach, m, v),
+            // membership reads no enumeration, so a normalized object answers the same
+            Held::Shared(set) => self.held_member(cx, m, reach, &Held::from_assigned(&set.tree)),
             Held::Cup(a, b) => {
                 let in_a = self.held_member(cx, m, reach, a)?;
                 if matches!(in_a, V::C(CV::Bool(true))) {
@@ -668,17 +713,7 @@ impl<'a> Gen<'a> {
                 let reach_p = self.and(cx, reach.clone(), in_base.clone())?;
                 let env2 = match self.bound_to(env, bound, m) {
                     Ok(e) => e,
-                    Err(err) if err.starts_with(EVAL_ERROR) => match &reach_p {
-                        V::C(CV::Bool(false)) => return Ok(V::C(CV::Bool(false))),
-                        V::B(c) => {
-                            let ok = self.not(cx, V::B(c.clone()))?;
-                            let V::B(ok_c) = ok else { unreachable!() };
-                            self.check(cx, ok_c, Kind::Error);
-                            return Ok(V::C(CV::Bool(false)));
-                        }
-                        _ => return Err(err),
-                    },
-                    Err(err) => return Err(err),
+                    Err(err) => return self.raise_under(cx, &reach_p, err),
                 };
                 let Some(p) = self.member_ev(cx, &env2, &reach_p, pred)? else {
                     return Ok(V::C(CV::Bool(false)));
@@ -686,8 +721,12 @@ impl<'a> Gen<'a> {
                 self.and(cx, in_base, p)
             }
             Held::Product(ps) => {
+                // TLC's SetOfTuplesValue.member: a non-tuple is outside or TLC's error
                 let CV::Tup(xs) = m else {
-                    return Ok(V::C(CV::Bool(false)));
+                    return match m.outside_product() {
+                        Ok(hit) => Ok(V::C(CV::Bool(hit))),
+                        Err(err) => self.raise_under(cx, reach, err),
+                    };
                 };
                 if xs.len() != ps.len() {
                     return Ok(V::C(CV::Bool(false)));
@@ -703,6 +742,24 @@ impl<'a> Gen<'a> {
                 }
                 Ok(acc)
             }
+        }
+    }
+
+    /// TLC's evaluation error `err`, raised where reachability condition `reach` holds, as a
+    /// membership test that stopped there; any other error stays fatal
+    fn raise_under(&self, cx: &mut Cx, reach: &V, err: String) -> R<V> {
+        if !err.starts_with(EVAL_ERROR) {
+            return Err(err);
+        }
+        match reach {
+            V::C(CV::Bool(false)) => Ok(V::C(CV::Bool(false))),
+            V::B(c) => {
+                let ok = self.not(cx, V::B(c.clone()))?;
+                let V::B(ok_c) = ok else { unreachable!() };
+                self.check(cx, ok_c, Kind::Error);
+                Ok(V::C(CV::Bool(false)))
+            }
+            _ => Err(err),
         }
     }
 
@@ -859,20 +916,17 @@ impl<'a> Gen<'a> {
         }
     }
 
-    /// Reads a variable assigned earlier in this same `Init`, `Next`, or `ENABLED` walk,
-    /// consuming its tracked `Held` once (subsequent uses see `Opaque` since TLC shares the
-    /// value and may have converted/cached it)
+    /// Reads a variable assigned earlier in this same `Init`, `Next`, or `ENABLED` walk: a
+    /// structured set as the object TLC shares between the variable, its aliases and later
+    /// forks (`Held::Shared`), which a walk may enumerate only before another use of it
     fn held_assigned_var(&self, mut br: Cx, v: &str) -> R<Vec<Walked<'a>>> {
         if !br.assigns.contains_key(v) {
             return Err(format!("{v} read before it is assigned"));
         }
         match br.assigned_sets.get(v).cloned() {
-            Some(AssignedSet::Held(ah)) => {
+            Some(AssignedSet::Held(set)) => {
                 br.used_prime |= !br.init;
-                // consume once so a second reference in the same walk does not ignore sharing
-                br.assigned_sets.insert(v.to_string(), AssignedSet::Opaque);
-                let h = Held::from_assigned(&ah);
-                Ok(vec![(br, Some(h))])
+                Ok(vec![(br, Some(Held::Shared(set)))])
             }
             Some(AssignedSet::Built) => {
                 br.used_prime |= !br.init;
@@ -1077,6 +1131,7 @@ impl<'a> Gen<'a> {
     fn held_value(&self, cx: &mut Cx, h: &Held<'a>) -> R<V> {
         match h {
             Held::Built(v) | Held::Lazy(v) | Held::Normalized(v) => Ok(v.clone()),
+            Held::Shared(set) => self.held_value(cx, &Held::from_assigned(&set.tree)),
             Held::Cup(a, b) => {
                 let (va, vb) = (self.held_value(cx, a)?, self.held_value(cx, b)?);
                 self.set_op(cx, "\\cup", va, vb)
@@ -1781,35 +1836,61 @@ impl<'a> Gen<'a> {
             return Opaque;
         }
         let body_ptr = body as *const Ast as usize;
-        if ctx.assume_built_rec == Some(body_ptr) {
+        if ctx
+            .assume_built_rec
+            .as_ref()
+            .is_some_and(|r| r.body == body_ptr)
+        {
+            // the hypothesis covers this call only where its arguments keep the assumed forms
+            for (i, a) in args.iter().enumerate() {
+                let av = self.arg_val(ctx, env, fenv, a, depth);
+                let rec = ctx.assume_built_rec.as_mut().expect("checked above");
+                if !rec.covers(i, av) {
+                    rec.drift[i] = true;
+                }
+            }
             return BuiltFlat;
         }
         if self.is_recursive_name(env, n) {
             // inductively check if every return path builds a BuiltFlat set assuming recursive
-            // calls return BuiltFlat (e.g. `R(n) == IF n = 0 THEN {} ELSE R(n-1) \cup {n}`)
-            let mut sub = FormCtx {
-                br: ctx.br,
-                memo: HashMap::new(),
-                active: Vec::new(),
-                assume_built_rec: Some(body_ptr),
-                tainted: false,
-            };
-            let mut sub_fenv = None;
-            for (p, a) in ps.iter().zip(args) {
-                let av = if let Some(b) = self.const_bool(env, fenv, a) {
-                    ArgVal::Bool(b)
-                } else {
-                    ArgVal::Shape(self.shape_at(ctx, env, fenv, a, depth))
+            // calls return BuiltFlat (e.g. `R(n) == IF n = 0 THEN {} ELSE R(n-1) \cup {n}`),
+            // with each parameter whose form a recursive call changes assumed `Opaque`, so
+            // `R(n, S) == IF n = 0 THEN S ELSE R(n-1, {2} \X {0})` is no proof from a built `S`
+            let mut assumed: Vec<ArgVal> = args
+                .iter()
+                .map(|a| self.arg_val(ctx, env, fenv, a, depth))
+                .collect();
+            loop {
+                let mut sub = FormCtx {
+                    br: ctx.br,
+                    memo: HashMap::new(),
+                    active: Vec::new(),
+                    assume_built_rec: Some(RecAssume {
+                        body: body_ptr,
+                        args: assumed.clone(),
+                        drift: vec![false; assumed.len()],
+                    }),
+                    tainted: false,
                 };
-                sub_fenv = fbind(&sub_fenv, p, av);
+                let mut sub_fenv = None;
+                for (p, av) in ps.iter().zip(&assumed) {
+                    sub_fenv = fbind(&sub_fenv, p, *av);
+                }
+                let shape = self.shape_at(&mut sub, &def_env, &sub_fenv, body, depth);
+                if shape != BuiltFlat || sub.tainted {
+                    return Opaque;
+                }
+                let drift = sub.assume_built_rec.map(|r| r.drift).unwrap_or_default();
+                if !drift.contains(&true) {
+                    return BuiltFlat;
+                }
+                // each round assumes at least one more parameter Opaque, so this ends
+                for (a, d) in assumed.iter_mut().zip(drift) {
+                    if d {
+                        *a = ArgVal::Shape(Opaque);
+                    }
+                }
             }
-            return if self.shape_at(&mut sub, &def_env, &sub_fenv, body, depth) == BuiltFlat
-                && !sub.tainted
-            {
-                BuiltFlat
-            } else {
-                Opaque
-            };
         }
         // higher-order operator arguments cannot be keyed by ArgVal alone
         let has_op_param = ar.is_some_and(|xs| xs.iter().any(|&k| k > 0));
@@ -1822,11 +1903,7 @@ impl<'a> Gen<'a> {
         let mut arg_vals = Vec::with_capacity(args.len());
         let mut fenv2 = None;
         for (p, a) in ps.iter().zip(args) {
-            let av = if let Some(b) = self.const_bool(env, fenv, a) {
-                ArgVal::Bool(b)
-            } else {
-                ArgVal::Shape(self.shape_at(ctx, env, fenv, a, depth))
-            };
+            let av = self.arg_val(ctx, env, fenv, a, depth);
             arg_vals.push(av);
             fenv2 = fbind(&fenv2, p, av);
         }
@@ -1836,6 +1913,21 @@ impl<'a> Gen<'a> {
             args: arg_vals,
         };
         self.shape_memo(ctx, key, &def_env, &fenv2, body, depth)
+    }
+
+    /// The form an operator argument `a` gives its parameter in shape analysis
+    fn arg_val(
+        &self,
+        ctx: &mut FormCtx<'_>,
+        env: &Env<'a>,
+        fenv: &FormEnv,
+        a: &'a Ast,
+        depth: u32,
+    ) -> ArgVal {
+        match self.const_bool(env, fenv, a) {
+            Some(b) => ArgVal::Bool(b),
+            None => ArgVal::Shape(self.shape_at(ctx, env, fenv, a, depth)),
+        }
     }
 
     /// Evaluates `body` under `key` with cycle detection and memoization

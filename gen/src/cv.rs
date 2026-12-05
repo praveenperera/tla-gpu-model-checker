@@ -101,6 +101,22 @@ impl CV {
         }
     }
 
+    /// A value that is no tuple tested against a Cartesian product, as TLC's
+    /// `SetOfTuplesValue.member` tests it: an untyped model value and a function on integers
+    /// other than `1..n` are outside, and anything else stops TLC rather than being outside
+    pub(crate) fn outside_product(&self) -> R<bool> {
+        match self {
+            CV::Model(m) if model_type(m).is_none() => Ok(false),
+            CV::Model(m) => Err(eval_error(format!(
+                "Attempted to check if the typed model value {m} is an element of a set of tuples"
+            ))),
+            CV::Fun(g) if g.iter().all(|(k, _)| matches!(k, CV::Int(_))) => Ok(false),
+            _ => Err(eval_error(format!(
+                "Attempted to check if non-tuple\n{self}\nis in the set of tuples"
+            ))),
+        }
+    }
+
     /// The rank of a value's kind, which orders values of different kinds: an untyped model
     /// value first, as TLC orders it before any other value, tuples, records and functions
     /// as one kind, since TLC compares them as functions, and listed and described finite
@@ -599,7 +615,8 @@ impl CV {
                         }
                         Ok(true)
                     }
-                    _ => Ok(false),
+                    CV::Tup(_) => Ok(false),
+                    _ => self.outside_product(),
                 },
             },
             _ => Err(format!("membership in a non-set {s}")),

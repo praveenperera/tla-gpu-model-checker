@@ -1,7 +1,8 @@
 //! `warpspec java`: a stand-in for `java` under the scripts, editors and agents that run the
 //! TLA+ tools as `java -XX:+UseParallelGC -cp tla2tools.jar tlc2.TLC ...` or
 //! `java ... tla2sany.SANY ...`. It skips the JVM's own options, keeps the module search path
-//! the Java tools would read from the command line, and runs the main class's warpspec
+//! and the system properties (`-Dname=value`, which `TLCGet("-Dname")` reads) the Java tools
+//! would read from the command line, and runs the main class's warpspec
 //! counterpart: `tlc2.TLC` as `warpspec tlc`, `tla2sany.SANY` as `warpspec sany` and
 //! `pcal.trans` as `warpspec pcal`. Any other main class, and any JVM option it does not know,
 //! is refused with an error, so a script never takes a tool that did not run for one that
@@ -19,6 +20,7 @@ use std::process::ExitCode;
 
 use clap::Parser;
 
+use crate::generator::JvmProperties;
 use crate::{pcal, sany, tlc};
 
 /// The Java system property SANY and TLC read their module search path from
@@ -50,8 +52,12 @@ tla2sany/StandardModules under each classpath directory, then the CommunityModul
 TLAPS modules built into warpspec, then SANY's standard modules. A spec not found where its
 path points is looked up the same way.
 
-Other JVM options (-X..., -XX:..., -D..., -ea, -server, --add-opens, ...) are skipped. An
-unknown option, or any other main class, such as tlc2.REPL, exits 1 with an error.";
+System properties (-Dname=value) are kept for TLCGet(\"-Dname\") to read, as TLC reads them.
+warpspec evaluates action composition (\\cdot) as TLC does with
+-Dtlc2.tool.impl.Tool.cdot=true, and TLCGet reads that value unless the command line sets
+another; a spec that writes \\cdot with that property set otherwise exits 1 with an error.
+Other JVM options (-X..., -XX:..., -ea, -server, --add-opens, ...) are skipped. An unknown
+option, or any other main class, such as tlc2.REPL, exits 1 with an error.";
 
 /// The main classes warpspec runs
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -110,6 +116,8 @@ impl ModulePath {
 pub struct Invocation {
     pub tool: Tool,
     pub path: ModulePath,
+    /// The system properties the command line sets, the last value of each winning
+    pub properties: JvmProperties,
     /// The arguments after the main class, the tool's own
     pub args: Vec<OsString>,
 }
@@ -171,7 +179,6 @@ const WITH_VALUE: &[&str] = &[
 /// JVM options that tune the JVM alone, by prefix
 const SKIPPED_PREFIXES: &[&str] = &[
     "-X",
-    "-D",
     "-ea",
     "-da",
     "-enableassertions",
@@ -200,6 +207,7 @@ pub fn parse(args: &[OsString]) -> Result<Invocation, ArgError> {
     // like any system property, and like the classpath, the last one given wins
     let mut library: Option<String> = None;
     let mut classpath: Option<String> = None;
+    let mut properties = JvmProperties::default();
     let mut args = args.iter();
     while let Some(arg) = args.next() {
         let text = arg.to_string_lossy();
@@ -231,7 +239,15 @@ pub fn parse(args: &[OsString]) -> Result<Invocation, ArgError> {
                 continue;
             }
             flag if flag.starts_with(TLA_LIBRARY) => {
-                library = Some(flag[TLA_LIBRARY.len()..].to_string());
+                let dirs = &flag[TLA_LIBRARY.len()..];
+                properties.set("TLA-Library", dirs);
+                library = Some(dirs.to_string());
+                continue;
+            }
+            // `-Dname=value`, or `-Dname`, which Java sets to the empty string
+            flag if flag.starts_with("-D") => {
+                let (name, value) = flag[2..].split_once('=').unwrap_or((&flag[2..], ""));
+                properties.set(name, value);
                 continue;
             }
             flag if SKIPPED.contains(&flag)
@@ -272,6 +288,7 @@ pub fn parse(args: &[OsString]) -> Result<Invocation, ArgError> {
         return Ok(Invocation {
             tool,
             path,
+            properties,
             args: args.cloned().collect(),
         });
     }
@@ -285,12 +302,14 @@ pub fn main(args: &[OsString]) -> ExitCode {
         Ok(Invocation {
             tool: Tool::Tlc,
             path,
+            properties,
             args,
-        }) => tlc::main(&args, &path),
+        }) => tlc::main(&args, &path, &properties),
         Ok(Invocation {
             tool: Tool::Sany,
             path,
             args,
+            ..
         }) => sany::main(&args, sany::Search::Java(path)),
         // pcal.trans reads only the file it translates, so the search path does not matter
         Ok(Invocation {
@@ -390,6 +409,17 @@ mod tests {
                     // a jar holds no directory of modules
                     classpath: Vec::new(),
                 },
+                properties: {
+                    let mut p = JvmProperties::default();
+                    p.set("tlc2.TLC.stopAfter", "10");
+                    p.set(
+                        "TLA-Library",
+                        &std::env::join_paths(["a", "b"])
+                            .expect("joins")
+                            .to_string_lossy(),
+                    );
+                    p
+                },
                 // the tool's own arguments are passed on whole, JVM-like or not
                 args: args(&["-workers", "4", "-cp", "Spec"]),
             }
@@ -428,6 +458,32 @@ mod tests {
                 classpath: vec![Path::new(&*last).join(STANDARD_MODULES)],
             }
         );
+    }
+
+    /// A system property is kept for TLCGet to read, the last value given winning, and a bare
+    /// `-Dname` sets the empty string, as Java sets it
+    #[test]
+    fn keeps_system_properties() {
+        let inv = parse(&args(&[
+            "-Dtlc2.tool.impl.Tool.cdot=true",
+            "-Dflag",
+            "-Dtlc2.tool.impl.Tool.cdot=false",
+            "-Dkey=a=b",
+            "tlc2.TLC",
+            "-Dnot.a.jvm.option=1",
+            "S",
+        ]))
+        .expect("the arguments parse");
+        assert_eq!(
+            inv.properties.iter().collect::<Vec<_>>(),
+            vec![
+                ("flag", ""),
+                ("key", "a=b"),
+                ("tlc2.tool.impl.Tool.cdot", "false"),
+            ]
+        );
+        // the tool's own arguments are not the JVM's
+        assert_eq!(inv.args, args(&["-Dnot.a.jvm.option=1", "S"]));
     }
 
     #[test]

@@ -216,6 +216,37 @@ pub enum AssignedHeld {
     Product(Vec<AssignedHeld>),
 }
 
+/// The one set object TLC holds for a variable assigned earlier in an `Init`, `Next` or
+/// `ENABLED` walk, which every alias (`a' = s'`) and every fork after the assignment shares,
+/// as TLC shares one `SetCupValue`: the `Rc` is that identity
+#[derive(Debug)]
+pub struct SharedSet {
+    pub tree: AssignedHeld,
+    /// Whether a use may have changed how TLC enumerates the object: a walk of it, whose
+    /// successors TLC fingerprints and so normalizes, or a read of its value, which may count
+    /// or compare it (`SetCupValue.convertAndCache`). A walk after that cannot tell whether TLC
+    /// meets its repeats
+    touched: Cell<bool>,
+}
+
+impl SharedSet {
+    pub fn new(tree: AssignedHeld) -> Self {
+        Self {
+            tree,
+            touched: Cell::new(false),
+        }
+    }
+
+    /// Records a use that may have normalized the object for every alias and later fork
+    pub fn touch(&self) {
+        self.touched.set(true);
+    }
+
+    pub fn touched(&self) -> bool {
+        self.touched.get()
+    }
+}
+
 /// How TLC holds a variable's set while the state is still being built (before fingerprinting)
 #[derive(Clone, Debug)]
 pub enum AssignedSet {
@@ -225,8 +256,8 @@ pub enum AssignedSet {
     LazyFlat,
     /// Assigned an already-fingerprinted set (sorted, no repeats, unknown `Reducible` class)
     Normalized,
-    /// Assigned a structured lazy set tree, not yet read
-    Held(Rc<AssignedHeld>),
+    /// Assigned a structured lazy set tree, shared with its aliases and later forks
+    Held(Rc<SharedSet>),
     /// Assigned an opaque or already-read set whose TLC form is unknown
     Opaque,
 }
@@ -359,9 +390,11 @@ pub struct Cx {
 
 impl Cx {
     /// Downgrades a tracked lazy set on `v` when `v` is read as a value, since TLC may
-    /// convert and cache it (`SetCupValue.convertAndCache`)
+    /// convert and cache it (`SetCupValue.convertAndCache`), for every alias and fork that
+    /// shares the object too
     pub(crate) fn invalidate_held(&mut self, v: &str) {
-        if matches!(self.assigned_sets.get(v), Some(AssignedSet::Held(_))) {
+        if let Some(AssignedSet::Held(s)) = self.assigned_sets.get(v) {
+            s.touch();
             self.assigned_sets
                 .insert(v.to_string(), AssignedSet::Opaque);
         }
@@ -645,7 +678,8 @@ pub struct Gen<'a> {
     /// Whether `eq` is staged for a caller that raises TLC's errors comparing sets itself,
     /// so it leaves them out (`Gen::same`)
     pub quiet_sets: Cell<bool>,
-    /// whether more conjuncts follow the action being enumerated
+    /// Whether more conjuncts follow the action being enumerated that its continuation
+    /// (`act::Cont`) does not carry, as for the body of an `\\E` a family slot walks
     pub cont: Cell<bool>,
     /// whether a module writes `\\cdot`, so `act::CDOT` is action composition
     pub cdot: bool,
@@ -5349,12 +5383,24 @@ impl<'a> Gen<'a> {
             if op == "\\" && !x.finite()? && y.elems().is_ok() {
                 return Ok(V::C(CV::Sym(Box::new(Sym::Diff(x.clone(), y.clone())))));
             }
-            let (x, y) = (x.elems()?, y.elems()?);
-            return Ok(V::C(CV::set(match op {
-                "\\cup" => x.into_iter().chain(y).collect(),
-                "\\cap" => x.into_iter().filter(|e| y.contains(e)).collect(),
-                _ => x.into_iter().filter(|e| !y.contains(e)).collect(),
-            })));
+            if op == "\\cup" {
+                let (x, y) = (x.elems()?, y.elems()?);
+                return Ok(V::C(CV::set(x.into_iter().chain(y).collect())));
+            }
+            // TLC lists the built operand of `\\cap` (the left one of `\\`) and tests each
+            // member with the other's `member`, which for a described set such as a product
+            // is TLC's own test, errors included, not equality with its members
+            let (listed, other) = match (x, y) {
+                (CV::Sym(_), CV::Set(_)) if op == "\\cap" => (y, x),
+                _ => (x, y),
+            };
+            let mut kept = Vec::new();
+            for e in listed.elems()? {
+                if e.member(other)? == (op == "\\cap") {
+                    kept.push(e);
+                }
+            }
+            return Ok(V::C(CV::set(kept)));
         }
         // a universe holding the constant elements of either side, so `Nodes \ DOMAIN f`
         // keeps model values the runtime side's universe of integers lacks
@@ -5734,6 +5780,32 @@ impl<'a> Gen<'a> {
     }
 
     /// x \in a described runtime set
+    /// `x \in s_1 \X ... \X s_n` where `x` is no tuple, as TLC's `SetOfTuplesValue.member`
+    /// tests it (`CV::outside_product`): outside for an untyped model value or a function on
+    /// integers other than `1..n`, else TLC's error. None where `x` may be a tuple, so the
+    /// factors decide
+    fn outside_product(&self, cx: &mut Cx, x: &V) -> R<Option<V>> {
+        use V::*;
+        let raise = |g: &Self, cx: &mut Cx| {
+            g.check(cx, "false".into(), Kind::Error);
+            Some(C(CV::Bool(false)))
+        };
+        Ok(match x {
+            C(CV::Tup(_)) => None,
+            C(c) => Some(C(CV::Bool(c.outside_product()?))),
+            Rec(_) => raise(self, cx),
+            Fun(kv) if seq_graph(x).is_none() => {
+                if kv.iter().all(|(k, _)| matches!(k, CV::Int(_))) {
+                    Some(C(CV::Bool(false)))
+                } else {
+                    raise(self, cx)
+                }
+            }
+            I(_) | B(_) | Set(..) | Sparse(..) | Elems(_) | X(_) => raise(self, cx),
+            _ => None,
+        })
+    }
+
     fn mem_x(&self, cx: &mut Cx, x: &V, sx: &SetX) -> R<V> {
         use V::*;
         // TLC tests the parts in order and stops at the first outside, so an error testing
@@ -5797,6 +5869,9 @@ impl<'a> Gen<'a> {
             SetX::Product(ss) => {
                 if let Seq(t, code) = x {
                     return self.seq_in(cx, t, code, ss);
+                }
+                if let Some(r) = self.outside_product(cx, x)? {
+                    return Ok(r);
                 }
                 let Some(g) = seq_graph(x) else {
                     return Ok(C(CV::Bool(false)));
@@ -6136,6 +6211,25 @@ impl<'a> Gen<'a> {
                 "membership of a record whose fields vary in {sym:?}"
             ));
         }
+        // one of several constants tested against a product: in it when the member it is lies
+        // in it, and TLC's error where it is a member TLC cannot test, such as an integer
+        if let (E(u, _), Sym::Product(_)) = (x, sym) {
+            let s = CV::Sym(Box::new(sym.clone()));
+            let mut inside = Vec::new();
+            for m in &u.list {
+                match m.member(&s) {
+                    Ok(true) => inside.push(m.clone()),
+                    Ok(false) => {}
+                    Err(e) if e.starts_with(crate::cv::EVAL_ERROR) => {
+                        let hit = self.eq(cx, x, &C(m.clone()))?;
+                        let ok = self.not(cx, hit)?;
+                        self.check(cx, bv(&ok)?, Kind::Error);
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+            return self.mem(cx, x, &C(CV::set(inside)));
+        }
         // one of several constants, such as tuples Next stored into an inferred enum, is in
         // the set when the member it is lies in it
         if let E(u, _) = x {
@@ -6382,7 +6476,10 @@ impl<'a> Gen<'a> {
                     let sets: Vec<V> = ss.iter().map(|s| C(s.clone())).collect();
                     return self.seq_in(cx, t, code, &sets);
                 }
-                let Some(g) = graph(x) else {
+                if let Some(r) = self.outside_product(cx, x)? {
+                    return Ok(r);
+                }
+                let Some(g) = seq_graph(x) else {
                     return Ok(C(CV::Bool(false)));
                 };
                 if g.len() != ss.len() {

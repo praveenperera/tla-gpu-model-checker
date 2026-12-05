@@ -1,5 +1,6 @@
 //! Running `tla-gpu-gen`, the spec-to-Rust generator
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Instant;
@@ -24,6 +25,31 @@ pub enum Ints {
     /// `--tlc-ints`: out to TLC's 32-bit bound, with TLC's integer overflow errors reported
     /// as TLC reports them
     Tlc,
+}
+
+/// The Java system properties a `java` command line sets (`-Dname=value`), which
+/// `TLCGet("-Dname")` reads in TLC: by name, the last one given winning, as in Java. Empty for
+/// any command but `warpspec java`, where the generator answers TLC's defaults
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct JvmProperties(BTreeMap<String, String>);
+
+impl JvmProperties {
+    /// Sets `name` to `value`, replacing any value given before
+    pub fn set(&mut self, name: &str, value: &str) {
+        self.0.insert(name.to_string(), value.to_string());
+    }
+
+    /// The properties in name order
+    pub fn iter(&self) -> impl Iterator<Item = (&str, &str)> {
+        self.0.iter().map(|(n, v)| (n.as_str(), v.as_str()))
+    }
+
+    /// Passes each property to the generator as `--jvm-property NAME=VALUE`
+    fn pass(&self, cmd: &mut Command) {
+        for (name, value) in self.iter() {
+            cmd.arg("--jvm-property").arg(format!("{name}={value}"));
+        }
+    }
 }
 
 /// A lowering the generator writes beside the model: MSL for Metal, CUDA C++ for NVRTC, or
@@ -52,6 +78,8 @@ pub struct GenFlags {
     pub skip_liveness: bool,
     /// Keep every initial state, not one per VIEW (`--all-init`), as `warpspec conform` does
     pub all_init: bool,
+    /// The Java system properties `warpspec java` was given, which `TLCGet("-D...")` reads
+    pub jvm_properties: JvmProperties,
 }
 
 /// What one generator run does with the effects of evaluating the constants: TLC's prints, the
@@ -396,6 +424,7 @@ fn run(
     if flags.all_init {
         cmd.arg("--all-init");
     }
+    flags.jvm_properties.pass(&mut cmd);
     let record = match effects {
         EffectMode::Perform => None,
         EffectMode::Record(r) => {
@@ -614,6 +643,7 @@ impl AfterCheck {
         if self.flags.ints == Ints::Tlc {
             cmd.arg("--tlc-ints");
         }
+        self.flags.jvm_properties.pass(&mut cmd);
         java_io_args(&mut cmd);
         for lib in absolute(&self.flags.lib_first) {
             cmd.arg("--lib-first").arg(lib);
@@ -760,8 +790,13 @@ pub fn input_key(
     part(&read(cfg)?);
     part(
         format!(
-            "{:?} {:?} {} {} {}",
-            flags.ints, flags.seq_words, flags.seq_cap_room, flags.skip_liveness, flags.all_init
+            "{:?} {:?} {} {} {} {:?}",
+            flags.ints,
+            flags.seq_words,
+            flags.seq_cap_room,
+            flags.skip_liveness,
+            flags.all_init,
+            flags.jvm_properties
         )
         .as_bytes(),
     );

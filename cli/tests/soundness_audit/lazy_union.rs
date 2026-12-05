@@ -790,3 +790,221 @@ fn union_reducible_strict_order_and_refusals_follow_tlc() {
         }
     }
 }
+
+/// An action-level `\A` walks its instances as conjuncts TLC's `ActionItemList` holds, so a
+/// lazy filter in the first instance runs the second instance (which writes register 1)
+/// before it tests its next candidate: TLC 2026.11.28 finds the initial state `<<2,0>>` that
+/// violates `Inv` (exit 12), and without the invariant reports 2 distinct of 4 generated.
+/// `--compact` and `--spill` refuse a model that writes TLC's registers
+#[test]
+fn a_universal_instance_runs_before_a_filter_tests_its_next_candidate() {
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let defs = "ASSUME TLCSet(1, 0)\nInit == /\\ \\A i \\in {1,2}:\n              IF i = 1\n              THEN x \\in {t \\in {1,2} \\X {0} : t = <<1,0>> \\/ TLCGet(1) = 1}\n              ELSE TLCSet(1, 1)\n        /\\ y = 0\nNext == UNCHANGED <<x,y>>\nInv == x # <<2,0>>";
+    let tla = spec_tlc("ForallFilter", "x, y", defs);
+    for (name, cfg_src) in [
+        (
+            "ForallFilterInv",
+            "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n",
+        ),
+        (
+            "ForallFilter",
+            "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n",
+        ),
+    ] {
+        let (tla, cfg) = write_spec(
+            dir.path(),
+            name,
+            &tla.replace("MODULE ForallFilter ", &format!("MODULE {name} ")),
+            cfg_src,
+        );
+        for backend in BACKENDS {
+            for (i, mode) in modes(dir.path(), name).iter().enumerate() {
+                let (code, v) = check(&tla, &cfg, backend, mode);
+                if i > 0 {
+                    assert_eq!(code, Some(1), "{name} mode {i} {backend}: {v}");
+                    continue;
+                }
+                if name == "ForallFilterInv" {
+                    assert_eq!(code, Some(12), "{name} {backend}: {v}");
+                    let state = &v["trace"][0]["tla"];
+                    assert_eq!(state["x"], "<<2, 0>>", "{name} {backend}: {v}");
+                    assert_eq!(state["y"], "0", "{name} {backend}: {v}");
+                } else {
+                    assert_eq!(code, Some(0), "{name} {backend}: {v}");
+                    assert_eq!(counts(&v), (2, 4, 1), "{name} {backend}: {v}");
+                }
+            }
+        }
+    }
+}
+
+/// TLC's `SetOfTuplesValue.member` stops on a non-tuple, which a built `\cap` reaches by
+/// testing each of its built operand's members in the product, structured
+/// (`({<<0,0>>} \cup ({0} \X {0})) \X {0}`) or flat (`{0} \X {0}`): TLC 2026.11.28 exits 75
+/// on the initial state. A tuple of another length is outside, as in TLC (2 generated, 2
+/// distinct)
+#[test]
+fn a_non_tuple_tested_in_a_product_is_tlcs_error() {
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let cases = [
+        (
+            "ProductMembership",
+            "Init == x = 0\nNext == x = 0 /\\ x' \\in ({1} \\cap (({<<0,0>>} \\cup ({0} \\X {0})) \\X {0}))",
+            Some("0"),
+        ),
+        (
+            "FlatProductMembership",
+            "Init == x = 0\nNext == x = 0 /\\ x' \\in ({1} \\cap ({0} \\X {0}))",
+            Some("0"),
+        ),
+        (
+            "TupleLength",
+            "Init == x = <<9>>\nNext == x = <<9>> /\\ x' \\in ({<<0,0>>, <<1>>} \\cap ({0} \\X {0}))",
+            None,
+        ),
+    ];
+    for (name, defs, error_at) in cases {
+        let (tla, cfg) = write_spec(
+            dir.path(),
+            name,
+            &spec(name, "x", defs),
+            "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n",
+        );
+        for backend in BACKENDS {
+            for (i, mode) in modes(dir.path(), name).iter().enumerate() {
+                let (code, v) = check(&tla, &cfg, backend, mode);
+                match error_at {
+                    Some(x) => {
+                        assert_eq!(code, Some(75), "{name} mode {i} {backend}: {v}");
+                        assert_eq!(
+                            v["trace"][0]["tla"]["x"], x,
+                            "{name} mode {i} {backend}: {v}"
+                        );
+                    }
+                    None => {
+                        assert_eq!(code, Some(0), "{name} mode {i} {backend}: {v}");
+                        assert_eq!(counts(&v), (2, 2, 2), "{name} mode {i} {backend}: {v}");
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// A recursive set operator is proven built only for arguments of the forms the proof
+/// assumed: `R(n, S) == IF n = 0 THEN S ELSE R(n - 1, {2} \X {0})` returns a product once it
+/// recurses, whose repeats TLC enumerates (3 generated in TLC 2026.11.28) and whose operand
+/// order ENABLED follows (exit 75), so both refuse. A recursion that keeps its argument
+/// built (`R(n - 1, S \cup {<<n,0>>})`) stays proven: 3 distinct of 4 generated, as in TLC
+#[test]
+fn a_recursive_set_proof_needs_recursive_arguments_of_the_assumed_form() {
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let rec = "RECURSIVE R(_, _)\nR(n, S) == IF n = 0 THEN S ELSE R(n - 1, {2} \\X {0})\n";
+    let refused = [
+        (
+            "RecursiveSet",
+            format!("{rec}Init == x = <<0,0>>\nNext == x = <<0,0>> /\\ x' \\in (R(1, {{<<2,0>>}}) \\cup {{<<2,0>>}})"),
+            "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n",
+        ),
+        (
+            "RecursiveWitness",
+            "RECURSIVE R(_, _)\nR(n, S) == IF n = 0 THEN S ELSE R(n - 1, {0} \\X {0})\nInit == x = <<0,0>>\nNext == UNCHANGED x\nInv == ENABLED (x' \\in (R(1, {<<0,0>>}) \\cup {<<1,0>>})\n                /\\ IF x' = <<0,0>> THEN TRUE ELSE Assert(FALSE, \"built operand first\"))".to_string(),
+            "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n",
+        ),
+    ];
+    for (name, defs, cfg_src) in refused {
+        let (tla, cfg) = write_spec(dir.path(), name, &spec_tlc(name, "x", &defs), cfg_src);
+        for backend in BACKENDS {
+            for (i, mode) in modes(dir.path(), name).iter().enumerate() {
+                let (code, v) = check(&tla, &cfg, backend, mode);
+                assert_eq!(code, Some(1), "{name} mode {i} {backend}: {v}");
+                assert_eq!(
+                    v["error"]["kind"], "generation",
+                    "{name} mode {i} {backend}: {v}"
+                );
+            }
+        }
+    }
+    let name = "RecursivePreserved";
+    let (tla, cfg) = write_spec(
+        dir.path(),
+        name,
+        &spec(
+            name,
+            "x",
+            "RECURSIVE R(_, _)\nR(n, S) == IF n = 0 THEN S ELSE R(n - 1, S \\cup {<<n,0>>})\nInit == x = <<0,0>>\nNext == x = <<0,0>> /\\ x' \\in (R(2, {<<2,0>>}) \\cup ({2} \\X {0}))",
+        ),
+        "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n",
+    );
+    for backend in BACKENDS {
+        for (i, mode) in modes(dir.path(), name).iter().enumerate() {
+            let (code, v) = check(&tla, &cfg, backend, mode);
+            assert_eq!(code, Some(0), "{name} mode {i} {backend}: {v}");
+            assert_eq!(counts(&v), (3, 4, 2), "{name} mode {i} {backend}: {v}");
+        }
+    }
+}
+
+/// TLC holds one set object for `s'`, its alias `a' = s'` and every disjunct after the
+/// assignment, and converts it once a use counts it (`Cardinality(s')`) or a successor holding
+/// it is fingerprinted, after which it enumerates without repeats. warpspec cannot tell from
+/// the walk alone whether that happened, so a later walk refuses, where TLC 2026.11.28 reports
+/// (2 generated, 2 distinct) and (4, 2). A plain alias walked once keeps the repeats, as in
+/// TLC: 2 distinct of 3 generated
+#[test]
+fn a_set_shared_by_an_alias_or_a_fork_is_walked_once() {
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let refused = [
+        (
+            "AssignedPlainAlias",
+            "a, s, x",
+            "Init == a = {} /\\ s = {} /\\ x = <<0,0>>\nNext == /\\ x = <<0,0>>\n        /\\ s' = ({1} \\X {0}) \\cup {<<1,0>>}\n        /\\ a' = s'\n        /\\ Cardinality(s') = 1\n        /\\ x' \\in a'",
+        ),
+        (
+            "SharedAcrossForks",
+            "s, x",
+            "Init == s = {} /\\ x = <<0,0>>\nNext == /\\ x = <<0,0>>\n        /\\ s' = ({1} \\X {0}) \\cup {<<1,0>>}\n        /\\ (x' \\in s' \\/ x' \\in s')",
+        ),
+    ];
+    let with_sets = |name: &str, vars: &str, defs: &str| {
+        format!(
+            "---- MODULE {name} ----\nEXTENDS Naturals, FiniteSets\nVARIABLES {vars}\n{defs}\n====\n"
+        )
+    };
+    for (name, vars, defs) in refused {
+        let (tla, cfg) = write_spec(
+            dir.path(),
+            name,
+            &with_sets(name, vars, defs),
+            "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n",
+        );
+        for backend in BACKENDS {
+            for (i, mode) in modes(dir.path(), name).iter().enumerate() {
+                let (code, v) = check(&tla, &cfg, backend, mode);
+                assert_eq!(code, Some(1), "{name} mode {i} {backend}: {v}");
+                assert_eq!(
+                    v["error"]["kind"], "generation",
+                    "{name} mode {i} {backend}: {v}"
+                );
+            }
+        }
+    }
+    let name = "PlainAlias";
+    let (tla, cfg) = write_spec(
+        dir.path(),
+        name,
+        &with_sets(
+            name,
+            "a, s, x",
+            "Init == a = {} /\\ s = {} /\\ x = <<0,0>>\nNext == /\\ x = <<0,0>>\n        /\\ s' = ({1} \\X {0}) \\cup {<<1,0>>}\n        /\\ a' = s'\n        /\\ x' \\in a'",
+        ),
+        "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n",
+    );
+    for backend in BACKENDS {
+        for (i, mode) in modes(dir.path(), name).iter().enumerate() {
+            let (code, v) = check(&tla, &cfg, backend, mode);
+            assert_eq!(code, Some(0), "{name} mode {i} {backend}: {v}");
+            assert_eq!(counts(&v), (2, 3, 2), "{name} mode {i} {backend}: {v}");
+        }
+    }
+}

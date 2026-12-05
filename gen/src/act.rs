@@ -25,6 +25,11 @@ mod listing;
 pub(super) enum Cont<'a> {
     Done,
     Conj(&'a Ast, Env<'a>, Rc<Cont<'a>>),
+    /// One instance of an action-level `\A`, the body in the scope binding its element, which
+    /// is in the domain where the condition holds (TLC's `ActionItemList` holds the instances
+    /// still to come, so a lazy filter in one instance pulls its next member only after the
+    /// later instances ran)
+    Instance(&'a Ast, Env<'a>, V, Rc<Cont<'a>>),
     RestoreFresh(Fresh, Rc<Cont<'a>>),
     RestoreDepth(u32, Rc<Cont<'a>>),
 }
@@ -34,7 +39,7 @@ fn has_conj(mut cont: &Cont<'_>) -> bool {
     loop {
         match cont {
             Cont::Done => return false,
-            Cont::Conj(..) => return true,
+            Cont::Conj(..) | Cont::Instance(..) => return true,
             Cont::RestoreFresh(_, next) | Cont::RestoreDepth(_, next) => cont = next,
         }
     }
@@ -444,6 +449,16 @@ impl<'a> Gen<'a> {
         let e2 = bind(env, name, Bind::Val(value));
         Ok(Some((b0, e2)))
     }
+    /// Runs `walk`, an action walked without the conjuncts after it (`Gen::cont` when
+    /// `more` says some follow), so a lazy filter in it, whose members TLC interleaves with
+    /// those conjuncts, refuses rather than pulling every member first
+    fn detached<T>(&self, more: bool, walk: impl FnOnce() -> T) -> T {
+        let outer = self.cont.replace(self.cont.get() || more);
+        let r = walk();
+        self.cont.set(outer);
+        r
+    }
+
     /// Runs `cont` on branch `br` unless `br` already failed or is dead
     pub(super) fn run_cont(&self, mut br: Cx, cont: &Rc<Cont<'a>>) -> R<Vec<Cx>> {
         if br.failed.is_some() || br.dead {
@@ -462,6 +477,25 @@ impl<'a> Gen<'a> {
                 r
             }
             Cont::Conj(e, env, next) => self.enumerate_cont(e, env, br, next),
+            Cont::Instance(body, env, g, next) => match g {
+                V::C(CV::Bool(true)) => self.enumerate_cont(body, env, br, next),
+                V::C(CV::Bool(false)) => self.run_cont(br, next),
+                _ => {
+                    // an element outside a runtime domain has no instance
+                    let mut out = Vec::new();
+                    if let Some(x) = self.guard(br.clone(), g.clone())? {
+                        out.extend(self.enumerate_cont(body, env, x, next)?);
+                    }
+                    let mut b1 = br;
+                    let used = b1.used_prime;
+                    let ng = self.not(&mut b1, g.clone())?;
+                    b1.used_prime = used;
+                    if let Some(y) = self.guard(b1, ng)? {
+                        out.extend(self.run_cont(y, next)?);
+                    }
+                    Ok(out)
+                }
+            },
         }
     }
 
@@ -557,10 +591,7 @@ impl<'a> Gen<'a> {
                 Ok(out)
             }
             Ast::Quant(false, bounds, body) => self.enumerate_exists(bounds, body, env, br, cont),
-            Ast::Quant(true, bounds, body) => {
-                let out = self.enumerate_every(bounds, body, env, br)?;
-                self.run_cont_all(out, cont)
-            }
+            Ast::Quant(true, bounds, body) => self.enumerate_every(bounds, body, env, br, cont),
             Ast::If(c, a, b) => self.enumerate_if(br, env, c, a, Some(b), cont),
             // TLC walks Q as an action where P holds, so a fork in Q is searched with the
             // conjuncts after it (Tool.java getNextStates and enabled, OPCODE_implies)
@@ -726,7 +757,7 @@ impl<'a> Gen<'a> {
             r => r?,
         };
         if let Some((b, e2)) = fam
-            && let Ok(out) = self.enumerate(body, &e2, b)
+            && let Ok(out) = self.detached(has_conj(cont), || self.enumerate(body, &e2, b))
             && !out.iter().any(|b| b.collapsed || b.failed.is_some())
         {
             return self.run_cont_all(out, cont);
@@ -777,6 +808,7 @@ impl<'a> Gen<'a> {
         body: &'a Ast,
         env: &Env<'a>,
         br: Cx,
+        cont: &Rc<Cont<'a>>,
     ) -> R<Vec<Cx>> {
         let mut b0 = br;
         b0.act.fixed = true;
@@ -795,11 +827,8 @@ impl<'a> Gen<'a> {
         };
         // an element never in the domain has no instance
         combos.retain(|(_, g, _)| !matches!(g, V::C(CV::Bool(false))));
-        // the instances are conjoined, so each one may have others after it
-        let outer = self.cont.replace(true);
-        let r = self.enumerate_forall(env, body, combos, b0);
-        self.cont.set(outer);
-        r
+        // the instances are conjoined, each one carrying the others after it in `cont`
+        self.enumerate_forall(env, body, combos, b0, cont)
     }
 
     /// A CASE as TLC takes it: the first arm whose guard holds
@@ -1151,17 +1180,19 @@ impl<'a> Gen<'a> {
         body: &'a Ast,
         mut combos: Vec<(Env<'a>, V, Vec<String>)>,
         b0: Cx,
+        cont: &Rc<Cont<'a>>,
     ) -> R<Vec<Cx>> {
         let runtime = combos.iter().any(|(_, g, _)| !matches!(g, V::C(_)));
         if combos.len() < 2 || (runtime && !b0.witness) {
-            return self.enumerate_all(body, combos, b0);
+            return self.enumerate_all(body, combos, b0, cont);
         }
         if !runtime {
             combos[1..].reverse();
-            return self.enumerate_all(body, combos, b0);
+            return self.enumerate_all(body, combos, b0, cont);
         }
         if self.is_primeless(body, env) && !self.action_forks(body, env) {
-            return Ok(self.forall_tests(body, &combos, b0)?.into_iter().collect());
+            let tested: Vec<Cx> = self.forall_tests(body, &combos, b0)?.into_iter().collect();
+            return self.run_cont_all(tested, cont);
         }
         // whether an instance raises an error, as far as its own guards tell
         let raises = combos.iter().any(|(e2, _, _)| {
@@ -1171,7 +1202,7 @@ impl<'a> Gen<'a> {
             })
         });
         if !raises {
-            return self.enumerate_all(body, combos, b0);
+            return self.enumerate_all(body, combos, b0, cont);
         }
         let mut out = Vec::new();
         let mut b0 = b0;
@@ -1194,10 +1225,11 @@ impl<'a> Gen<'a> {
                 combos[f].2.clone(),
             )];
             order.extend(combos[f + 1..].iter().rev().cloned());
-            out.extend(self.enumerate_all(body, order, b)?);
+            out.extend(self.enumerate_all(body, order, b, cont)?);
         }
         // an empty domain makes the \\A true
-        out.extend(self.guard(b0, none_before)?);
+        let empty: Vec<Cx> = self.guard(b0, none_before)?.into_iter().collect();
+        out.extend(self.run_cont_all(empty, cont)?);
         Ok(out)
     }
 
@@ -1309,43 +1341,22 @@ impl<'a> Gen<'a> {
         walk(self, e, env, &mut Vec::new())
     }
 
-    /// The instances of an action-level \\A, conjoined
+    /// The instances of an action-level \\A, conjoined: each instance runs with the instances
+    /// after it and then `cont` as its continuation, as TLC's `ActionItemList` holds them, so
+    /// a lazy filter in one instance pulls its next member only after the later instances
+    /// (and their effects) ran for the member before
     fn enumerate_all(
         &self,
         body: &'a Ast,
         combos: Vec<(Env<'a>, V, Vec<String>)>,
         b0: Cx,
+        cont: &Rc<Cont<'a>>,
     ) -> R<Vec<Cx>> {
-        let mut brs = vec![b0];
-        for (e2, g, _) in combos {
-            let mut next = Vec::new();
-            for b in brs {
-                if b.failed.is_some() || b.dead {
-                    next.push(b);
-                    continue;
-                }
-                match &g {
-                    V::C(CV::Bool(true)) => next.extend(self.enumerate(body, &e2, b)?),
-                    V::C(CV::Bool(false)) => next.push(b),
-                    _ => {
-                        // an element outside a runtime domain has no instance
-                        if let Some(x) = self.guard(b.clone(), g.clone())? {
-                            next.extend(self.enumerate(body, &e2, x)?);
-                        }
-                        let mut b1 = b;
-                        let used = b1.used_prime;
-                        let ng = self.not(&mut b1, g.clone())?;
-                        b1.used_prime = used;
-                        next.extend(self.guard(b1, ng)?);
-                    }
-                }
-            }
-            brs = next;
-            if brs.is_empty() {
-                break;
-            }
+        let mut next = cont.clone();
+        for (e2, g, _) in combos.into_iter().rev() {
+            next = Rc::new(Cont::Instance(body, e2, g, next));
         }
-        Ok(brs)
+        self.run_cont(b0, &next)
     }
 
     /// The definition without parameters a name in SPECIFICATION means, after the cfg's

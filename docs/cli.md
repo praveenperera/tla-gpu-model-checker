@@ -37,6 +37,8 @@ Without `--cpu` or `--gpu`, a check runs on the GPU when there is one and the mo
 - Liveness runs on the CPU, on Metal and on NVIDIA GPUs. A GPU holds the state graph in its memory; the CPU moves it to disk past its memory budget. On NVIDIA it needs the default direct PTX kernels: a model NVRTC compiles, a cfg with a `SYMMETRY`, a model that checks the states a `CONSTRAINT` prunes and a graph the GPU cannot hold check liveness on the CPU. Liveness under `VIEW` is refused.
 - The GPU runs the plain breadth-first search and `--simulate`. `--continue`, `--dfid`, `--checkpoint`, `--coverage`, `--dump-dot`, `--dump-states`, `VIEW` and TLC's runtime operators (`TLCGet`, `TLCSet`, `Print`) run on the CPU, as do the checks on states a `CONSTRAINT` prunes in a model whose liveness `PROPERTIES` a GPU checks. A model with `PROPERTIES` simulates on the CPU unless `--skip-liveness`.
 - TLC's state counters while states are explored, such as `TLCGet("distinct")`, are refused. A `POSTCONDITION` reads the finished run's counters.
+- warpspec checks a spec as TLC does when run with `-Dtlc2.tool.impl.Tool.cdot=true`, which TLC needs to evaluate action composition (`\cdot`). So `TLCGet("-Dtlc2.tool.impl.Tool.cdot")` reads `"true"`, and `TLCGet("-D<name>")` of any other property reads the key itself, as TLC does when the property is not set. Under [`warpspec java`](#warpspec-java), the `-D` options of the command line set these values.
+- `x' \in S` (and `x \in S` in `Init`) yields each member as TLC's enumeration of `S` does. A union TLC leaves unbuilt, such as `{<<1,0>>} \cup ({1} \X {0})`, yields a member once for each operand that holds it, and each repeat counts as one more generated state, in `Init` too. Generation stops as unsupported (exit 1) when that count depends on something only TLC's run decides. That includes a union shared through a definition, argument or `LET`, and a variable's unbuilt union enumerated after another use of it (an alias such as `a' = s'`, a count or comparison, or an earlier disjunct whose successors TLC fingerprints). It also includes a set form the generator cannot classify, such as a recursive operator whose arguments change form as it recurses.
 
 ### Output
 
@@ -116,6 +118,8 @@ warpspec java -cp tla2tools.jar pcal.trans -wf MySpec.tla
 ```
 
 It skips JVM options such as `-XX:+UseParallelGC`, and looks up specs and modules as the Java tools do: in the working directory, then (TLC only) the spec's directory, then the last `-DTLA-Library=DIRS`, then `tla2sany/StandardModules` under each `-cp` directory. It runs `tlc2.TLC` as `warpspec tlc`, `tla2sany.SANY` as `warpspec sany` (which also prints SANY's banner and progress lines there), and `pcal.trans` as `warpspec pcal`. An unknown JVM option, or any other main class, exits 1 with an error.
+
+System properties (`-Dname=value`, the last value of a name winning) reach `TLCGet("-Dname")` as they reach TLC. Without `-Dtlc2.tool.impl.Tool.cdot`, that property reads `"true"`, as for `warpspec check`. Setting it to anything else makes it read that value, and a spec that writes `\cdot` then exits 1 with an error, since TLC does not evaluate action composition without it.
 
 ## `warpspec pcal` and `warpspec conform`
 
