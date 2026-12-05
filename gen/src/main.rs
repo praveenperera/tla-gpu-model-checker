@@ -1845,7 +1845,8 @@ pub struct Model {
     pub init: Vec<Vec<u64>>,
     pub init_generated: usize,
     /// The initial states the CONSTRAINT prunes that fail a check TLC makes on them: which
-    /// check, and the state's values in layout order, for the counterexample trace
+    /// check, and the state's values in layout order, for the counterexample trace. A state
+    /// failing several invariants has one entry for each, its first failure first
     pub init_pruned: Vec<(InitFail, Vec<CV>)>,
     pub slots: Vec<Slot>,
     pub invariants: Invariants,
@@ -3276,7 +3277,9 @@ fn compile_staged(
         }
         // an initial state the CONSTRAINT prunes need not fit bounds the CONSTRAINT set, but
         // TLC still checks the invariants and the PROPERTIES' initial-state conjuncts on it, so
-        // the first that fails is recorded for the run to report
+        // what fails is recorded for the run to report: every false invariant up to the first
+        // that raises, as TLC's -continue reports each on an initial state, else the first
+        // PROPERTY conjunct that fails
         if !ok {
             // whether the check fails on the state: Some(true) where evaluating it raises
             // TLC's error, which a value that is no Boolean is too
@@ -3305,24 +3308,27 @@ fn compile_staged(
                     ),
                 }
             };
-            let mut fail = None;
+            // the state's first failure comes first, so a run that stops reports it alone
+            let mut failed = Vec::new();
             for (i, (n, p, env)) in inv_list.iter().enumerate() {
                 if let Some(error) = fails(&format!("invariant {n}"), env, p)? {
-                    fail = Some(InitFail::Invariant { at: i, error });
-                    break;
-                }
-            }
-            if fail.is_none() {
-                for (k, (n, a)) in live.inits.iter().enumerate() {
-                    let at = &live.state[*a];
-                    if let Some(error) = fails(&format!("PROPERTY {n}"), &at.env, at.ast)? {
-                        fail = Some(InitFail::Property { at: k, error });
+                    failed.push(InitFail::Invariant { at: i, error });
+                    if error {
                         break;
                     }
                 }
             }
-            if let Some(f) = fail {
-                let vals = lay
+            if failed.is_empty() {
+                for (k, (n, a)) in live.inits.iter().enumerate() {
+                    let at = &live.state[*a];
+                    if let Some(error) = fails(&format!("PROPERTY {n}"), &at.env, at.ast)? {
+                        failed.push(InitFail::Property { at: k, error });
+                        break;
+                    }
+                }
+            }
+            if !failed.is_empty() {
+                let vals: Vec<CV> = lay
                     .vars
                     .iter()
                     .map(|(n, _)| match b.assigns.get(n) {
@@ -3330,7 +3336,7 @@ fn compile_staged(
                         _ => unreachable!("checked constant above"),
                     })
                     .collect();
-                init_pruned.push((f, vals));
+                init_pruned.extend(failed.into_iter().map(|f| (f, vals.clone())));
             }
             continue;
         }
