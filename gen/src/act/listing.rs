@@ -12,16 +12,27 @@
 //! unreachable arms of constant conditions.
 
 use super::{Cont, Cx, Env, Gen, V};
-use crate::cv::{CV, EVAL_ERROR, R, Sym};
+use crate::cv::{CV, EVAL_ERROR, R, Sym, UNDECIDED_ORDER};
 use crate::stage::{
-    AssignedHeld, AssignedSet, Bind, Kind, SetX, bind, is_const, lookup, op_scope_id,
+    AssignedHeld, AssignedSet, Bind, Kind, SetX, bind, is_const, lookup, op_scope_id, sort_stops,
 };
+use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::rc::Rc;
 use warpspec_syntax::lower::{Ast, Bound};
 
 /// The nesting depth `Gen::set_shape` looks through before returning `SetShape::Opaque`
 const MAX_FORM_DEPTH: u32 = 64;
+
+/// Maximum total elements across a constant `UNION` expanded to prove strict TLC ordering
+const MAX_UNION_ORDER_ELEMS: u128 = 16_384;
+
+/// Static TLC representation of one element of `UNION inner` when it enumerates once in TLC order
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum UnionElem {
+    SetEnum,
+    NonSetEnum,
+}
 
 /// How TLC holds and enumerates a set expression, statically inferred before staging.
 /// Uncertainty is explicit (`Normalized` / `Opaque`), never collapsed to a flat form
@@ -1528,6 +1539,15 @@ impl<'a> Gen<'a> {
                     Opaque
                 }
             }
+            Ast::Prefix("UNION", inner) => {
+                if self.union_is_built_set_enum(ctx, env, fenv, inner, d) {
+                    BuiltFlat
+                } else if let Some(sh) = self.union_lazy_flat_shape(ctx, env, fenv, inner, d) {
+                    sh
+                } else {
+                    Opaque
+                }
+            }
             Ast::Prefix("DOMAIN", f) => match f.as_ref() {
                 Ast::Record(_) | Ast::Tuple(_) => BuiltFlat,
                 Ast::FuncCons(bs, _)
@@ -1854,5 +1874,445 @@ impl<'a> Gen<'a> {
             return None;
         }
         self.user_call(env, n, args).ok().flatten()
+    }
+
+    /// Binds `SetMap` bound variables in `fenv` so inner names shadow outer parameters
+    fn bind_set_map_fenv(fenv: &FormEnv, bounds: &'a [Bound]) -> FormEnv {
+        let mut out = fenv.clone();
+        for b in bounds {
+            let elem =
+                if !b.tuple && b.names.len() == 1 && matches!(b.set, Ast::Prefix("SUBSET", _)) {
+                    ArgVal::Shape(SetShape::BuiltFlat)
+                } else {
+                    ArgVal::Shape(SetShape::Opaque)
+                };
+            for name in &b.names {
+                out = fbind(&out, name, elem);
+            }
+        }
+        out
+    }
+
+    /// Whether `s` is guaranteed to evaluate in TLC to a `SetEnumValue` (never `IntervalValue`
+    /// or a lazy set) with no lazy filters (`UnionValue.union` only combines `SetEnumValue`s)
+    fn is_built_set_enum(
+        &self,
+        ctx: &mut FormCtx<'_>,
+        env: &Env<'a>,
+        fenv: &FormEnv,
+        s: &'a Ast,
+        depth: u32,
+    ) -> bool {
+        if depth > MAX_FORM_DEPTH {
+            ctx.tainted = true;
+            return false;
+        }
+        let d = depth + 1;
+        match s {
+            Ast::SetEnum(_) => true,
+            Ast::SetMap(_, bounds) => bounds
+                .iter()
+                .all(|b| self.shape_at(ctx, env, fenv, &b.set, d).is_clean_flat()),
+            Ast::SetFilter(b, _) => self.shape_at(ctx, env, fenv, &b.set, d) == SetShape::BuiltFlat,
+            Ast::Bin("\\", a, b) => {
+                self.shape_at(ctx, env, fenv, a, d) == SetShape::BuiltFlat
+                    && self.shape_at(ctx, env, fenv, b, d).is_clean_flat()
+            }
+            Ast::Bin("\\cap", a, b) => {
+                let sa = self.shape_at(ctx, env, fenv, a, d);
+                let sb = self.shape_at(ctx, env, fenv, b, d);
+                (sa == SetShape::BuiltFlat && sb.is_clean_flat())
+                    || (sb == SetShape::BuiltFlat && sa.is_clean_flat())
+            }
+            Ast::Prefix("UNION", inner) => self.union_is_built_set_enum(ctx, env, fenv, inner, d),
+            Ast::Let(defs, body) => {
+                let env2 = self.bind_let(env, defs);
+                self.is_built_set_enum(ctx, &env2, fenv, body, d)
+            }
+            Ast::If(c, a, b) => match self.const_bool(env, fenv, c) {
+                Some(true) => self.is_built_set_enum(ctx, env, fenv, a, d),
+                Some(false) => self.is_built_set_enum(ctx, env, fenv, b, d),
+                None => {
+                    self.is_built_set_enum(ctx, env, fenv, a, d)
+                        && self.is_built_set_enum(ctx, env, fenv, b, d)
+                }
+            },
+            Ast::Case(arms, other) => {
+                for (c, x) in arms {
+                    match self.const_bool(env, fenv, c) {
+                        Some(false) => continue,
+                        Some(true) => return self.is_built_set_enum(ctx, env, fenv, x, d),
+                        None => {
+                            if !self.is_built_set_enum(ctx, env, fenv, x, d) {
+                                return false;
+                            }
+                        }
+                    }
+                }
+                other
+                    .as_ref()
+                    .is_some_and(|o| self.is_built_set_enum(ctx, env, fenv, o, d))
+            }
+            Ast::App(f, _) => {
+                if let Ast::FuncCons(bs, body) = f.as_ref() {
+                    let fenv2 = Self::bind_set_map_fenv(fenv, bs);
+                    self.is_built_set_enum(ctx, env, &fenv2, body, d)
+                } else {
+                    false
+                }
+            }
+            Ast::Field(r, field) => {
+                if let Ast::Record(fs) = r.as_ref()
+                    && let Some((_, x)) = fs.iter().find(|(k, _)| k == field)
+                {
+                    self.is_built_set_enum(ctx, env, fenv, x, d)
+                } else {
+                    false
+                }
+            }
+            Ast::Ident(n) => {
+                if flookup(fenv, n).is_some() {
+                    return false;
+                }
+                match lookup(env, n) {
+                    Some(Bind::Lazy(a, e2)) => self.is_built_set_enum(ctx, e2, &None, a, d),
+                    Some(_) => false,
+                    None if n == "BOOLEAN" => true,
+                    None if matches!(self.consts.get(n), Some(CV::Set(_))) => true,
+                    None => self
+                        .spec_def(n)
+                        .is_some_and(|def| self.is_built_set_enum(ctx, &None, &None, &def.body, d)),
+                }
+            }
+            _ => false,
+        }
+    }
+
+    /// Whether `UNION inner` is guaranteed to reduce eagerly in `UnionValue.union` to a
+    /// `SetEnumValue`: `inner` is a `SetEnumValue` whose every element is a `SetEnumValue`
+    fn union_is_built_set_enum(
+        &self,
+        ctx: &mut FormCtx<'_>,
+        env: &Env<'a>,
+        fenv: &FormEnv,
+        inner: &'a Ast,
+        depth: u32,
+    ) -> bool {
+        if depth > MAX_FORM_DEPTH {
+            ctx.tainted = true;
+            return false;
+        }
+        let d = depth + 1;
+        match inner {
+            Ast::SetEnum(xs) => xs
+                .iter()
+                .all(|x| self.is_built_set_enum(ctx, env, fenv, x, d)),
+            Ast::SetMap(body, bounds) => {
+                if !bounds
+                    .iter()
+                    .all(|b| self.shape_at(ctx, env, fenv, &b.set, d).is_clean_flat())
+                {
+                    return false;
+                }
+                let fenv2 = Self::bind_set_map_fenv(fenv, bounds);
+                self.is_built_set_enum(ctx, env, &fenv2, body, d)
+            }
+            Ast::Let(defs, body) => {
+                let env2 = self.bind_let(env, defs);
+                self.union_is_built_set_enum(ctx, &env2, fenv, body, d)
+            }
+            Ast::If(c, a, b) => match self.const_bool(env, fenv, c) {
+                Some(true) => self.union_is_built_set_enum(ctx, env, fenv, a, d),
+                Some(false) => self.union_is_built_set_enum(ctx, env, fenv, b, d),
+                None => {
+                    self.union_is_built_set_enum(ctx, env, fenv, a, d)
+                        && self.union_is_built_set_enum(ctx, env, fenv, b, d)
+                }
+            },
+            Ast::Ident(n) => {
+                if flookup(fenv, n).is_some() {
+                    return false;
+                }
+                match lookup(env, n) {
+                    Some(Bind::Lazy(a, e2)) => self.union_is_built_set_enum(ctx, e2, &None, a, d),
+                    Some(_) => false,
+                    None => self.spec_def(n).is_some_and(|def| {
+                        self.union_is_built_set_enum(ctx, &None, &None, &def.body, d)
+                    }),
+                }
+            }
+            _ => false,
+        }
+    }
+
+    /// Whether `s` is a clean flat set whose TLC enumerator yields each member once in TLC
+    /// value order (excluding e.g. `SUBSET`, which enumerates by bitmask rather than set order)
+    fn is_tlc_ordered_flat(
+        &self,
+        ctx: &mut FormCtx<'_>,
+        env: &Env<'a>,
+        fenv: &FormEnv,
+        s: &'a Ast,
+        depth: u32,
+    ) -> bool {
+        if depth > MAX_FORM_DEPTH {
+            ctx.tainted = true;
+            return false;
+        }
+        let d = depth + 1;
+        match s {
+            Ast::FuncSet(dom, cod) => {
+                self.shape_at(ctx, env, fenv, dom, d).is_clean_flat()
+                    && self.is_tlc_ordered_flat(ctx, env, fenv, cod, d)
+            }
+            Ast::Product(ps) => ps
+                .iter()
+                .all(|p| self.is_tlc_ordered_flat(ctx, env, fenv, p, d)),
+            Ast::Let(defs, body) => {
+                let env2 = self.bind_let(env, defs);
+                self.is_tlc_ordered_flat(ctx, &env2, fenv, body, d)
+            }
+            Ast::If(c, a, b) => match self.const_bool(env, fenv, c) {
+                Some(true) => self.is_tlc_ordered_flat(ctx, env, fenv, a, d),
+                Some(false) => self.is_tlc_ordered_flat(ctx, env, fenv, b, d),
+                None => {
+                    self.is_tlc_ordered_flat(ctx, env, fenv, a, d)
+                        && self.is_tlc_ordered_flat(ctx, env, fenv, b, d)
+                }
+            },
+            Ast::Ident(n) => {
+                if let Some(av) = flookup(fenv, n) {
+                    return matches!(av, ArgVal::Shape(SetShape::BuiltFlat));
+                }
+                match lookup(env, n) {
+                    Some(Bind::Lazy(a, e2)) => self.is_tlc_ordered_flat(ctx, e2, &None, a, d),
+                    _ => self.shape_at(ctx, env, fenv, s, depth) == SetShape::BuiltFlat,
+                }
+            }
+            _ => self.shape_at(ctx, env, fenv, s, depth) == SetShape::BuiltFlat,
+        }
+    }
+
+    /// Classifies one component of `UNION inner` when it enumerates once in TLC value order
+    fn elem_union_ordered(
+        &self,
+        ctx: &mut FormCtx<'_>,
+        env: &Env<'a>,
+        fenv: &FormEnv,
+        s: &'a Ast,
+        depth: u32,
+    ) -> Option<UnionElem> {
+        if depth > MAX_FORM_DEPTH {
+            ctx.tainted = true;
+            return None;
+        }
+        let d = depth + 1;
+        if self.is_built_set_enum(ctx, env, fenv, s, depth) {
+            return Some(UnionElem::SetEnum);
+        }
+        match s {
+            Ast::Bin("..", ..) => Some(UnionElem::NonSetEnum),
+            Ast::FuncSet(dom, cod)
+                if self.shape_at(ctx, env, fenv, dom, d).is_clean_flat()
+                    && self.is_tlc_ordered_flat(ctx, env, fenv, cod, d) =>
+            {
+                Some(UnionElem::NonSetEnum)
+            }
+            Ast::Product(ps)
+                if ps
+                    .iter()
+                    .all(|p| self.is_tlc_ordered_flat(ctx, env, fenv, p, d)) =>
+            {
+                Some(UnionElem::NonSetEnum)
+            }
+            Ast::Let(defs, body) => {
+                let env2 = self.bind_let(env, defs);
+                self.elem_union_ordered(ctx, &env2, fenv, body, d)
+            }
+            Ast::If(c, a, b) => match self.const_bool(env, fenv, c) {
+                Some(true) => self.elem_union_ordered(ctx, env, fenv, a, d),
+                Some(false) => self.elem_union_ordered(ctx, env, fenv, b, d),
+                None => {
+                    let ea = self.elem_union_ordered(ctx, env, fenv, a, d)?;
+                    let eb = self.elem_union_ordered(ctx, env, fenv, b, d)?;
+                    (ea == eb).then_some(ea)
+                }
+            },
+            Ast::Ident(n) => {
+                if flookup(fenv, n).is_some() {
+                    return None;
+                }
+                match lookup(env, n) {
+                    Some(Bind::Lazy(a, e2)) => self.elem_union_ordered(ctx, e2, &None, a, d),
+                    Some(_) => None,
+                    None => self
+                        .spec_def(n)
+                        .and_then(|def| self.elem_union_ordered(ctx, &None, &None, &def.body, d)),
+                }
+            }
+            _ => None,
+        }
+    }
+
+    /// Whether `inner` is a `SetEnumValue` whose components all enumerate once in TLC value order
+    /// and at least one component is non-`SetEnumValue` (so a non-empty `UNION inner` stays a
+    /// `UnionValue` in TLC)
+    fn union_inner_ordered(
+        &self,
+        ctx: &mut FormCtx<'_>,
+        env: &Env<'a>,
+        fenv: &FormEnv,
+        inner: &'a Ast,
+        depth: u32,
+    ) -> bool {
+        if depth > MAX_FORM_DEPTH {
+            ctx.tainted = true;
+            return false;
+        }
+        let d = depth + 1;
+        match inner {
+            Ast::SetEnum(xs) => {
+                let mut any_non_se = false;
+                for x in xs {
+                    match self.elem_union_ordered(ctx, env, fenv, x, d) {
+                        Some(UnionElem::NonSetEnum) => any_non_se = true,
+                        Some(UnionElem::SetEnum) => {}
+                        None => return false,
+                    }
+                }
+                any_non_se
+            }
+            Ast::SetMap(body, bounds) => {
+                if !bounds
+                    .iter()
+                    .all(|b| self.shape_at(ctx, env, fenv, &b.set, d).is_clean_flat())
+                {
+                    return false;
+                }
+                let fenv2 = Self::bind_set_map_fenv(fenv, bounds);
+                self.elem_union_ordered(ctx, env, &fenv2, body, d) == Some(UnionElem::NonSetEnum)
+            }
+            Ast::Let(defs, body) => {
+                let env2 = self.bind_let(env, defs);
+                self.union_inner_ordered(ctx, &env2, fenv, body, d)
+            }
+            Ast::If(c, a, b) => match self.const_bool(env, fenv, c) {
+                Some(true) => self.union_inner_ordered(ctx, env, fenv, a, d),
+                Some(false) => self.union_inner_ordered(ctx, env, fenv, b, d),
+                None => {
+                    self.union_inner_ordered(ctx, env, fenv, a, d)
+                        && self.union_inner_ordered(ctx, env, fenv, b, d)
+                }
+            },
+            Ast::Ident(n) => {
+                if flookup(fenv, n).is_some() {
+                    return false;
+                }
+                match lookup(env, n) {
+                    Some(Bind::Lazy(a, e2)) => self.union_inner_ordered(ctx, e2, &None, a, d),
+                    Some(_) => false,
+                    None => self.spec_def(n).is_some_and(|def| {
+                        self.union_inner_ordered(ctx, &None, &None, &def.body, d)
+                    }),
+                }
+            }
+            _ => false,
+        }
+    }
+
+    /// Proves whether a constant `UNION inner` either builds an empty `SetEnumValue` (`BuiltFlat`)
+    /// or is a `UnionValue` whose components are strictly separated in TLC's order (`LazyFlat`),
+    /// so `UnionValue.elements()` yields the exact same members in the exact same order once each
+    /// both before and after `UnionValue.convertAndCache()`
+    fn union_lazy_flat_shape(
+        &self,
+        ctx: &mut FormCtx<'_>,
+        env: &Env<'a>,
+        fenv: &FormEnv,
+        inner: &'a Ast,
+        depth: u32,
+    ) -> Option<SetShape> {
+        if fenv.is_some() || !self.union_inner_ordered(ctx, env, fenv, inner, depth) {
+            return None;
+        }
+        let saved_undecided = UNDECIDED_ORDER.with(|u| u.borrow().clone());
+        let mut probe = ctx.br.clone();
+        let mark = (probe.checks.len(), probe.err_at.len());
+        let (ev_res, used_rt) = self.rt.probe(|| self.ev(&mut probe, env, inner));
+        let probe_undecided = UNDECIDED_ORDER.with(|u| {
+            let now = u.borrow().clone();
+            if saved_undecided.is_none() && now.is_some() {
+                *u.borrow_mut() = None;
+                true
+            } else {
+                false
+            }
+        });
+        if used_rt
+            || probe_undecided
+            || probe.checks.len() != mark.0
+            || probe.err_at.len() != mark.1
+        {
+            return None;
+        }
+        let Ok(V::C(c)) = ev_res else {
+            return None;
+        };
+        let Ok(parts) = c.elems() else {
+            return None;
+        };
+        if parts.is_empty() {
+            // UnionValue.union({}) returns SetEnumValue({}), which is Reducible
+            return Some(SetShape::BuiltFlat);
+        }
+        let mut total: u128 = 0;
+        for p in &parts {
+            let n = p.count()?;
+            total = total.saturating_add(n);
+            if total > MAX_UNION_ORDER_ELEMS {
+                return None;
+            }
+        }
+        let mut groups: Vec<Vec<CV>> = Vec::with_capacity(parts.len());
+        let mut all_elems: Vec<CV> = Vec::with_capacity(total as usize);
+        for p in &parts {
+            let es = p.elems().ok()?;
+            if es.is_empty() {
+                continue;
+            }
+            let sorted = self.order.sort(&es)?;
+            all_elems.extend(sorted.iter().cloned());
+            groups.push(sorted);
+        }
+        if sort_stops(&all_elems, &self.order) {
+            return None;
+        }
+        // ensure every element pair has a known TLC order before sorting component sets
+        self.order.sort(&all_elems)?;
+        // SetEnumValue.normalize() orders `inner`'s elements by (size, elements) and deduplicates
+        let mut cmp_ok = true;
+        groups.sort_by(|a, b| {
+            a.len().cmp(&b.len()).then_with(|| {
+                self.order.cmp_list(a, b).unwrap_or_else(|| {
+                    cmp_ok = false;
+                    Ordering::Equal
+                })
+            })
+        });
+        if !cmp_ok {
+            return None;
+        }
+        groups.dedup();
+        // strict separation in TLC order implies both zero repeats and identical enumeration order
+        // before and after UnionValue.convertAndCache()
+        for w in groups.windows(2) {
+            let (Some(last), Some(first)) = (w[0].last(), w[1].first()) else {
+                continue;
+            };
+            if self.order.cmp(last, first) != Some(Ordering::Less) {
+                return None;
+            }
+        }
+        Some(SetShape::LazyFlat)
     }
 }

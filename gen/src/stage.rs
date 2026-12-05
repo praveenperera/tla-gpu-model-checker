@@ -1970,7 +1970,7 @@ impl TlcOrder {
     /// TLC's order on values of one kind (`compareTo`), extended to a total order by
     /// ordering values TLC cannot compare by their kinds; None where it reaches a string or
     /// model value whose interning is not known
-    fn cmp(&self, x: &CV, y: &CV) -> Option<Ordering> {
+    pub(crate) fn cmp(&self, x: &CV, y: &CV) -> Option<Ordering> {
         let rank = |s: &String| self.rank(s);
         Some(match (x, y) {
             (CV::Int(a), CV::Int(b)) => a.cmp(b),
@@ -2014,7 +2014,7 @@ impl TlcOrder {
     }
 
     /// Two lists compared element by element
-    fn cmp_list(&self, a: &[CV], b: &[CV]) -> Option<Ordering> {
+    pub(crate) fn cmp_list(&self, a: &[CV], b: &[CV]) -> Option<Ordering> {
         for (x, y) in a.iter().zip(b) {
             match self.cmp(x, y)? {
                 Ordering::Equal => {}

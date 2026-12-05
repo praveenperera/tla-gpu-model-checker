@@ -719,3 +719,74 @@ fn repeated_operator_calls_do_not_blow_up_set_form_analysis() {
         }
     }
 }
+
+/// `UNION` follows `UnionValue.union`: a `SetEnumValue` of `SetEnumValue`s (or empty `{}`)
+/// reduces to a `SetEnumValue`, a strictly TLC-ordered `UnionValue` stays non-Reducible so
+/// `\cup` with a built set still keeps repeats, and overlapping or interleaving `UnionValue`s
+/// refuse instead of disagreeing before/after `convertAndCache()`
+#[test]
+fn union_reducible_strict_order_and_refusals_follow_tlc() {
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let cfg_text = "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n";
+
+    let accepted = [
+        // TLC 2026.11.28: 3 distinct, 10 generated, depth 2 (SetEnumValue of SetEnumValues is Reducible)
+        (
+            "UnionSetEnumCupBuilt",
+            "---- MODULE UnionSetEnumCupBuilt ----\nEXTENDS Integers\nVARIABLE x\nZ == UNION {{0, 1}, {1, 2}}\nInit == x = 0\nNext == x' \\in Z \\cup {1}\n====\n",
+            (3, 10, 2),
+        ),
+        // TLC 2026.11.28: 3 distinct, 13 generated, depth 2 (strictly-ordered FuncSet UnionValue stays lazy)
+        (
+            "UnionFuncSetCupBuilt",
+            "---- MODULE UnionFuncSetCupBuilt ----\nEXTENDS Integers\nVARIABLE x\nZ == UNION {[0..(n - 1) -> 0..1] : n \\in 0..1}\nInit == x = <<>>\nNext == x' \\in Z \\cup {<<>>}\n====\n",
+            (3, 13, 2),
+        ),
+        // TLC 2026.11.28: 1 distinct, 2 generated, depth 1 (UnionValue.union({}) is Reducible SetEnumValue)
+        (
+            "UnionEmptyMapCupBuilt",
+            "---- MODULE UnionEmptyMapCupBuilt ----\nEXTENDS Integers\nVARIABLE x\nU == UNION {[0..n -> 0..1] : n \\in {}}\nInit == x = 0\nNext == x' \\in U \\cup {0}\n====\n",
+            (1, 2, 1),
+        ),
+    ];
+
+    for (name, body, want) in accepted {
+        let (tla, cfg) = write_spec(dir.path(), name, body, cfg_text);
+        for backend in BACKENDS {
+            for (i, mode) in modes(dir.path(), name).iter().enumerate() {
+                let (code, v) = check(&tla, &cfg, backend, mode);
+                assert_eq!(code, Some(0), "{name} mode {i} {backend}: {v}");
+                assert_eq!(counts(&v), want, "{name} mode {i} {backend}: {v}");
+            }
+        }
+    }
+
+    let refused = [
+        // overlapping IntervalValues keep repeats until convertAndCache()
+        (
+            "UnionOverlapIntervals",
+            "---- MODULE UnionOverlapIntervals ----\nEXTENDS Integers\nVARIABLE x\nU == UNION {0..2, 1..3}\nInit == x = 0\nNext == x' \\in U\n====\n",
+        ),
+        // disjoint but interleaving products flip enumeration order after convertAndCache()
+        (
+            "UnionInterleaveOrder",
+            "---- MODULE UnionInterleaveOrder ----\nEXTENDS Integers\nVARIABLE x\nU == UNION {{1, 3} \\X {0}, {2} \\X {0}}\nInit == x = <<0, 0>>\nNext == x' \\in U\n====\n",
+        ),
+    ];
+
+    for (name, body) in refused {
+        let (tla, cfg) = write_spec(dir.path(), name, body, cfg_text);
+        for backend in BACKENDS {
+            let (code, v) = check(&tla, &cfg, backend, &[]);
+            assert_eq!(code, Some(1), "{name} {backend} should refuse: {v}");
+            assert_eq!(
+                v["result"], "stopped",
+                "{name} {backend} result should be stopped: {v}"
+            );
+            assert_eq!(
+                v["error"]["kind"], "generation",
+                "{name} {backend} error kind should be generation: {v}"
+            );
+        }
+    }
+}
