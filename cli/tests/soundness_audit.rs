@@ -35,14 +35,22 @@ mod startup_checks;
 #[path = "soundness_audit/liveness_atoms.rs"]
 mod liveness_atoms;
 
-#[path = "soundness_audit/same_level.rs"]
-mod same_level;
-
 #[path = "soundness_audit/init_effects.rs"]
 mod init_effects;
+#[path = "soundness_audit/same_level.rs"]
+mod same_level;
 
 #[path = "soundness_audit/stop_counts.rs"]
 mod stop_counts;
 
 #[path = "soundness_audit/property_setup.rs"]
 mod property_setup;
+
+#[path = "soundness_audit/view_liveness.rs"]
+mod view_liveness;
+
+#[path = "soundness_audit/successor_order.rs"]
+mod successor_order;
+
+#[path = "soundness_audit/primed_split.rs"]
+mod primed_split;

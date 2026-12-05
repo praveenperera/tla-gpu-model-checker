@@ -1,4 +1,4 @@
-/* The warpspec model ABI, version 11, for C99 (host/src/model_abi.rs is the reference)
+/* The warpspec model ABI, version 12, for C99 (host/src/model_abi.rs is the reference)
  *
  * A model library exports `warpspec_model_vtable`, returning a table that stays valid while
  * the library is loaded. A state is `words` 64-bit words. Every callback may run on many
@@ -20,9 +20,11 @@
  * which tell a false Assert and an evaluation error from an encoding overflow, and
  * init_error. Version 9 appends successors_batch, which hands over a state's successors in one
  * call. Version 10 appends overflow_site, which names what an overflowing action's failed
- * check was. Version 11 appends live_solutions, which gives TLC's liveness solutions in
- * evaluation order (checkAction, checkState, and ordered tableau node predicates); a runner
- * reads all eleven
+ * check was. Version 11 appends tableau_atoms to the liveness tables and live_tableau to the
+ * table, which a model with a VIEW gives; a runner checks no temporal property under a VIEW
+ * for an older model. Version 12 appends live_solutions, which gives TLC's liveness solutions
+ * in evaluation order (checkAction, checkState, and ordered tableau node predicates); a runner
+ * reads all twelve
  */
 #ifndef WARPSPEC_MODEL_ABI_H
 #define WARPSPEC_MODEL_ABI_H
@@ -31,7 +33,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#define WS_ABI_VERSION 11u
+#define WS_ABI_VERSION 12u
 
 /* successors events, in the order Next generates the successors */
 #define WS_SUCC_KEPT 0u        /* generated, kept by the CONSTRAINT; `state` points at it */
@@ -111,6 +113,10 @@ typedef struct {
     size_t n_action;
     const ws_liveness_check *checks;
     size_t n_checks;
+    /* version 11: the state atoms the checks' tableaux read, which TLC tests on each successor
+     * as Next generates it rather than on the state its VIEW stands for */
+    const uint32_t *tableau_atoms;
+    size_t n_tableau_atoms;
 } ws_liveness_tables;
 
 typedef struct {
@@ -259,7 +265,12 @@ typedef struct {
        short, UINT64_MAX - 2 for a branch count past MULT_MAX, else an entry of the
        generator's site table, from 1), or 0 when the model cannot name one */
     uint64_t (*overflow_site)(void *ctx, const uint64_t *state);
-    /* version 11, with liveness: TLC's liveness solutions, in evaluation order, giving each
+    /* version 11, required with a has_view model's liveness tables that list tableau_atoms:
+       sets bit k of out for each of those state atoms that holds in state, evaluating no
+       other atom, and returns as live_state. TLC tests only its tableaux on a successor whose
+       view another state stands for, so an atom it never evaluates there raises no error */
+    uint32_t (*live_tableau)(void *ctx, const uint64_t *state, uint64_t *out);
+    /* version 12, with liveness: TLC's liveness solutions, in evaluation order, giving each
        solution's checkAction (atom << 1 | step), checkState (state atoms), and ordered tableau
        node predicates (first init_nodes initial, each literal atom << 1 | positive). NULL reads
        as every non-initial state atom found on admission */
