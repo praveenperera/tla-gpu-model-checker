@@ -367,6 +367,141 @@ impl<P: Spec> GenSink<P::St> for EdgeSink<'_, P> {
     }
 }
 
+/// The first failure of a level, as a one-worker search meets it
+enum Stop<St> {
+    /// A step fails a `[][A]_v` conjunct, from this source id
+    Action(ActionFail, u32, StepTo<St>),
+    /// A new state fails an invariant, a successor leaves the encoding, a pruned successor
+    /// fails a check or a state deadlocks: the level's safety failure, which names the lowest
+    /// failing invariant code as the safety search does
+    Safety,
+}
+
+/// A level replayed in order up to its first failure, with the counts up to and including it
+struct Replayed<St> {
+    stop: Option<Stop<St>>,
+    gen_all: u64,
+    gen_in: u64,
+    /// New states met, the one that fails included, as TLC adds a state before it checks it
+    distinct: u64,
+}
+
+/// The sink of a level's replay, which notes its first failure and counts up to it
+struct ReplaySink<'a, P: Spec> {
+    nodes: Nodes,
+    cur: P::St,
+    cur_id: u32,
+    /// The level's new states, and those met so far
+    new: &'a FpSet,
+    met: FpSet,
+    bits: Vec<u64>,
+    out: Replayed<P::St>,
+}
+
+impl<P: Spec> ReplaySink<'_, P> {
+    fn stop(&mut self, s: Stop<P::St>) {
+        if self.out.stop.is_none() {
+            self.out.stop = Some(s);
+        }
+    }
+}
+
+impl<P: Spec> GenSink<P::St> for ReplaySink<'_, P> {
+    fn generated(&mut self) {
+        if self.out.stop.is_none() {
+            self.out.gen_all += 1;
+        }
+    }
+
+    fn emit(&mut self, t: &P::St) {
+        if self.out.stop.is_some() {
+            return;
+        }
+        self.out.gen_in += 1;
+        // TLC checks a new successor's invariants as it adds it, before the `[][A]_v`
+        // conjuncts on the step to it (Worker.addElement)
+        let fp = self.nodes.fp::<P>(t);
+        if self.new.contains(&fp) && self.met.insert(fp) {
+            self.out.distinct += 1;
+            if P::invariants_hold(t) != 0 {
+                return self.stop(Stop::Safety);
+            }
+        }
+        self.bits.fill(0);
+        let e = P::live_step(&self.cur, t, true, &mut self.bits);
+        let bits = &self.bits;
+        let fail = P::meta().live.action.iter().enumerate().find_map(|(k, &(_, a))| {
+            if e == a + 1 {
+                Some(ActionFail::Error(k))
+            } else if bits[a as usize / 64] >> (a % 64) & 1 == 0 {
+                Some(ActionFail::Violated(k))
+            } else {
+                None
+            }
+        });
+        if let Some(f) = fail {
+            self.stop(Stop::Action(f, self.cur_id, StepTo::Kept(*t)));
+        }
+    }
+
+    fn overflow(&mut self) {
+        self.stop(Stop::Safety);
+    }
+
+    fn pruned(&mut self, code: u32) {
+        match PrunedFail::parse::<P>(code) {
+            PrunedFail::Property { k, error } => {
+                let fail = if error.is_some() { ActionFail::Error(k) } else { ActionFail::Violated(k) };
+                self.stop(Stop::Action(fail, self.cur_id, StepTo::Pruned { code, error }));
+            }
+            PrunedFail::Invariant(_) | PrunedFail::Truncated => self.stop(Stop::Safety),
+        }
+    }
+}
+
+/// Replays the expansions of states `lo..hi`, the level the graph's states from `hi` on were
+/// found from, in id order on one thread, up to the first failure TLC meets. The model has no
+/// TLC runtime operator, so the replay has no effect
+fn replay_level<P: Spec>(g: &Rec, nodes: Nodes, lo: usize, hi: usize, deadlock: bool) -> Result<Replayed<P::St>> {
+    const CHUNK: usize = 1 << 16;
+    let mut new = FpSet::default();
+    let mut a = hi;
+    while a < g.states() {
+        let b = (a + CHUNK).min(g.states());
+        let words = g.states.range(a * P::W, b * P::W)?;
+        new.extend(words.chunks_exact(P::W).map(|w| nodes.fp::<P>(&P::load(w))));
+        a = b;
+    }
+    let words = g.states.range(lo * P::W, (lo + 1) * P::W)?;
+    let mut sink = ReplaySink::<P> {
+        nodes,
+        cur: P::load(&words),
+        cur_id: lo as u32,
+        new: &new,
+        met: FpSet::default(),
+        bits: vec![0u64; P::meta().live.step_atoms.div_ceil(64).max(1)],
+        out: Replayed { stop: None, gen_all: 0, gen_in: 0, distinct: 0 },
+    };
+    let mut a = lo;
+    while a < hi && sink.out.stop.is_none() {
+        let b = (a + CHUNK).min(hi);
+        let words = g.states.range(a * P::W, b * P::W)?;
+        for (i, w) in words.chunks_exact(P::W).enumerate() {
+            let s = P::load(w);
+            sink.cur = s;
+            sink.cur_id = (a + i) as u32;
+            if P::successors(&s, false, &mut sink) == 0 && deadlock {
+                sink.stop(Stop::Safety);
+            }
+            if sink.out.stop.is_some() {
+                break;
+            }
+        }
+        a = b;
+    }
+    Ok(sink.out)
+}
+
 /// Runs `f` over `lo..hi` on `threads` workers, each with its own state from `init`, in
 /// chunks; returns the workers' states with each chunk's results in id order
 fn par_range<S: Send>(
@@ -908,6 +1043,8 @@ fn explore<P: Spec>(
             start_spilling(&mut g, &mut index, mem)?;
         }
 
+        // the counts before the level, to which a level that stops adds those up to the stop
+        let (gen_all0, gen_in0) = (tot.gen_all, tot.gen_in);
         let mut err = 0;
         let mut pruned = 0;
         let mut action = None;
@@ -1058,10 +1195,22 @@ fn explore<P: Spec>(
             a = b;
         }
 
-        if safety {
-            // TLC stops at the first failure it meets, so a successor's error or failed
-            // invariant after a step that failed a [][A]_v conjunct is never reached. The new
-            // states' invariants, checked once the level is merged, still come first
+        tot.distinct = g.states() as u64;
+        if safety && !ordered && (err | ierr != 0 || action.is_some()) {
+            // TLC stops at the first failure it meets, in the order one worker generates the
+            // level, and counts the states up to it. This search checked the new states'
+            // invariants once the level was merged, so it finds that failure again in order
+            let r = replay_level::<P>(&g, nodes, lo, hi, deadlock)?;
+            tot.gen_all = gen_all0 + r.gen_all;
+            tot.gen_in = gen_in0 + r.gen_in;
+            tot.distinct = (hi as u64) + r.distinct;
+            match r.stop {
+                Some(Stop::Safety) => check::<P>(err | ierr, first_failure(iinv, pruned))?,
+                Some(Stop::Action(f, from, to)) => action = Some((f, from, to)),
+                None => bail!("checker error: the level at depth {} failed where its replay in order did not", tot.depth),
+            }
+        } else if safety {
+            // an ordered search stopped at its first failure, with the counts up to it
             let (err, pruned) = match (action_at, err_at) {
                 (Some(a), e) if e.is_none_or(|e| a < e) => (0, 0),
                 _ => (err, pruned),
@@ -1072,7 +1221,6 @@ fn explore<P: Spec>(
             // step; the invariants' verdicts and deadlock are the search by orbits'
             check::<P>(err & !ERR_DEADLOCK, 0)?;
         }
-        tot.distinct = g.states() as u64;
         // TLC checks a [][A]_v conjunct on each transition as it generates it, before it
         // evaluates any liveness predicate on the states reached
         match action.filter(|_| safety) {

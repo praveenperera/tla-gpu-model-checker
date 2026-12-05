@@ -304,37 +304,60 @@ fn deadlock_is_a_run_time_flag() {
 }
 
 /// Every other checked-in liveness model reaches the verdict and counts the CPU pass gives it
-/// (host/src/fair.rs `passes_agree_on_fixtures`), or, where steps of one level fail different
-/// `[][A]_v` conjuncts, hands the order TLC would meet them in to the CPU
+/// (host/src/fair.rs `passes_agree_on_fixtures`), or, where TLC's verdict or counts depend on
+/// the order a one-worker search meets the failures in, which the GPU keeps no order for,
+/// hands the model to the CPU with the counts of the level where it stopped
 #[test]
 fn the_other_live_models_reach_the_cpu_verdicts() {
-    let property = |kind: live::PropertyKind, p: &str| Verdict::PropertyViolated {
-        kind,
-        property: p.into(),
-    };
-    use live::PropertyKind::{Action, Initial};
+    let unordered = |why: &str| Verdict::Unordered(why.into());
     for (name, want, distinct, generated) in [
         ("live_counter", Verdict::Holds, 4, 5),
-        ("live_counter_action", property(Action, "OnlyInc"), 4, 5),
-        ("live_counter_init", property(Initial, "StartsHigh"), 1, 1),
+        // TLC counts the states only up to the first step that violates OnlyInc
+        (
+            "live_counter_action",
+            unordered(
+                "at depth 4 a step violates OnlyInc, and TLC counts the states only up to the first that does",
+            ),
+            4,
+            5,
+        ),
+        (
+            "live_counter_init",
+            Verdict::InitialViolated("StartsHigh".into()),
+            1,
+            1,
+        ),
         ("live_term", Verdict::Holds, 7, 10),
         ("live_review_enabled", Verdict::Holds, 2, 3),
-        ("live_review_mixed", property(Action, "NoStep"), 2, 3),
+        (
+            "live_review_mixed",
+            unordered(
+                "at depth 1 a step violates NoStep, and TLC counts the states only up to the first that does",
+            ),
+            2,
+            3,
+        ),
         (
             "live_action_order",
-            Verdict::Unordered(
-                "at depth 1 one step violates First and another violates Second".into(),
-            ),
+            unordered("at depth 1 one step violates First and another violates Second"),
             3,
             3,
         ),
         // a step violates Prop and another divides by zero, which TLC meets first
         (
             "live_pure_order",
-            Verdict::Unordered(
-                "at depth 1 one step violates Prop and another stops the search".into(),
-            ),
+            unordered("at depth 1 one step violates Prop and another stops the search"),
             2,
+            3,
+        ),
+        // x = 0 fails the PROPERTY's initial predicate NotZero before x = 1 fails the
+        // invariant NotOne, which the seed's lowest invariant code alone would name
+        (
+            "live_init_order",
+            unordered(
+                "among the initial states one fails an invariant, an atom or an initial predicate and another fails another",
+            ),
+            3,
             3,
         ),
     ] {

@@ -273,6 +273,14 @@ pub struct Cx {
     /// stops at the first branch that yields a successor, so a branch that fails even with no
     /// guard fails only where no earlier branch witnessed the action
     pub witness: bool,
+    /// Searching `ENABLED <<A>>_v` for a witness, whose subscript the step must change, as
+    /// TLC tests it after each of A's witnesses before it takes the next (Tool.java enabled,
+    /// CHANGED): a loop over the witnesses of A's last step compares it inside the loop
+    /// (`Gen::enabled_changed`)
+    pub changed: bool,
+    /// The branch's guard holds only where its step changes the subscript of the
+    /// `ENABLED <<A>>_v` being searched, which the loop over its witnesses compared
+    pub compared: bool,
     /// Which of TLC's procedures walks the branch's action, which decides how it takes the
     /// conjuncts left once every variable is assigned
     pub walk: Walk,
@@ -658,6 +666,9 @@ pub struct Gen<'a> {
     /// without their lifetime, so `Gen` stays covariant in it: an entry is pushed and popped
     /// around the enumeration that reads it (`act::Gen::with_rest`)
     pub rest: RefCell<Vec<Option<crate::act::RestErased>>>,
+    /// `UNCHANGED v` for the subscript of the `ENABLED <<A>>_v` being searched, with its
+    /// scope, held without its lifetime as `rest` is (`act::Gen::with_enabled_sub`)
+    pub enabled_sub: RefCell<Option<crate::act::SubErased>>,
     /// whether a module writes `\\cdot`, so `act::CDOT` is action composition
     pub cdot: bool,
     /// Boolean temps that test one bit of a runtime bitset word: temp -> (word code, bit),

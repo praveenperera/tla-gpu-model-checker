@@ -49,6 +49,9 @@ pub struct GenFlags {
     /// Walk Next's conjuncts as actions once every variable is assigned
     /// (`--no-assigned-shortcut`), as TLC does under -nowarning
     pub no_assigned_shortcut: bool,
+    /// Keep every initial state's failure (`--continue`), for a search that goes on past a
+    /// failed invariant, rather than only TLC's first
+    pub continue_search: bool,
 }
 
 /// What one generator run does with the effects of evaluating the constants: TLC's prints, the
@@ -384,6 +387,9 @@ fn run(
     if flags.no_assigned_shortcut {
         cmd.arg("--no-assigned-shortcut");
     }
+    if flags.continue_search {
+        cmd.arg("--continue");
+    }
     let record = match effects {
         EffectMode::Perform => None,
         EffectMode::Record(r) => {
@@ -718,8 +724,12 @@ pub fn input_key(
     part(&read(cfg)?);
     part(
         format!(
-            "{:?} {} {} {}",
-            flags.ints, flags.skip_liveness, flags.all_init, flags.no_assigned_shortcut
+            "{:?} {} {} {} {}",
+            flags.ints,
+            flags.skip_liveness,
+            flags.all_init,
+            flags.no_assigned_shortcut,
+            flags.continue_search
         )
         .as_bytes(),
     );

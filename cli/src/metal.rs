@@ -136,9 +136,6 @@ pub struct Ran {
     pub notes: Vec<String>,
     /// The liveness pass's counterexample, when a temporal property failed
     pub lasso: Option<warpspec_trace::Lasso>,
-    /// The states of the liveness pass's behavior through a step that violates a `[][A]_v`
-    /// property, when one did
-    pub behavior: Vec<Vec<u64>>,
 }
 
 impl Ran {
@@ -153,7 +150,6 @@ impl Ran {
             run_s: 0.0,
             notes: Vec::new(),
             lasso: None,
-            behavior: Vec::new(),
         }
     }
 }
@@ -508,25 +504,11 @@ fn live(
         live::Verdict::AtomError(name) => {
             ran.stderr = format!("Error: checker error: error evaluating liveness atom {name}");
         }
-        live::Verdict::ActionError(property) => {
-            // the GPU cannot tell a false Assert, which keeps the model on the CPU, from any
-            // other error
-            summary["status"] = json!("property_error");
-            summary["kind"] = json!("action");
-            summary["property"] = json!(property);
-            summary["raised"] = json!("error");
-            ran.stdout = summary.to_string();
-        }
-        live::Verdict::PropertyViolated {
-            kind,
-            property,
-            behavior,
-        } => {
+        live::Verdict::InitialViolated(property) => {
             summary["status"] = json!("property_violated");
-            summary["kind"] = json!(kind.as_str());
+            summary["kind"] = json!("initial");
             summary["property"] = json!(property);
             ran.stdout = summary.to_string();
-            ran.behavior = behavior;
         }
         live::Verdict::Temporal {
             property,
@@ -604,7 +586,6 @@ pub fn run_compact(
             run_s: 0.0,
             notes: Vec::new(),
             lasso: None,
-            behavior: Vec::new(),
         }));
     }
     if !(MIN_BUCKETS..=1 << 32).contains(&buckets) {
@@ -699,7 +680,6 @@ pub fn run_compact(
                     run_s: 0.0,
                     notes: Vec::new(),
                     lasso: None,
-                    behavior: Vec::new(),
                 }))
             };
         }
@@ -715,7 +695,6 @@ pub fn run_compact(
             run_s,
             notes: Vec::new(),
             lasso: None,
-            behavior: Vec::new(),
         }));
     }
 
@@ -748,7 +727,6 @@ pub fn run_compact(
         run_s,
         notes: Vec::new(),
         lasso: None,
-        behavior: Vec::new(),
     }))
 }
 
@@ -969,35 +947,6 @@ fn lasso_trace(
     })
 }
 
-/// The liveness pass's behavior through a step that violates the `[][A]_v` property
-/// `property`, decoded on the GPU with each step's action found by the trace kernels, or the
-/// note saying why there is none
-fn action_trace(
-    model: &Model,
-    layout: &TraceLayout,
-    property: &str,
-    behavior: &[Vec<u64>],
-) -> Result<Rendered, String> {
-    let cpu = "rerun with --cpu for the CPU runner's trace";
-    let layout = match layout {
-        TraceLayout::Ready(l) => l,
-        TraceLayout::Unavailable(why) => {
-            return Err(format!(
-                "no counterexample trace: the GPU cannot decode this model's states ({why}); {cpu}"
-            ));
-        }
-    };
-    let mut tracer = Tracer::new(model).map_err(|e| {
-        format!("no counterexample trace: the GPU trace kernels failed ({e:#}); {cpu}")
-    })?;
-    warpspec_trace::render_action(&mut tracer, layout, property, behavior).map_err(|e| match e {
-        warpspec_trace::lasso::Error::Expand(e) => {
-            format!("no counterexample trace: the GPU trace kernels failed ({e:#}); {cpu}")
-        }
-        e => format!("no counterexample trace: {e}, a bug in the Metal liveness pass; {cpu}"),
-    })
-}
-
 /// The cache key of the model directory, `models/<key>/`, that keeps the compiled Metal
 /// pipelines of the generated model whose source has SHA-256 `digest`; each archive in it is
 /// named by its program's MSL and the machine, so another lowering or OS build never loads it
@@ -1156,21 +1105,6 @@ pub fn stage(
     report.runner = parsed.raw;
     report.stopped_bfs = parsed.stopped_bfs;
     let mut verdict = parsed.verdict;
-    // the liveness pass records no behavior to a step whose [][A]_v conjunct failed to
-    // evaluate, so the CPU runner's search, which stops on the same step, traces it
-    if matches!(
-        verdict,
-        Verdict::Error(crate::outcome::EvalError::ActionProperty { .. })
-    ) && !opts.no_trace
-    {
-        describe(report, opts, &Backend::Cpu);
-        return Ok(Stage::Trace(crate::cuda::Found {
-            gpu: crate::eligibility::Gpu::Metal,
-            level: vec![verdict.clone()],
-            verdict,
-            replay: None,
-        }));
-    }
     let failed = ran
         .stop
         .as_ref()
@@ -1206,21 +1140,6 @@ pub fn stage(
         ) {
             Ok(r) => {
                 gpu_trace::name_overflow(&mut verdict, &r);
-                report.trace = r.json.get("trace").cloned();
-                report.trace_text = Some(r.text.trim_end().to_string());
-            }
-            Err(note) => note_to(report, opts, note),
-        }
-        report.timings.run_s += start.elapsed().as_secs_f64();
-    }
-    if let Verdict::PropertyViolated { kind, property, .. } = &verdict
-        && kind == "action"
-        && !opts.no_trace
-    {
-        let start = std::time::Instant::now();
-        // as for a safety trace, the verdict stands without it
-        match action_trace(&model, &layout, property, &ran.behavior) {
-            Ok(r) => {
                 report.trace = r.json.get("trace").cloned();
                 report.trace_text = Some(r.text.trim_end().to_string());
             }

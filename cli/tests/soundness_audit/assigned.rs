@@ -1,7 +1,8 @@
 //! TLC's successor walk once every variable is assigned: it tests the conjuncts still to come,
 //! the instances of an action-level `\A` among them, as Booleans, so a disjunct after one that
-//! holds is never evaluated (Tool.java `getNextStatesAllAssigned`). It takes that shortcut only
-//! where it warns, so `warpspec tlc -nowarning` walks them as actions, as TLC does
+//! holds is never evaluated (Tool.java `getNextStatesAllAssigned`), in Next and in the first
+//! action of a composition, a fairness condition's included. It takes that shortcut only where
+//! it warns, so `warpspec tlc -nowarning` walks them as actions, as TLC does
 
 use std::path::Path;
 use std::process::{Command, Output};
@@ -128,5 +129,65 @@ fn nowarning_reaches_an_error_the_shortcut_skips() {
         );
         assert_eq!(out.status.code(), Some(1), "{b}: {err}");
         assert!(err.contains(r"1 \div 0"), "{b}: {err}");
+    }
+}
+
+/// A composition in a fairness condition whose first action assigns x and then has a
+/// disjunction whose second branch divides by zero
+const FAIR: &str = r"---- MODULE FairAssigned ----
+EXTENDS Integers
+VARIABLE x
+Init == x = 0
+Next == x' = 2 \/ UNCHANGED x
+NextOne == x' = 1 \/ UNCHANGED x
+A == x' = 1 /\ (TRUE \/ (x' = 1 \div x))
+B == x' = x + 1
+BOne == x' = 1
+Spec == Init /\ [][Next]_x /\ WF_x(A \cdot B)
+SpecOne == Init /\ [][NextOne]_x /\ WF_x(A \cdot BOne)
+Goal == <>(x = 2)
+GoalOne == <>(x = 1)
+====
+";
+
+/// TLC tests the disjunction as a Boolean and never divides: `Spec` passes (5 states
+/// generated, 2 distinct), and `SpecOne` violates `GoalOne` on a behavior that stutters at
+/// x = 0, as `A \cdot BOne` is never enabled there (exit 13)
+#[test]
+fn a_composition_in_a_fairness_condition_takes_the_shortcut() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let spill = dir.path().join("spill");
+    let spill = arg(&spill);
+    let cases = [
+        ("SPECIFICATION Spec\nPROPERTY Goal\n", 0),
+        ("SPECIFICATION SpecOne\nPROPERTY GoalOne\n", 13),
+    ];
+    for b in BACKENDS {
+        for (cfg, exit) in cases {
+            for extra in [&[][..], &["--spill", spill, "--spill-ram", "0"]] {
+                let (spec, conf) = write_spec(dir.path(), "FairAssigned", FAIR, cfg);
+                let mut args = vec![
+                    "check",
+                    arg(&spec),
+                    arg(&conf),
+                    "--cpu",
+                    "--cpu-backend",
+                    b,
+                    "--json",
+                ];
+                args.extend(extra);
+                let out = run(&args);
+                let v = json(&out);
+                let at = format!("{cfg:?} {b} {extra:?}: {v}");
+                assert_eq!(out.status.code(), Some(exit), "{at}");
+                if exit == 0 {
+                    assert_eq!((counts(&v).0, counts(&v).1), (2, 5), "{at}");
+                } else {
+                    assert_eq!(v["violation"]["property"], "GoalOne", "{at}");
+                    let lasso = &v["lasso_trace"];
+                    assert!(lasso.is_object(), "{at}");
+                }
+            }
+        }
     }
 }

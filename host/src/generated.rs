@@ -1039,6 +1039,7 @@ models! {
     live_strong_only => "../../model/gen/live_strong_only.rs",
     live_action_order => "../../model/gen/live_action_order.rs",
     live_pure_order => "../../model/gen/live_pure_order.rs",
+    live_init_order => "../../model/gen/live_init_order.rs",
     live_ewd998_atd => "../../model/gen/live_ewd998_atd.rs",
     live_aba_asyn_byz => "../../model/gen/live_aba_asyn_byz.rs",
     trace_pruned => "../../model/gen/trace_pruned.rs",

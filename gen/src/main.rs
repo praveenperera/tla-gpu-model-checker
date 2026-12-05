@@ -73,6 +73,10 @@ struct Args {
     /// Booleans (Tool.java `getNextStatesAllAssigned`, `TLCGlobals.warn`)
     #[arg(long)]
     no_assigned_shortcut: bool,
+    /// Keep every initial state's failure, for a search that goes on past a failed invariant,
+    /// as TLC's -continue does, rather than only the first in TLC's order
+    #[arg(long = "continue")]
+    continue_search: bool,
     /// Extra directories to look for EXTENDS modules in, before the built-in CommunityModules
     #[arg(long)]
     lib: Vec<PathBuf>,
@@ -1469,7 +1473,7 @@ fn startup_constant<'a>(g: &Gen<'a>, levels: &HashMap<String, Level>, r: &str) -
         .then_some(&d.body)
 }
 
-/// Whether the cfg's INVARIANT or PROPERTY `n` is a constant-level definition, which TLC
+/// Whether the cfg's INVARIANT, PROPERTY or constraint `n` is a constant-level definition, which TLC
 /// evaluates once at startup rather than on states
 fn constant_check<'a>(
     g: &Gen<'a>,
@@ -1483,17 +1487,21 @@ fn constant_check<'a>(
     startup_constant(g, levels, g.subst.get(n).map_or(n, String::as_str))
 }
 
-/// Refuses a constant-level INVARIANT or PROPERTY whose value is not TRUE, as TLC does once,
-/// at startup, before it computes any state ("The invariant of Inv is equal to FALSE")
+/// Refuses a constant-level INVARIANT, PROPERTY, CONSTRAINT or ACTION_CONSTRAINT whose value
+/// is FALSE, as TLC does once, at startup, before it computes any state ("The invariant of Inv
+/// is equal to FALSE"), in that order. A constraint that is FALSE would prune every state
+/// instead, and one that is no Boolean or raises TLC evaluates on each state
 fn check_constant_checks(
     g: &Gen,
     cfg: &cfg::Base,
     levels: &HashMap<String, Level>,
     constants: &HashSet<&str>,
 ) -> Result<()> {
-    for (what, names) in [
-        ("invariant", &cfg.invariants),
-        ("property", &cfg.properties),
+    for (what, names, raises) in [
+        ("invariant", &cfg.invariants, true),
+        ("property", &cfg.properties, true),
+        ("constraint", &cfg.constraints, false),
+        ("action constraint", &cfg.action_constraints, false),
     ] {
         for n in names {
             // TLC checks at startup only a definition the cfg names; a constant replaced by
@@ -1508,7 +1516,7 @@ fn check_constant_checks(
                     return Err(config_error(format!("The {what} of {n} is equal to {c}")));
                 }
                 // TLC raises the error evaluating it at startup, before any successor
-                Startup::Error(m) => {
+                Startup::Error(m) if raises => {
                     return Err(Rejected::Init(format!(
                         "{INIT_EVAL_ERROR}: evaluating the {what} {n} raises TLC's error{m}"
                     ))
@@ -1894,11 +1902,23 @@ pub enum InitFail {
 
 /// An initial state TLC checks, as Init finds it
 enum Found {
-    /// One the CONSTRAINT keeps, the first Init finds with its view and SYMMETRY orbit, from
-    /// this Init branch
-    Kept { branch: usize, fx: usize },
-    /// The next of `init_pruned`
-    Pruned { fx: usize },
+    /// One the CONSTRAINT keeps, the first Init finds with its view, from this Init branch,
+    /// at this index of the model's initial states. TLC checks it only if it is also the first
+    /// Init finds of its SYMMETRY orbit
+    Kept { branch: usize, at: usize, fx: usize },
+    /// The next of `init_pruned`, found after this many of the model's initial states
+    Pruned { fx: usize, kept: usize },
+}
+
+/// What `order_init_checks` judges the initial states by
+struct InitOrder<'g, 'a> {
+    inv_list: &'g [(String, &'a Ast, Env<'a>)],
+    live: &'g liveness::Live<'a>,
+    init_brs: &'g [Cx],
+    found: &'g [Found],
+    /// Whether TLC stops at the first initial state that fails an invariant, as it does unless
+    /// under -continue, and the model keeps no initial state for a conformance check
+    stop: bool,
 }
 
 /// Settles what follows from the first initial state that fails a check. TLC checks each
@@ -1909,24 +1929,38 @@ enum Found {
 /// is, but the search makes them
 ///
 /// A pruned state's PROPERTY failure stays in `init_pruned` only where it is TLC's first, as
-/// the liveness pass reports it before it checks any kept state. A pruned state's invariant
-/// failure stays listed for the searches that weigh it with the kept states', unless a kept
-/// state's PROPERTY failure comes first, after which TLC checks nothing. Where the first failure
-/// is a PROPERTY's, which stops TLC even under -continue, the prints of the Init branches after
-/// it are dropped from `start`
+/// the liveness pass reports it before it checks any kept state. Where TLC stops at the first
+/// failure (`InitOrder::stop`), `init_pruned` and `init` keep only the states up to it, so
+/// every search, the GPU's included, reports that one, as it would the only failure; under
+/// -continue a pruned state's invariant failure stays listed for the search that notes each,
+/// unless a kept state's PROPERTY failure comes first, after which TLC checks nothing. Where
+/// the first failure is a PROPERTY's, which stops TLC even under -continue, the prints of the
+/// Init branches after it are dropped from `start`. `first_of_orbit` says whether the kept
+/// state of an Init branch is the first of its SYMMETRY orbit judged, which it is asked in
+/// Init's order
 fn order_init_checks(
     g: &Gen,
-    inv_list: &[(String, &Ast, Env)],
-    live: &liveness::Live,
-    init_brs: &[Cx],
-    found: &[Found],
+    order: InitOrder,
+    first_of_orbit: &mut dyn FnMut(usize) -> Result<bool>,
+    init: &mut Vec<Vec<u64>>,
     init_pruned: &mut Vec<(InitFail, Vec<CV>)>,
     start: &mut Vec<rt::Start>,
 ) -> Result<()> {
+    let InitOrder {
+        inv_list,
+        live,
+        init_brs,
+        found,
+        stop,
+    } = order;
+    let property = |f: &InitFail| matches!(f, InitFail::Property { .. });
     let prints = start
         .iter()
         .any(|x| matches!(x.what, rt::StartKind::Print(_)));
-    if live.inits.is_empty() || (init_pruned.is_empty() && !prints) {
+    // a pruned state's failed invariant is the run's only where no kept state before it fails,
+    // which a search weighing it with the kept states' by code cannot tell
+    let pruned_inv = stop && init_pruned.iter().any(|(f, _)| !property(f));
+    if (live.inits.is_empty() && !pruned_inv) || (init_pruned.is_empty() && !prints) {
         return Ok(());
     }
     // whether the check fails on the kept state of Init branch `i`, false or raising
@@ -1967,19 +2001,24 @@ fn order_init_checks(
         }
         Ok(None)
     };
-    let property = |f: &InitFail| matches!(f, InitFail::Property { .. });
     // the first failure: whether it is a PROPERTY's, and the length of `start` there
     let mut first = None;
     for f in found {
         match *f {
-            Found::Kept { branch, fx } => match judge(branch) {
+            Found::Kept { branch, .. } if !first_of_orbit(branch)? => {}
+            Found::Kept { branch, at, fx } => match judge(branch) {
                 Ok(None) => {}
                 Ok(Some(p)) => {
                     first = Some((p, fx));
                     // TLC stops at a failed PROPERTY even under -continue, so it checks no
                     // pruned state after it; under -continue it goes on past a failed
                     // invariant to the pruned states' invariants
-                    if p {
+                    if stop {
+                        // TLC checks no state after this one, so the GPU's seed, which keeps
+                        // no order among its failures, meets no other
+                        init_pruned.clear();
+                        init.truncate(at + 1);
+                    } else if p {
                         init_pruned.clear();
                     } else {
                         init_pruned.retain(|(f, _)| !property(f));
@@ -1992,10 +2031,15 @@ fn order_init_checks(
                 // only the prints after the first failure are left to settle
                 Err(_) => break,
             },
-            Found::Pruned { fx } => {
+            Found::Pruned { fx, kept } => {
                 first = Some((property(&init_pruned[0].0), fx));
                 let mut head = true;
                 init_pruned.retain(|(f, _)| std::mem::take(&mut head) || !property(f));
+                // the kept states before it pass, and TLC stops at it
+                if stop {
+                    init_pruned.truncate(1);
+                    init.truncate(kept);
+                }
                 break;
             }
         }
@@ -2794,6 +2838,7 @@ fn new_gen<'a>(
         quiet_sets: Default::default(),
         cont: Default::default(),
         rest: Default::default(),
+        enabled_sub: Default::default(),
         cdot,
         bits: Default::default(),
         rt: Default::default(),
@@ -3372,10 +3417,6 @@ fn compile_staged(
     // order first reached, so the search finds the same levels and a simulation picks each
     // initial state as often as any other
     let mut seen = HashSet::new();
-    // every image under the SYMMETRY of the kept initial states found so far, as values in
-    // layout order: TLC fingerprints a state by its orbit, so it checks only the first state
-    // of each orbit that Init finds (ModelChecker.java `DoInitFunctor`)
-    let mut orbits: HashSet<Vec<CV>> = HashSet::new();
     let lay = g.layout.as_ref().unwrap();
     // the packed views of the initial states kept so far, and whether TLC stops on the view
     // of the state after them
@@ -3521,7 +3562,10 @@ fn compile_staged(
                     })
                     .collect();
                 init_pruned.push((f, vals));
-                found.push(Found::Pruned { fx: start.len() });
+                found.push(Found::Pruned {
+                    fx: start.len(),
+                    kept: init.len(),
+                });
             }
             continue;
         }
@@ -3572,41 +3616,55 @@ fn compile_staged(
         }
         if seen.insert(words.clone()) {
             init.push(words);
-            let fresh = match &sym_group {
-                None => true,
-                Some(group) => {
-                    let vals: Vec<CV> = lay
-                        .vars
-                        .iter()
-                        .map(|(n, _)| match b.assigns.get(n) {
-                            Some(V::C(v)) => v.clone(),
-                            _ => unreachable!("packed above"),
-                        })
-                        .collect();
-                    let fresh = !orbits.contains(&vals);
-                    if fresh {
-                        for p in group {
-                            orbits.insert(vals.iter().map(|v| sym::apply(v, p)).collect());
-                        }
-                        orbits.insert(vals);
-                    }
-                    fresh
-                }
-            };
-            if fresh {
-                found.push(Found::Kept {
-                    branch: i,
-                    fx: start.len(),
-                });
-            }
+            found.push(Found::Kept {
+                branch: i,
+                at: init.len() - 1,
+                fx: start.len(),
+            });
         }
     }
+    // the least packed image under the SYMMETRY of each kept initial state judged so far: TLC
+    // fingerprints a state by its orbit, so it checks only the first state of each orbit that
+    // Init finds (ModelChecker.java `DoInitFunctor`). A key per orbit, made only for a state
+    // that is judged, keeps a large orbit from costing memory
+    let mut orbits: HashSet<Vec<u64>> = HashSet::new();
+    let mut first_of_orbit = |branch: usize| -> Result<bool> {
+        let Some(group) = &sym_group else {
+            return Ok(true);
+        };
+        let vals: Vec<&CV> = lay
+            .vars
+            .iter()
+            .map(|(n, _)| match init_brs[branch].assigns.get(n) {
+                Some(V::C(v)) => v,
+                _ => unreachable!("packed above"),
+            })
+            .collect();
+        let pack = |p: Option<&sym::Perm>| -> Result<Vec<u64>> {
+            let mut w = vec![0u64; lay.words];
+            for ((_, l), v) in lay.vars.iter().zip(&vals) {
+                let v = p.map_or_else(|| (*v).clone(), |p| sym::apply(v, p));
+                g.pack_const(l, &v, &mut w).map_err(e)?;
+            }
+            Ok(w)
+        };
+        let mut least = pack(None)?;
+        for p in group {
+            least = least.min(pack(Some(p))?);
+        }
+        Ok(orbits.insert(least))
+    };
     order_init_checks(
         &g,
-        &inv_list,
-        &live,
-        &init_brs,
-        &found,
+        InitOrder {
+            inv_list: &inv_list,
+            live: &live,
+            init_brs: &init_brs,
+            found: &found,
+            stop: !args.continue_search && !args.all_init,
+        },
+        &mut first_of_orbit,
+        &mut init,
         &mut init_pruned,
         &mut start,
     )?;

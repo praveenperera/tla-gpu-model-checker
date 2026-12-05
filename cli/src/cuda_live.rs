@@ -241,9 +241,9 @@ pub fn run(
         Verdict::AtomError(name) => {
             ran.stderr = format!("Error: checker error: error evaluating liveness atom {name}");
         }
-        Verdict::PropertyViolated { kind, property } => {
+        Verdict::InitialViolated(property) => {
             summary["status"] = json!("property_violated");
-            summary["kind"] = json!(kind.as_str());
+            summary["kind"] = json!("initial");
             summary["property"] = json!(property);
             ran.stdout = summary.to_string();
         }
@@ -258,17 +258,6 @@ pub fn run(
             summary["check"] = json!(check);
             summary["lasso"] = json!({"stem": lasso.stem_steps(), "cycle": lasso.cycle_steps()});
             ran.stdout = summary.to_string();
-        }
-        Verdict::ActionError(property) => {
-            // TLC prints the behavior up to the step, which the CUDA pass keeps no record of,
-            // so the CPU checks the model again and reports the error with its trace
-            return Ok(Live::Cpu(Blocker::new(
-                Kind::Liveness,
-                format!(
-                    "the CUDA liveness pass found an error evaluating {property} on a step, whose trace only the CPU replays"
-                ),
-                SKIP,
-            )));
         }
         Verdict::Unordered(why) => {
             return Ok(Live::Cpu(Blocker::new(

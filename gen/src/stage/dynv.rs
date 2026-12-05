@@ -1188,6 +1188,8 @@ impl<'a> Gen<'a> {
             hs.push(self.lift(&mut b0, s)?);
         }
         let g = self.h_witness_nest(&mut b0, env, &tlc_levels(bounds, hs), body)?;
+        // each witness the loop found compared the subscript of an `ENABLED <<A>>_v`
+        b0.compared = std::mem::take(&mut b0.changed);
         Ok(Some((b0, g)))
     }
 
@@ -1210,7 +1212,17 @@ impl<'a> Gen<'a> {
             let brs = self.enumerate(body, &env2, start)?;
             let mut seen: HashSet<String> = sub.stmts.iter().cloned().collect();
             let mut acc = V::C(CV::Bool(false));
-            for b in brs {
+            for mut b in brs {
+                // an `ENABLED <<A>>_v` takes a witness of A only where its step changes v,
+                // and the loop's guard is all that leaves it, so v is compared here
+                let mut changed = None;
+                if b.changed && !b.dead && b.failed.is_none() {
+                    match self.enabled_changed(&mut b)? {
+                        Some(c) => changed = Some(c),
+                        None if b.failed.is_none() => b.dead = true,
+                        None => {}
+                    }
+                }
                 for st in &b.stmts {
                     if seen.insert(st.clone()) {
                         sub.stmts.push(st.clone());
@@ -1226,6 +1238,9 @@ impl<'a> Gen<'a> {
                 }
                 if b.dead || b.failed.is_some() {
                     continue;
+                }
+                if let Some(c) = changed {
+                    g = self.and(sub, g, c)?;
                 }
                 acc = self.or(sub, acc, g)?;
                 if matches!(acc, V::C(CV::Bool(true))) {

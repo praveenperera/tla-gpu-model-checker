@@ -24,7 +24,7 @@ use crate::generated::{
     Fault, GenSink, LiveCheck, PrunedFail, Spec, check, first_failure, init_pruned_inv, mask_deadlock, summary,
 };
 use crate::trace::PrunedChecks;
-use crate::{ERR_ENCODING, ERR_INVARIANT, Totals};
+use crate::{ERR_ENCODING, Totals};
 
 /// Where the coloring pass runs its steps
 #[derive(clap::ValueEnum, Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -342,22 +342,27 @@ fn atom_error<P: Spec>(base: usize, code: u64, initial: bool) -> Result<()> {
 }
 
 /// The failures of one level that the Tarjan pass reports, each the first a one-worker
-/// search meets: the first `[][A]_v` conjunct a step fails (`true`) or errs on (`false`),
-/// the first step atom error and the first state atom error (1-based codes, 0 for none)
+/// search meets: the first `[][A]_v` conjunct a step fails (`true`) or errs on (`false`)
+/// where no other failure came first, the first step atom error and the first state atom
+/// error (1-based codes, 0 for none)
 #[derive(Debug, Default, PartialEq, Eq)]
 struct Firsts {
     action: Option<(usize, bool)>,
     /// What the conjunct `action` errs on raised, as `Spec::step_fault` tells it
     action_fault: Option<Fault>,
-    /// Whether a successor's error, a pruned successor's failed check or a deadlock comes
-    /// before any step fails a conjunct, which TLC then never reaches
+    /// Whether a new state's failed invariant, a successor's error, a pruned successor's
+    /// failed check or a deadlock comes before any step fails a conjunct, which TLC then never
+    /// reaches
     stopped: bool,
-    /// The lowest code of an invariant a new state fails, which the CPU pass checks before
-    /// the steps' conjuncts
-    inv: u32,
     step: u64,
     state: u64,
+    /// The successors generated and emitted up to the first failure, and the new states met
+    /// by then, the one that fails included, as TLC adds a state before it checks it
+    gen_all: u64,
+    gen_in: u64,
+    distinct: u64,
 }
+
 
 /// A one-worker search's sink: it remembers the first failures of the steps it sees, and the
 /// new states in the order it meets them
@@ -371,9 +376,14 @@ struct FirstSink<'a, P: Spec> {
 }
 
 impl<P: Spec> FirstSink<'_, P> {
-    /// Notes a failure that stops the search, before any step failed a conjunct or after
+    /// Whether the search met a failure, where TLC stops
+    fn failed(&self) -> bool {
+        self.f.action.is_some() || self.f.stopped
+    }
+
+    /// Notes a failure that stops the search, unless one came before it
     fn stop(&mut self) {
-        if self.f.action.is_none() {
+        if !self.failed() {
             self.f.stopped = true;
         }
     }
@@ -384,7 +394,7 @@ impl<P: Spec> FirstSink<'_, P> {
         if e != 0 && self.f.step == 0 {
             self.f.step = u64::from(e);
         }
-        if real && self.f.action.is_none() {
+        if real && !self.failed() {
             // the model evaluates the conjuncts in order and stops at an error
             self.f.action = P::meta().live.action.iter().enumerate().find_map(|(k, &(_, a))| {
                 if e == a + 1 {
@@ -403,13 +413,29 @@ impl<P: Spec> FirstSink<'_, P> {
 }
 
 impl<P: Spec> GenSink<P::St> for FirstSink<'_, P> {
-    fn generated(&mut self) {}
+    fn generated(&mut self) {
+        if !self.failed() {
+            self.f.gen_all += 1;
+        }
+    }
 
     fn emit(&mut self, t: &P::St) {
-        self.step(t, true);
+        let counted = !self.failed();
+        if counted {
+            self.f.gen_in += 1;
+        }
+        // TLC checks a new successor's invariants as it adds it, before the `[][A]_v`
+        // conjuncts on the step to it (Worker.addElement)
         if self.seen.insert(P::fingerprint(t)) {
             self.next.push(*t);
+            if counted {
+                self.f.distinct += 1;
+                if P::invariants_hold(t) != 0 {
+                    self.stop();
+                }
+            }
         }
+        self.step(t, true);
     }
 
     fn overflow(&mut self) {
@@ -424,11 +450,11 @@ impl<P: Spec> GenSink<P::St> for FirstSink<'_, P> {
         }
         match PrunedFail::parse::<P>(code) {
             PrunedFail::Property { k, error, .. } => {
-                if self.f.action.is_none() {
+                if !self.failed() {
                     self.f.action = Some((k, error.is_none()));
                 }
             }
-            _ => self.stop(),
+            PrunedFail::Invariant(_) | PrunedFail::Truncated => self.stop(),
         }
     }
 }
@@ -480,7 +506,6 @@ fn firsts<P: Spec>(depth: u64, checks: PrunedChecks, deadlock: bool) -> Firsts {
         }
         f = sink.f;
         f.state = first_state(&next, false, &mut bits).unwrap_or(0);
-        f.inv = next.iter().fold(0, |c, s| first_failure(c, P::invariants_hold(s)));
         level = next;
         if level.is_empty() {
             break;
@@ -628,28 +653,37 @@ pub fn run<P: Spec, D: Dev>(
         let hi = c[ctl::STATES];
         tot.depth += 1;
         tot.widest = tot.widest.max(hi - lo);
+        let (gen_all0, gen_in0) = (tot.gen_all, tot.gen_in);
         dev.expand(lo, hi)?;
         c = dev.ctl()?;
         check_room(c[ctl::ERR], caps, slots)?;
         tot.gen_all = P::meta().init_generated + c[ctl::GEN_ALL];
         tot.gen_in = init.len() as u64 + c[ctl::GEN_IN];
-        let err = mask_deadlock(c[ctl::ERR], deadlock);
-        // TLC stops at the first failure it meets, so where a step fails a [][A]_v conjunct
-        // before any successor's error, the error is never reached; the new states'
-        // invariants still come first, as the CPU pass checks them
-        let replay = (err != 0 && c[ctl::ACTION] != ctl::NONE).then(|| firsts::<P>(tot.depth, checks, deadlock));
-        match replay {
-            Some(f) if f.action.is_some() && !f.stopped => check::<P>(if f.inv == 0 { 0 } else { ERR_INVARIANT }, f.inv)?,
-            _ => check::<P>(err, inv_code(c[ctl::INV]))?,
-        }
         tot.distinct = c[ctl::STATES];
+        let err = mask_deadlock(c[ctl::ERR], deadlock);
+        // TLC stops at the first failure it meets, in the order one worker generates the
+        // level, and counts the states up to it; the sweeps record in no fixed order, so a
+        // level that stops is replayed in order, as the Tarjan pass replays it
+        let mut replay = None;
+        if err != 0 || c[ctl::ACTION] != ctl::NONE {
+            let f = firsts::<P>(tot.depth, checks, deadlock);
+            tot.gen_all = gen_all0 + f.gen_all;
+            tot.gen_in = gen_in0 + f.gen_in;
+            tot.distinct = hi + f.distinct;
+            // a safety failure names the level's lowest failing invariant code, as the
+            // safety search does
+            if f.action.is_none() {
+                check::<P>(err, inv_code(c[ctl::INV]))?;
+            }
+            replay = Some(f);
+        }
         // the sweeps tell whether the level has an action failure or an atom error, but not
         // which one a one-worker search meets first, which the Tarjan pass reports
         if [ctl::ACTION, ctl::STEP_ERR, ctl::STATE_ERR]
             .iter()
             .any(|&i| c[i] != ctl::NONE)
         {
-            let f = firsts::<P>(tot.depth, checks, deadlock);
+            let f = replay.unwrap_or_else(|| firsts::<P>(tot.depth, checks, deadlock));
             // TLC checks a [][A]_v conjunct on each transition as it generates it, before it
             // evaluates any liveness predicate on the states reached
             match f.action {
@@ -1883,45 +1917,45 @@ mod tests {
             failed("liveness_violated", "EachDone", 7, 10)
         );
         assert_eq!(agree::<live_review_enabled::Params>(1), ok(2, 3));
+        // TLC stops at the first step, which breaks NoStep, and counts the states up to it
         assert_eq!(
             agree::<live_review_mixed::Params>(1),
-            failed("property_violated", "NoStep", 2, 3)
+            failed("property_violated", "NoStep", 2, 2)
         );
         assert_eq!(
             agree::<live_strong_only::Params>(1),
             failed("liveness_violated", "EventuallyHit", 3, 4)
         );
         // GoOne's step breaks Second before GoTwo's breaks First, and TLC reports Second
+        // with the states up to that step
         assert_eq!(
             agree::<live_action_order::Params>(1),
-            failed("property_violated", "Second", 3, 3)
+            failed("property_violated", "Second", 2, 2)
         );
         assert_eq!(
             firsts::<live_action_order::Params>(1, PrunedChecks::Checked, true),
             Firsts {
                 action: Some((1, true)),
-                action_fault: None,
-                stopped: false,
-                inv: 0,
-                step: 0,
-                state: 0
+                gen_all: 1,
+                gen_in: 1,
+                distinct: 1,
+                ..Firsts::default()
             }
         );
         // First's step breaks Prop before Bad's divides by zero, so TLC never reaches the
-        // error; the level's counts are the whole level's
+        // error, and counts only the states up to the step
         assert_eq!(
             agree::<live_pure_order::Params>(1),
-            failed("property_violated", "Prop", 2, 3)
+            failed("property_violated", "Prop", 2, 2)
         );
         assert_eq!(
             firsts::<live_pure_order::Params>(1, PrunedChecks::Checked, true),
             Firsts {
                 action: Some((0, true)),
-                action_fault: None,
-                stopped: false,
-                inv: 0,
-                step: 0,
-                state: 0
+                gen_all: 1,
+                gen_in: 1,
+                distinct: 1,
+                ..Firsts::default()
             }
         );
     }

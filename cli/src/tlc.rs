@@ -692,6 +692,7 @@ impl Invocation {
                 lib_first: self.lib_first.clone(),
                 // TLC takes its shortcut through assigned conjuncts only where it warns
                 no_assigned_shortcut: self.no_warning,
+                continue_search: self.continue_search,
                 ..GenFlags::default()
             },
             dfid: self.dfid,

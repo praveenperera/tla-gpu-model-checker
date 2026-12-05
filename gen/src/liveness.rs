@@ -553,29 +553,28 @@ fn action<'a>(
         }
     }
     let base_after = base.clone();
-    for mut b in g.isolated(|| g.enumerate(at.ast, &at.env, base))? {
+    let mut base = base;
+    // ENABLED compares the subscript after each of A's witnesses: where the walk folds A's
+    // last step into a loop over its witnesses, inside that loop, else below
+    base.changed = !step;
+    base.compared = false;
+    let brs = g.with_enabled_sub(unch, &at.env, || {
+        g.isolated(|| g.enumerate(at.ast, &at.env, base))
+    })?;
+    for mut b in brs {
         // a successor of a composition's first action is no step, and ENABLED builds none
         if b.ghost {
             continue;
         }
         let mut error_only = b.dead || b.failed.is_some();
         let mut changed = None;
-        if !error_only && !step {
-            let (n, ne) = (b.checks.len(), b.err_at.len());
+        if !error_only && !step && !b.compared {
             // ENABLED hands the subscript's change to the second action of a composition, so
             // v is compared with the state the first action built, not the current one
             // (Tool.java enabled, OPCODE_aa and OPCODE_cdot)
-            let same = g.ev(&mut b, &at.env, unch);
-            match same {
-                Ok(same) => changed = Some(g.not(&mut b, same)?),
-                // a branch that raises an error wherever its guards hold, such as a CASE with
-                // no arm true, never builds a step, so its subscript is never compared
-                Err(_) if b.checks[..n].iter().any(|(_, k)| k.raises()) => {
-                    b.checks.truncate(n);
-                    b.err_at.truncate(ne);
-                    error_only = true;
-                }
-                Err(m) => return Err(m),
+            match g.with_enabled_sub(unch, &at.env, || g.enabled_changed(&mut b))? {
+                Some(c) => changed = Some(c),
+                None => error_only = true,
             }
         }
         merge(out, &b.stmts);
@@ -666,70 +665,96 @@ impl<'a> Live<'a> {
     /// The level of `a`: an action reads primes, a temporal formula has a temporal operator,
     /// and `ENABLED` of an action is a state predicate
     pub(crate) fn level(g: &Gen<'a>, a: &'a Ast, env: &Env<'a>) -> Level {
-        fn walk<'a>(g: &Gen<'a>, a: &'a Ast, env: &Env<'a>, seen: &mut Vec<usize>) -> Level {
-            let kids = |seen: &mut Vec<usize>| {
+        /// What a walk enters, by address: a call site, or the body a name is bound to or
+        /// defined as, which can be one AST with a call site, as an argument that is a call
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        enum Entered {
+            Call(usize),
+            Body(usize),
+        }
+        /// What is being walked, innermost last, which a recursion meets again, and the level
+        /// of each definition without parameters walked so far, which reads nothing from
+        /// where it is used
+        #[derive(Default)]
+        struct Walked {
+            active: Vec<Entered>,
+            defs: HashMap<usize, Level>,
+        }
+        fn walk<'a>(g: &Gen<'a>, a: &'a Ast, env: &Env<'a>, w: &mut Walked) -> Level {
+            let kids = |w: &mut Walked| {
                 warpspec_syntax::lower::children(a)
                     .into_iter()
-                    .map(|c| walk(g, c, env, seen))
+                    .map(|c| walk(g, c, env, w))
                     .max()
                     .unwrap_or(Level::State)
+            };
+            // `b` in `e` at `key`, unless a recursion is walking it already
+            let nested = |w: &mut Walked, key: Entered, b: &'a Ast, e: &Env<'a>| {
+                if w.active.contains(&key) {
+                    return None;
+                }
+                w.active.push(key);
+                let l = walk(g, b, e, w);
+                w.active.pop();
+                Some(l)
             };
             match a {
                 // ENABLED <<A>>_v: <<A>>_v is an action under its subscript
                 Ast::Temporal("ENABLED", xs) => match xs.as_slice() {
                     [Ast::Temporal("<<>>_", ys)] if ys.len() == 2 => {
-                        match walk(g, &ys[0], env, seen).max(walk(g, &ys[1], env, seen)) {
+                        match walk(g, &ys[0], env, w).max(walk(g, &ys[1], env, w)) {
                             Level::Temporal => Level::Temporal,
                             _ => Level::State,
                         }
                     }
-                    _ => match kids(seen) {
+                    _ => match kids(w) {
                         Level::Temporal => Level::Temporal,
                         _ => Level::State,
                     },
                 },
                 // `[A]_v` and `<<A>>_v` are actions, unless A or v is temporal
-                Ast::BoxAction(..) | Ast::Temporal("<<>>_", _) => kids(seen).max(Level::Action),
+                Ast::BoxAction(..) | Ast::Temporal("<<>>_", _) => kids(w).max(Level::Action),
                 Ast::Temporal(..) => Level::Temporal,
-                Ast::Prime(_) | Ast::Unchanged(_) => kids(seen).max(Level::Action),
+                Ast::Prime(_) | Ast::Unchanged(_) => kids(w).max(Level::Action),
                 // SANY's level of a call is its body's with the arguments in place of the
-                // parameters, so an argument the body never reads adds nothing
-                Ast::Apply(n, args)
-                    if let Ok(Some((b, e))) = g.user_call(env, n, args)
-                        && !seen.contains(&(b as *const Ast as usize)) =>
-                {
-                    let k = b as *const Ast as usize;
-                    seen.push(k);
-                    let l = walk(g, b, &e, seen);
-                    seen.retain(|&s| s != k);
-                    l
+                // parameters, so an argument the body never reads adds nothing. A call site
+                // already being walked is a recursive call, which its arguments' level stands
+                // for; the same operator called again elsewhere, as in an argument, is not
+                Ast::Apply(n, args) if let Ok(Some((b, e))) = g.user_call(env, n, args) => {
+                    nested(w, Entered::Call(a as *const Ast as usize), b, &e)
+                        .unwrap_or_else(|| kids(w))
                 }
                 Ast::Ident(n) | Ast::Apply(n, _) => {
-                    let body: Option<(&'a Ast, Env<'a>)> = match lookup(env, n) {
+                    let mut l = kids(w);
+                    match lookup(env, n) {
                         Some(Bind::Lazy(b, e)) | Some(Bind::Op(_, _, b, e)) => {
-                            Some((*b, e.clone()))
+                            let (b, e) = (*b, e.clone());
+                            let key = Entered::Body(b as *const Ast as usize);
+                            l = l.max(nested(w, key, b, &e).unwrap_or(l));
                         }
-                        Some(Bind::Val(_)) => None,
-                        None if g.vars.contains(n) => None,
-                        None => g
-                            .defs
-                            .get(g.subst.get(n.as_str()).map(|s| s.as_str()).unwrap_or(n))
-                            .map(|d| (&d.body, None)),
-                    };
-                    let mut l = kids(seen);
-                    if let Some((b, e)) = body {
-                        let k = b as *const Ast as usize;
-                        if !seen.contains(&k) {
-                            seen.push(k);
-                            l = l.max(walk(g, b, &e, seen));
+                        Some(Bind::Val(_)) => {}
+                        None if g.vars.contains(n) => {}
+                        None => {
+                            let name = g.subst.get(n.as_str()).map(|s| s.as_str()).unwrap_or(n);
+                            if let Some(d) = g.defs.get(name) {
+                                let k = &d.body as *const Ast as usize;
+                                let body = match w.defs.get(&k) {
+                                    Some(&l) => Some(l),
+                                    None => nested(w, Entered::Body(k), &d.body, &None),
+                                };
+                                if let Some(b) = body {
+                                    w.defs.insert(k, b);
+                                    l = l.max(b);
+                                }
+                            }
                         }
                     }
                     l
                 }
-                _ => kids(seen),
+                _ => kids(w),
             }
         }
-        walk(g, a, env, &mut Vec::new())
+        walk(g, a, env, &mut Walked::default())
     }
 
     /// The body a name or call in a temporal formula stands for

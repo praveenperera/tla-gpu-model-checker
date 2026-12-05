@@ -58,6 +58,9 @@ pub type Rest<'a> = Option<(&'a [Ast], Env<'a>)>;
 /// A `Rest` entry without its lifetime, as `Gen::rest` holds it
 pub type RestErased = (&'static [Ast], Env<'static>);
 
+/// `UNCHANGED v` for an `ENABLED <<A>>_v` subscript with its scope, without its lifetime
+pub type SubErased = (&'static Ast, Env<'static>);
+
 /// How a conjunction is reached in TLC's successor walk
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Entered {
@@ -668,12 +671,12 @@ impl<'a> Gen<'a> {
 
     /// Whether TLC's successor walk evaluates the conjuncts it takes from its list as Booleans
     /// on branch `b`: once every variable is assigned, in Next and in the first action of any
-    /// composition. ENABLED's search, a property's step and Init are evaluated otherwise
+    /// composition, a liveness atom's included. ENABLED's search, a step whose successor is
+    /// given and Init are evaluated otherwise
     fn walks_assigned(&self, b: &Cx) -> bool {
         self.assigned_shortcut
             && b.walk == Walk::Successors
             && !b.step
-            && !b.live
             && !b.init
             && self.vars.iter().all(|v| b.assigns.contains_key(v))
     }
@@ -714,6 +717,8 @@ impl<'a> Gen<'a> {
         // B as the composition's caller does (Tool.java enabled, OPCODE_cdot)
         let walk = br.walk;
         br.walk = Walk::Successors;
+        // A's successor is no step of the composition, so B compares the subscript
+        let changed = std::mem::take(&mut br.changed);
         let mut firsts = Vec::new();
         let mut mids = Vec::new();
         for ab in self.isolated(|| self.enumerate(a, env, br))? {
@@ -764,6 +769,7 @@ impl<'a> Gen<'a> {
             b0.over = Some(Rc::new(mid));
             b0.cdot_second = true;
             b0.walk = walk;
+            b0.changed = changed;
             b0.step_levels = levels.second();
             b0.src = None;
             b0.memo.clear();
@@ -839,6 +845,54 @@ impl<'a> Gen<'a> {
         let out = f();
         self.rest.borrow_mut().pop();
         out
+    }
+
+    /// Runs `f` with `unch`, the `UNCHANGED v` of an `ENABLED <<A>>_v` subscript in scope
+    /// `env`, as the subscript the search's branches compare (`enabled_changed`)
+    pub fn with_enabled_sub<T>(&self, unch: &'a Ast, env: &Env<'a>, f: impl FnOnce() -> T) -> T {
+        // SAFETY: as in `with_rest`: the entry is replaced back below, before this call
+        // returns, and `enabled_changed` gives it back its lifetime only within that extent
+        let erased =
+            unsafe { std::mem::transmute::<(&'a Ast, Env<'a>), SubErased>((unch, env.clone())) };
+        let saved = self.enabled_sub.replace(Some(erased));
+        let out = f();
+        self.enabled_sub.replace(saved);
+        out
+    }
+
+    /// Compares the subscript of the `ENABLED <<A>>_v` being searched on branch `b`, a
+    /// witness of A, and clears `b.changed`: whether the step changes v, or None when it
+    /// builds no step. TLC raises an error comparing it where the guards and the checks
+    /// before it hold, so that is a failure there (`b.failed`), never a false ENABLED, unless
+    /// the branch raises an error wherever its guards hold, such as a CASE with no arm true,
+    /// and never compares it
+    pub fn enabled_changed(&self, b: &mut Cx) -> R<Option<V>> {
+        b.changed = false;
+        let Some((unch, env)) = self.enabled_sub.borrow().clone() else {
+            return Err("ENABLED <<A>>_v compared outside its search".into());
+        };
+        // SAFETY: set by `with_enabled_sub`, whose extent this call is within
+        let (unch, env) =
+            unsafe { std::mem::transmute::<SubErased, (&'a Ast, Env<'a>)>((unch, env)) };
+        let (n, ne) = (b.checks.len(), b.err_at.len());
+        match self.ev(b, &env, unch) {
+            Ok(same) => Ok(Some(self.not(b, same)?)),
+            Err(m) => {
+                let raised = b.checks[..n]
+                    .iter()
+                    .any(|(ok, k)| k.raises() && ok == "false");
+                b.checks.truncate(n);
+                b.err_at.truncate(ne);
+                if !raised {
+                    // an error that is no TLA+ one is a gap in the staging
+                    let Some(e) = m.strip_prefix(EVAL_ERROR) else {
+                        return Err(m);
+                    };
+                    b.failed = Some(e.to_string());
+                }
+                Ok(None)
+            }
+        }
     }
 
     /// The conjuncts still to come, outermost first

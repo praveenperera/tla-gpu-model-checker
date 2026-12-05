@@ -1,0 +1,153 @@
+//! How the liveness pass stages its atoms: an error TLC raises evaluating a fairness
+//! condition's subscript is an error wherever the guards and checks before it hold, never a
+//! false ENABLED; `ENABLED <<A>>_v` compares v after each witness of A, one a loop over an
+//! interned set finds included; and an operator called within its own argument is no
+//! recursion, so its level is the level of what it returns
+
+use crate::harness::{counts, json, run};
+use crate::support::{BACKENDS, arg, write_spec};
+
+/// The first action of the composition leaves y unassigned, so comparing the subscript
+/// <<x, y>> in the state between the two actions reads an undefined y
+const MISSING: &str = r"---- MODULE FairMissing ----
+EXTENDS Integers
+VARIABLES x, y
+Init == x = 0 /\ y = 0
+Next == x' = 1 /\ y' = 0
+A == x' = x + 1
+B == x' = 1
+Spec == Init /\ [][Next]_<<x, y>> /\ WF_<<x, y>>(A \cdot B)
+Holds == <>(x = 0)
+Fails == <>(x = 1)
+====
+";
+
+/// TLC stops with its error evaluating the fairness condition on the initial state (exit
+/// 255), whether the PROPERTY holds or not; warpspec stops with an error evaluating it (exit
+/// 76, as for any error TLC raises evaluating a fairness condition), where `x + 1`, which
+/// --tlc-ints checks for overflow, once let it drop the branch and pass or report a violation
+#[test]
+fn an_error_in_a_fairness_subscript_stops_the_run() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let spill = dir.path().join("spill");
+    let spill = arg(&spill);
+    for b in BACKENDS {
+        for property in ["Holds", "Fails"] {
+            for extra in [&[][..], &["--spill", spill, "--spill-ram", "0"]] {
+                let cfg = format!("SPECIFICATION Spec\nPROPERTY {property}\n");
+                let (spec, conf) = write_spec(dir.path(), "FairMissing", MISSING, &cfg);
+                let mut args = vec![
+                    "check",
+                    arg(&spec),
+                    arg(&conf),
+                    "--cpu",
+                    "--cpu-backend",
+                    b,
+                    "--tlc-ints",
+                    "--json",
+                ];
+                args.extend(extra);
+                let out = run(&args);
+                let v = json(&out);
+                let at = format!("{property} {b} {extra:?}: {v}");
+                assert_eq!(out.status.code(), Some(76), "{at}");
+                assert_eq!(v["result"], "error", "{at}");
+                assert!(v["violation"].is_null(), "{at}");
+            }
+        }
+    }
+}
+
+/// `K` is called within its own first argument, and returns that argument, a state predicate
+const NESTED: &str = r"---- MODULE NestedLevel ----
+VARIABLE x
+Init == x = 0
+Next == x' = 1
+K(a, b) == a
+Goal == K(K(x = 0, x' = 1), x' = 1)
+====
+";
+
+/// TLC: `Goal` is a state predicate, true of the initial state, so the check passes (3 states
+/// generated, 2 distinct)
+#[test]
+fn a_call_within_its_own_argument_has_the_level_it_returns() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let (spec, conf) = write_spec(
+        dir.path(),
+        "NestedLevel",
+        NESTED,
+        "INIT Init\nNEXT Next\nPROPERTY Goal\n",
+    );
+    for b in BACKENDS {
+        let out = run(&[
+            "check",
+            arg(&spec),
+            arg(&conf),
+            "--cpu",
+            "--cpu-backend",
+            b,
+            "--json",
+        ]);
+        let v = json(&out);
+        assert_eq!(out.status.code(), Some(0), "{b}: {v}");
+        assert_eq!((counts(&v).0, counts(&v).1), (2, 3), "{b}: {v}");
+    }
+}
+
+/// S holds records too wide to pack, so the search for a witness of `Take` and `Stay` loops
+/// over its handles; `Take` changes the subscript and `Stay` never does
+const FOLD: &str = r"---- MODULE FairFold ----
+EXTENDS Naturals
+VARIABLES S, n
+vars == <<S, n>>
+Init == S = {[a |-> 1, b |-> 0, c |-> 0]} /\ n = 0
+Grow == n < 2 /\ n' = n + 1 /\ S' = S \cup {[a |-> n + 2, b |-> 2^30 + n, c |-> 2^29 - n]}
+Take == \E r \in S : r.a = 1 /\ n < 3 /\ n' = 3 /\ S' = S \ {r}
+Stay == \E r \in S : r.a = 1 /\ UNCHANGED vars
+Spec == Init /\ [][Grow \/ Take \/ Stay]_vars /\ WF_vars(Take)
+SpecStay == Init /\ [][Grow \/ Take \/ Stay]_vars /\ WF_vars(Stay)
+Done == <>(n = 3)
+====
+";
+
+/// TLC: under `WF_vars(Take)` the property holds (exit 0), and under `WF_vars(Stay)`, never
+/// enabled as `<<Stay>>_vars`, a run that stutters violates it (exit 13), both with 9 states
+/// generated and 6 distinct. The loop once dropped v's comparison as an error, so `ENABLED`
+/// was false and `WF_vars(Take)` let the run stutter: a violation TLC does not report
+#[test]
+fn a_fairness_witness_over_an_interned_set_compares_the_subscript() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let spill = dir.path().join("spill");
+    let spill = arg(&spill);
+    for (spec_name, code) in [("Spec", 0), ("SpecStay", 13)] {
+        let cfg = format!("SPECIFICATION {spec_name}\nPROPERTY Done\nCHECK_DEADLOCK FALSE\n");
+        let (spec, conf) = write_spec(dir.path(), "FairFold", FOLD, &cfg);
+        for b in BACKENDS {
+            for extra in [&[][..], &["--spill", spill, "--spill-ram", "0"]] {
+                let mut args = vec![
+                    "check",
+                    arg(&spec),
+                    arg(&conf),
+                    "--cpu",
+                    "--cpu-backend",
+                    b,
+                    "--json",
+                ];
+                args.extend(extra);
+                let out = run(&args);
+                let v = json(&out);
+                let at = format!("{spec_name} {b} {extra:?}: {v}");
+                assert!(
+                    v["notes"].to_string().contains("S: held as handles"),
+                    "{at}"
+                );
+                assert_eq!(out.status.code(), Some(code), "{at}");
+                assert_eq!((counts(&v).0, counts(&v).1), (6, 9), "{at}");
+                if code == 13 {
+                    assert_eq!(v["violation"]["property"], "Done", "{at}");
+                }
+            }
+        }
+    }
+}
