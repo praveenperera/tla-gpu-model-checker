@@ -1005,6 +1005,41 @@ pub fn cache_key(digest: &str) -> String {
     crate::cache::hash_parts([b"metal-pipelines".as_slice(), digest.as_bytes()])[..20].to_string()
 }
 
+/// Snapshot of the `.metalarchive` files in a model's pipeline cache directory so write-time
+/// eviction runs only when a compile actually wrote or updated an archive
+fn archive_stamp(dir: &Path) -> Option<(usize, Option<std::time::SystemTime>)> {
+    let entries = std::fs::read_dir(dir).ok()?;
+    let mut count = 0usize;
+    let mut newest: Option<std::time::SystemTime> = None;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().is_some_and(|e| e == "metalarchive")
+            && let Ok(meta) = std::fs::symlink_metadata(&path)
+            && meta.is_file()
+        {
+            count += 1;
+            if let Ok(m) = meta.modified() {
+                newest = Some(newest.map_or(m, |old| old.max(m)));
+            }
+        }
+    }
+    Some((count, newest))
+}
+
+struct ArchiveEvictGuard<'a> {
+    cache: &'a crate::cache::Cache,
+    dir: std::path::PathBuf,
+    before: Option<(usize, Option<std::time::SystemTime>)>,
+}
+
+impl Drop for ArchiveEvictGuard<'_> {
+    fn drop(&mut self) {
+        if archive_stamp(&self.dir) != self.before {
+            self.cache.evict();
+        }
+    }
+}
+
 /// Runs the Metal search of a check on `backend`, from the generator's lowering at `msl`,
 /// which the check's GPU eligibility already cleared, keeping its compiled pipelines under
 /// `pipelines` when given; a counterexample that ends at a pruned state decodes it from the
@@ -1017,10 +1052,19 @@ pub fn stage(
     pipelines: Option<std::path::PathBuf>,
     report: &mut Draft,
     backend: Backend,
+    cache: &crate::cache::Cache,
 ) -> Result<Stage, Stop> {
     if !backend.is_metal() {
         return Ok(Stage::Then(backend));
     }
+    let _archive_guard = pipelines.as_ref().map(|dir| {
+        cache.protect(dir);
+        ArchiveEvictGuard {
+            cache,
+            dir: dir.clone(),
+            before: archive_stamp(dir),
+        }
+    });
     let (mut model, layout) = load(msl)?;
     model.pipeline_cache = pipelines;
     // the kernels take deadlock at run time, so --no-deadlock turns the cfg's check off in

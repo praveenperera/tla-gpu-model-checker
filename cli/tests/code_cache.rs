@@ -61,6 +61,7 @@ fn check_cmd(tla: &Path, cache: &Path, budget: Option<&str>) -> Command {
     .arg(tla)
     .env("WARPSPEC_GEN", generator())
     .env_remove("WARPSPEC_CACHE_DIR")
+    .env_remove("WARPSPEC_CACHE_MAX")
     .env_remove("WARPSPEC_ISOLATE_RUNNER")
     .env_remove("WARPSPEC_CPU_BACKEND");
     match budget {

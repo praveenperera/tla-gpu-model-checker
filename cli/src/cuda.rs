@@ -519,6 +519,15 @@ fn compile_ptx(
                 Ok(live) => live,
                 Err(refused) => return Ok(Err(refused)),
             };
+            if let Some(dir) = &cache_dir {
+                cache.protect(&dir.join(format!("{}.ptx", kernels.key())));
+                if let Some(l) = &live {
+                    cache.protect(&dir.join(format!("{}.ptx", l.key)));
+                }
+                if !kernels.cached() || live.as_ref().is_some_and(|l| !l.cached) {
+                    cache.evict();
+                }
+            }
             Ok(Ok(Compiled {
                 kernels,
                 live,
@@ -603,6 +612,13 @@ fn compile_nvrtc(
         }
         Err(e) => return Err(Stop::new(StopKind::Build, e.to_string())),
     };
+    if let Some(dir) = &cache_dir {
+        cache.protect(&dir.join(format!("{}.cubin", kernels.key())));
+        cache.protect(&dir.join(format!("{}.ptx", kernels.key())));
+        if !kernels.cached() {
+            cache.evict();
+        }
+    }
     Ok(Ok(Compiled {
         kernels,
         live: None,

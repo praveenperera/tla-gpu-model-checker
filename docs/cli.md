@@ -78,7 +78,7 @@ Invariant, deadlock and `[][A]_v` violations print a shortest counterexample, an
 | `--install-nvrtc` | Download NVRTC without asking when an NVIDIA check needs it |
 | `--json` | Print one JSON object on stdout ([schema](schema/check-v1.json)) |
 | `--quiet`, `-q` | Print no notes and no live progress on stderr |
-| `--cache-dir DIR`, `--no-cache`, `--build-only` | Override the cache (`WARPSPEC_CACHE_DIR`; default `~/.cache/warpspec`, or `%LOCALAPPDATA%\warpspec` on Windows), skip it, or build without searching |
+| `--cache-dir DIR`, `--cache-max BYTES\|unlimited`, `--no-cache`, `--build-only` | Override the cache directory (`WARPSPEC_CACHE_DIR`; default `~/.cache/warpspec`, or `%LOCALAPPDATA%\warpspec` on Windows), cap managed cache size (`WARPSPEC_CACHE_MAX`; default `128M`), skip the cache, or build without searching |
 
 `warpspec gen Spec.tla Spec.cfg Out.rs` writes only the generated Rust model, to see how a spec was lowered.
 
@@ -131,15 +131,17 @@ It exits 0 when CPU checks can run, which needs no GPU and no Rust toolchain, an
 
 `warpspec cache` works on the same cache directory as `check` and also takes `--cache-dir DIR` and `--json`.
 
-- `warpspec cache status` prints the path, the total size, the size of each area (models, compiled CPU code, build directories, runtime sources, GPU kernels, NVRTC, scratch, locks), the compiled-code budget, the number of entries, and the oldest and newest entry times.
+- `warpspec cache status` prints the path, total size, managed size against the configured cap (`WARPSPEC_CACHE_MAX`, default 128 MiB), non-evicted size (`nvrtc/`, scratch, locks, other), each area's size and entry count, and the oldest and newest entry times.
 - `warpspec cache clean` deletes everything warpspec wrote except the NVRTC it downloaded. `--models`, `--code`, `--target` and `--nvrtc` delete only those areas, and `--all` deletes NVRTC too. It deletes only entries whose names match what warpspec writes, so lock files and anything else in the cache directory stay, even if `--cache-dir` points somewhere else by mistake. A cache directory that does not exist is not an error, and a path that is not a directory is.
-- `warpspec cache prune --max-age DAYS` or `--max-bytes BYTES` (such as `2G`) deletes generated models and compiled CPU code, least recently used first, until the rest fit the limit. `--dry-run` lists them without deleting anything.
+- `warpspec cache prune [--max-age DAYS | --max-bytes BYTES]` deletes managed entries across `models/`, `code/`, `inputs/`, `ptx/`, `cuda/`, `digests/`, build directories (`targets/`, `target-oxide/`, legacy `target/`), and stale `runtime/` and `bundled/` trees, stale versions then least recently used first. With neither flag, it prunes to `WARPSPEC_CACHE_MAX` (default 128 MiB). It never deletes `nvrtc/`, the active `runtime/` or `bundled/` tree, `tmp/`, `spill/`, lock files, or foreign files. `--dry-run` lists what would be removed.
 
-A CPU check keeps the code Cranelift compiled for each model in `code/`, so checking the same model again maps it instead of compiling it. `code/` keeps itself within 512 MiB, or `WARPSPEC_CODE_CACHE_MAX` (such as `2G`; `0` turns it off). Each new file removes the files an older `warpspec` or another CPU wrote, then the least recently used, and a check that finds its code reads that one file and nothing else.
+Managed cache areas stay within 128 MiB by default, configurable via `WARPSPEC_CACHE_MAX` or `--cache-max` (bytes with optional `K`, `M`, `G`, `T` suffix, `0`, or `unlimited`). Warm hits never scan directories or run eviction, touching hit timestamps at most once an hour. On a cache write, warpspec removes older binary/ABI version trees and dead partial files first, then evicts the least recently used managed entries until total managed size fits the cap. Downloaded `nvrtc/`, lock files, entries currently in use by concurrent checks, and the entry just written (even when larger than the cap) are never evicted.
+
+A CPU check caches Cranelift-compiled code in `code/` so repeat checks map it instead of recompiling. `code/` shares the unified cache cap; `WARPSPEC_CODE_CACHE_MAX` optionally sets a separate cap for `code/` (`0` turns the code cache off).
 
 ### Locking
 
-Every `warpspec` process that uses the cache, such as a running check or `install-nvrtc`, holds a shared lock on `cache.lock` in it. `clean` and `prune` need that lock to themselves, so while anything else holds it they delete nothing and exit 1 with a message saying the cache is in use. `clean` also skips `nvrtc/` while an NVRTC install holds `nvrtc/install.lock`, and exits 1 after cleaning the other areas.
+Every `warpspec` process that uses the cache, such as a running check or `install-nvrtc`, holds a shared lock on `cache.lock` in it. `clean` and `prune` need that lock to themselves, so while anything else holds it they delete nothing and exit 1 with a message saying the cache is in use. `clean` also skips `nvrtc/` while an NVRTC install holds `nvrtc/install.lock`, and exits 1 after cleaning the other areas. Write-time eviction serializes on `evict.lock` and checks active locks (`build.lock`, `runtime-<hash>.lock`, `code/write.lock`, and shared locks on open model files) so concurrent checks do not evict entries in use.
 
 ## Exit codes
 

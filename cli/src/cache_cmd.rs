@@ -4,8 +4,9 @@
 //! An entry is one child of an area's top-level directory (`models/<key>/`, `inputs/<key>.json`,
 //! `targets/<hash>/`, `nvrtc/<release>/`, ...) or a top-level file such as a lock. Only an entry
 //! named as warpspec names it belongs to an area (`cache::child_area`); anything else, such as
-//! a user's file under `models/` or a directory `--cache-dir` named by mistake, is `other`,
-//! which `clean` and `prune` never delete, as they never delete locks. Both take the cache's
+//! a user's file under `models/`, a symlink, or a directory `--cache-dir` named by mistake, is
+//! `other`, which `clean` and `prune` never delete, as they never delete locks or `nvrtc/`
+//! (unless `--nvrtc` / `--all` is passed to `clean`). Both `clean` and `prune` take the cache's
 //! in-use lock exclusively first, and refuse while any check holds it.
 //!
 //! An entry's size is the apparent size of every file under it, without following symlinks,
@@ -20,7 +21,11 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::Serialize;
 
-use crate::cache::{self, Area, Maintenance};
+use crate::cache::{
+    self, ActiveVersions, Area, CacheLimit, CachePolicy, FileKind, Maintenance, Retention,
+};
+
+pub use crate::cache::parse_bytes;
 
 /// The cache root as the commands find it: absent, or a directory. A path that exists as
 /// anything else, or a symlink to nothing, is refused when parsed
@@ -74,6 +79,9 @@ pub struct Entry {
     pub area: Area,
     /// The top-level name it is under, or is
     pub top: String,
+    /// The entry's own file or directory name
+    pub name: String,
+    pub kind: FileKind,
     pub path: PathBuf,
     pub bytes: u64,
     pub files: u64,
@@ -92,21 +100,25 @@ pub fn scan(root: &Root) -> io::Result<Vec<Entry>> {
         let top = item.file_name().to_string_lossy().into_owned();
         let path = item.path();
         // not followed: a symlink is one entry of its own
-        let is_dir = item.file_type()?.is_dir();
-        match (is_dir, Area::of_dir(&top)) {
+        let kind = FileKind::of(item.file_type()?);
+        match (kind, Area::of_dir(&top)) {
             // an area directory holds one entry per child
-            (true, Some(_)) => {
+            (FileKind::Dir, Some(_)) => {
                 for child in std::fs::read_dir(&path)? {
                     let child = child?;
                     let name = child.file_name().to_string_lossy().into_owned();
-                    let area = cache::child_area(&top, &path, &name, child.file_type()?.is_dir());
-                    entries.push(entry(area, top.clone(), child.path()));
+                    let child_kind = FileKind::of(child.file_type()?);
+                    let area = cache::child_area(&top, &path, &name, child_kind);
+                    entries.push(entry(area, top.clone(), name, child_kind, child.path()));
                 }
             }
-            (true, None) => entries.push(entry(Area::Other, top, path)),
-            (false, _) => {
+            (FileKind::Dir, None) => entries.push(entry(Area::Other, top.clone(), top, kind, path)),
+            (FileKind::File, _) => {
                 let area = Area::of_file(&top);
-                entries.push(entry(area, top, path));
+                entries.push(entry(area, top.clone(), top, kind, path));
+            }
+            (FileKind::Special, _) => {
+                entries.push(entry(Area::Other, top.clone(), top, kind, path));
             }
         }
     }
@@ -114,54 +126,23 @@ pub fn scan(root: &Root) -> io::Result<Vec<Entry>> {
     Ok(entries)
 }
 
-fn entry(area: Area, top: String, path: PathBuf) -> Entry {
-    let mut e = Entry {
+fn entry(area: Area, top: String, name: String, kind: FileKind, path: PathBuf) -> Entry {
+    let metrics = cache::evict::measure_entry(&path);
+    Entry {
         area,
         top,
+        name,
+        kind,
         path,
-        bytes: 0,
-        files: 0,
-        modified: None,
-    };
-    walk(&e.path.clone(), &mut e);
-    // an entry with no files has only its directory's time
-    if e.modified.is_none() {
-        e.modified = std::fs::symlink_metadata(&e.path)
-            .and_then(|m| m.modified())
-            .ok();
-    }
-    e
-}
-
-/// Adds the files under `path` to `e`, skipping what cannot be read or vanishes meanwhile.
-/// Only files' times count, since a directory's changes whenever an entry is added to it
-fn walk(path: &Path, e: &mut Entry) {
-    let Ok(meta) = std::fs::symlink_metadata(path) else {
-        return;
-    };
-    if meta.is_dir() {
-        if let Ok(rd) = std::fs::read_dir(path) {
-            for child in rd.flatten() {
-                walk(&child.path(), e);
-            }
-        }
-        return;
-    }
-    e.files += 1;
-    e.bytes += meta.len();
-    if let Ok(m) = meta.modified() {
-        e.modified = Some(e.modified.map_or(m, |old| old.max(m)));
+        bytes: metrics.bytes,
+        files: metrics.files,
+        modified: metrics.modified,
     }
 }
 
 /// Whether `e` is a generated model, `models/<key>/`
 fn is_model(e: &Entry) -> bool {
     e.area == Area::Models && e.top == cache::MODELS
-}
-
-/// Whether `e` is a model's compiled code, `code/<build>-<model>.wscode`
-fn is_code(e: &Entry) -> bool {
-    e.area == Area::Code
 }
 
 /// A time as seconds since the epoch and in RFC 3339 UTC
@@ -218,27 +199,6 @@ pub fn human_bytes(bytes: u64) -> String {
     format!("{v:.1} {}", UNITS[unit])
 }
 
-/// A byte count as `warpspec cache prune --max-bytes` takes it: a number of bytes, or one
-/// followed by K, M, G or T (powers of 1024, with an optional `iB` or `B`)
-pub fn parse_bytes(s: &str) -> Result<u64, String> {
-    let t = s.trim();
-    let digits = t.find(|c: char| !c.is_ascii_digit()).unwrap_or(t.len());
-    let (num, unit) = t.split_at(digits);
-    let n: u64 = num
-        .parse()
-        .map_err(|_| format!("{s:?} is not a byte count such as 500000000, 500M or 2G"))?;
-    let shift = match unit.trim().to_ascii_uppercase().as_str() {
-        "" | "B" => 0,
-        "K" | "KB" | "KIB" => 10,
-        "M" | "MB" | "MIB" => 20,
-        "G" | "GB" | "GIB" => 30,
-        "T" | "TB" | "TIB" => 40,
-        _ => return Err(format!("{s:?} has an unknown unit; use K, M, G or T")),
-    };
-    n.checked_mul(1u64 << shift)
-        .ok_or_else(|| format!("{s:?} is too large"))
-}
-
 /// `warpspec cache prune --max-age`: whole days, as a duration that fits
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MaxAge {
@@ -260,9 +220,37 @@ pub fn parse_days(s: &str) -> Result<MaxAge, String> {
     })
 }
 
+/// Configured cap state reported by `warpspec cache status`
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(tag = "mode", rename_all = "snake_case")]
+pub enum CapStatus {
+    Bounded { bytes: u64 },
+    Unlimited,
+    Invalid { error: String },
+}
+
+impl CapStatus {
+    fn from_result(res: Result<CacheLimit, String>) -> Self {
+        match res {
+            Ok(CacheLimit::Bytes(bytes)) => Self::Bounded { bytes },
+            Ok(CacheLimit::Unlimited) => Self::Unlimited,
+            Err(error) => Self::Invalid { error },
+        }
+    }
+
+    fn bytes(&self) -> Option<u64> {
+        match self {
+            Self::Bounded { bytes } => Some(*bytes),
+            Self::Unlimited | Self::Invalid { .. } => None,
+        }
+    }
+}
+
 #[derive(Debug, Serialize)]
 pub struct AreaStatus {
     pub name: &'static str,
+    /// Whether this area counts toward the managed cache cap and is subject to auto-eviction
+    pub managed: bool,
     /// The top-level directories (or files) its entries are in
     pub dirs: Vec<String>,
     pub bytes: u64,
@@ -275,12 +263,25 @@ pub struct Status {
     pub cache_dir: String,
     pub exists: bool,
     pub total_bytes: u64,
+    /// Bytes across all managed (auto-evictable) areas
+    pub managed_bytes: u64,
+    /// Bytes across non-evicted areas (`nvrtc/`, `tmp/`, `spill/`, locks, foreign files)
+    pub non_evicted_bytes: u64,
+    /// Bytes of downloaded NVRTC (`nvrtc/`), which auto-eviction and `prune` never remove
+    pub nvrtc_bytes: u64,
     pub total_files: u64,
     pub entries: u64,
     pub models: u64,
-    /// The budget `code/` keeps within (`WARPSPEC_CODE_CACHE_MAX`), None when the variable
-    /// does not parse
+    /// Configured total managed cache cap in bytes (`WARPSPEC_CACHE_MAX`, default 128 MiB),
+    /// None when set to `unlimited` or invalid
+    pub max_bytes: Option<u64>,
+    /// Full state of the configured total managed cache cap
+    pub cap: CapStatus,
+    /// Effective compiled-code budget (`code/`), None when unlimited or invalid
     pub code_max_bytes: Option<u64>,
+    /// Explicit `WARPSPEC_CODE_CACHE_MAX` setting when present in the environment
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub code_cap: Option<CapStatus>,
     pub oldest: Option<Stamp>,
     pub newest: Option<Stamp>,
     pub areas: Vec<AreaStatus>,
@@ -290,27 +291,63 @@ pub struct Status {
 pub fn status(root: &Root) -> io::Result<Status> {
     let entries = scan(root)?;
     let mut by_area: BTreeMap<Area, (u64, u64, u64, BTreeSet<String>)> = BTreeMap::new();
+    let mut managed_bytes = 0u64;
+    let mut non_evicted_bytes = 0u64;
+    let mut nvrtc_bytes = 0u64;
     for e in &entries {
         let a = by_area.entry(e.area).or_default();
-        a.0 += e.bytes;
-        a.1 += e.files;
-        a.2 += 1;
+        a.0 = a.0.saturating_add(e.bytes);
+        a.1 = a.1.saturating_add(e.files);
+        a.2 = a.2.saturating_add(1);
         let top = if e.area == Area::Locks && e.top.starts_with("runtime-") {
             cache::RUNTIME_LOCKS.to_string()
         } else {
             e.top.clone()
         };
         a.3.insert(top);
+        if e.area.is_managed() {
+            managed_bytes = managed_bytes.saturating_add(e.bytes);
+        } else {
+            non_evicted_bytes = non_evicted_bytes.saturating_add(e.bytes);
+            if e.area == Area::Nvrtc {
+                nvrtc_bytes = nvrtc_bytes.saturating_add(e.bytes);
+            }
+        }
     }
+    let total_res = CachePolicy::resolve_total(None);
+    let code_res = CachePolicy::resolve_code();
+    let cap = CapStatus::from_result(total_res.clone());
+    let max_bytes = cap.bytes();
+    let code_cap = match &code_res {
+        Ok(Some(limit)) => Some(CapStatus::from_result(Ok(*limit))),
+        Ok(None) => None,
+        Err(error) => Some(CapStatus::Invalid {
+            error: error.clone(),
+        }),
+    };
+    let code_max_bytes = match (total_res, code_res) {
+        (Ok(total), Ok(code)) => CachePolicy { total, code }.effective_code_bytes(),
+        _ => None,
+    };
     let times = entries.iter().filter_map(|e| e.modified);
     Ok(Status {
         cache_dir: shown(root.path()),
         exists: root.exists(),
-        total_bytes: entries.iter().map(|e| e.bytes).sum(),
-        total_files: entries.iter().map(|e| e.files).sum(),
+        total_bytes: entries
+            .iter()
+            .fold(0u64, |acc, e| acc.saturating_add(e.bytes)),
+        managed_bytes,
+        non_evicted_bytes,
+        nvrtc_bytes,
+        total_files: entries
+            .iter()
+            .fold(0u64, |acc, e| acc.saturating_add(e.files)),
         entries: entries.len() as u64,
         models: entries.iter().filter(|e| is_model(e)).count() as u64,
-        code_max_bytes: crate::zero_rustc::code_cache::max_bytes().ok(),
+        max_bytes,
+        cap,
+        code_max_bytes,
+        code_cap,
         oldest: times.clone().min().map(Stamp::of),
         newest: times.max().map(Stamp::of),
         areas: Area::ALL
@@ -319,6 +356,7 @@ pub fn status(root: &Root) -> io::Result<Status> {
                 let (bytes, files, entries, dirs) = by_area.remove(a)?;
                 Some(AreaStatus {
                     name: a.name(),
+                    managed: a.is_managed(),
                     dirs: dirs.into_iter().collect(),
                     bytes,
                     files,
@@ -331,8 +369,14 @@ pub fn status(root: &Root) -> io::Result<Status> {
 
 pub fn print_status(s: &Status) {
     println!("cache directory: {}", s.cache_dir);
+    let cap_text = match &s.cap {
+        CapStatus::Bounded { bytes } => format!("{} cap ({})", human_bytes(*bytes), cache::ENV_MAX),
+        CapStatus::Unlimited => format!("unlimited ({})", cache::ENV_MAX),
+        CapStatus::Invalid { error } => format!("invalid ({error})"),
+    };
     if !s.exists {
         println!("  (does not exist yet; `warpspec check` creates it)");
+        println!("managed cache cap: {cap_text}");
         return;
     }
     println!(
@@ -342,19 +386,35 @@ pub fn print_status(s: &Status) {
         s.entries,
         s.models
     );
-    let stamp = |t: &Option<Stamp>| t.as_ref().map_or("-", |t| t.utc.as_str()).to_string();
-    match s.code_max_bytes {
-        Some(max) => println!("compiled code budget: {}", human_bytes(max)),
-        None => println!(
-            "compiled code budget: {} does not parse",
+    println!("managed: {} / {cap_text}", human_bytes(s.managed_bytes));
+    if let Some(code_cap) = &s.code_cap {
+        let desc = match code_cap {
+            CapStatus::Bounded { bytes: 0 } => "off (0)".to_string(),
+            CapStatus::Bounded { bytes } => human_bytes(*bytes),
+            CapStatus::Unlimited => "unlimited".to_string(),
+            CapStatus::Invalid { error } => format!("invalid ({error})"),
+        };
+        println!(
+            "compiled code cap ({}): {desc}",
             crate::zero_rustc::code_cache::ENV_MAX
-        ),
+        );
     }
+    println!(
+        "non-evicted: {} (nvrtc: {}, never evicted)",
+        human_bytes(s.non_evicted_bytes),
+        human_bytes(s.nvrtc_bytes)
+    );
+    let stamp = |t: &Option<Stamp>| t.as_ref().map_or("-", |t| t.utc.as_str()).to_string();
     println!("oldest entry: {}", stamp(&s.oldest));
     println!("newest entry: {}", stamp(&s.newest));
     for a in &s.areas {
+        let tag = if a.managed {
+            "managed"
+        } else {
+            "never evicted"
+        };
         println!(
-            "  {:<8} {:>10}  {:>6} entries ({})",
+            "  {:<8} {:>10}  {:>6} entries ({}) [{tag}]",
             a.name,
             human_bytes(a.bytes),
             a.entries,
@@ -384,6 +444,7 @@ impl CleanSelection {
             Area::Build,
             Area::Runtime,
             Area::Kernels,
+            Area::Digests,
             Area::Nvrtc,
             Area::Scratch,
         ];
@@ -499,7 +560,10 @@ pub fn clean(root: &Root, areas: &[Area]) -> io::Result<Clean> {
         let _ = std::fs::remove_dir(dir.join(top));
     }
     out.removed_count = out.removed.len() as u64;
-    out.freed_bytes = out.removed.iter().map(|r| r.bytes).sum();
+    out.freed_bytes = out
+        .removed
+        .iter()
+        .fold(0u64, |acc, r| acc.saturating_add(r.bytes));
     Ok(out)
 }
 
@@ -524,8 +588,16 @@ fn nvrtc_lock(dir: &Path) -> io::Result<Option<Maintenance>> {
 fn remove(e: &Entry, removed: &mut Vec<Removed>, failed: &mut Vec<Failed>) -> bool {
     debug_assert!(!matches!(e.area, Area::Locks | Area::Other));
     let res = match std::fs::symlink_metadata(&e.path) {
+        Ok(m) if m.is_symlink() => Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "refusing to remove a symlink",
+        )),
         Ok(m) if m.is_dir() => std::fs::remove_dir_all(&e.path),
-        Ok(_) => std::fs::remove_file(&e.path),
+        Ok(m) if m.is_file() => std::fs::remove_file(&e.path),
+        Ok(_) => Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "refusing to remove a non-regular file",
+        )),
         Err(err) => Err(err),
     };
     match res {
@@ -569,7 +641,7 @@ pub fn print_clean(c: &Clean) {
     );
 }
 
-/// Which model and compiled code entries `warpspec cache prune` keeps
+/// Which managed cache entries `warpspec cache prune` keeps
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Limit {
     /// Those used within this long
@@ -600,8 +672,11 @@ impl Prune {
     }
 }
 
-/// Removes model and compiled code entries from the cache at `root`, least recently used
-/// first, until the rest are within `limit`; with `dry_run`, only says which
+/// Removes managed cache entries (`models/`, `code/`, `inputs/`, `ptx/`, `cuda/`, `digests/`,
+/// `targets/`, `target-oxide/`, legacy `target/`, stale `runtime/` and `bundled/`) from the
+/// cache at `root` until the rest fit `limit`, never touching `nvrtc/`, active
+/// `runtime/`/`bundled/`, `tmp/`, `spill/`, locks or foreign files; with `dry_run`, only says
+/// which
 pub fn prune(root: &Root, limit: Limit, dry_run: bool, now: SystemTime) -> io::Result<Prune> {
     let (max_age_days, max_bytes) = match limit {
         Limit::MaxAge(a) => (Some(a.days), None),
@@ -630,15 +705,37 @@ pub fn prune(root: &Root, limit: Limit, dry_run: bool, now: SystemTime) -> io::R
         },
         _ => None,
     };
-    let mut models: Vec<Entry> = scan(root)?
+    let versions = ActiveVersions::current();
+    let mut candidates: Vec<(Retention, Entry)> = scan(root)?
         .into_iter()
-        .filter(|e| is_model(e) || is_code(e))
+        .filter_map(|e| {
+            let parent = e.path.parent().unwrap_or(root.path());
+            let (_, retention) =
+                cache::classify_child(&e.top, parent, &e.name, e.kind, e.modified, now, &versions);
+            retention.is_prunable().then_some((retention, e))
+        })
         .collect();
-    // least recently used first; an entry with no readable time goes first
-    models.sort_by_key(|e| (e.modified, e.path.clone()));
-    let mut total: u64 = models.iter().map(|e| e.bytes).sum();
+    // for byte limits, stale version entries go first, then least recently used;
+    // for age limits, least recently used first (unreadable times first)
+    match limit {
+        Limit::MaxBytes(_) => candidates.sort_by(|(ra, a), (rb, b)| {
+            (*ra != Retention::StaleVersion)
+                .cmp(&(*rb != Retention::StaleVersion))
+                .then_with(|| a.modified.cmp(&b.modified))
+                .then_with(|| a.path.cmp(&b.path))
+        }),
+        Limit::MaxAge(_) => candidates.sort_by(|(_, a), (_, b)| {
+            a.modified
+                .cmp(&b.modified)
+                .then_with(|| a.path.cmp(&b.path))
+        }),
+    }
+    let mut total: u64 = candidates
+        .iter()
+        .fold(0u64, |acc, (_, e)| acc.saturating_add(e.bytes));
     let cutoff = |age: Duration| now.checked_sub(age).unwrap_or(UNIX_EPOCH);
-    for e in models {
+    let mut removed_legacy = false;
+    for (_, e) in candidates {
         let evict = match limit {
             Limit::MaxAge(a) => e.modified.is_none_or(|m| m < cutoff(a.age)),
             Limit::MaxBytes(max) => total > max,
@@ -651,14 +748,23 @@ pub fn prune(root: &Root, limit: Limit, dry_run: bool, now: SystemTime) -> io::R
                 remove(&e, &mut out.removed, &mut out.failed)
             };
         if gone {
-            total -= e.bytes;
+            total = total.saturating_sub(e.bytes);
+            if !dry_run && e.top == cache::LEGACY_TARGET {
+                removed_legacy = true;
+            }
         } else {
-            out.remaining_count += 1;
-            out.remaining_bytes += e.bytes;
+            out.remaining_count = out.remaining_count.saturating_add(1);
+            out.remaining_bytes = out.remaining_bytes.saturating_add(e.bytes);
         }
     }
+    if removed_legacy && let Root::Dir(dir) = root {
+        let _ = std::fs::remove_dir(dir.join(cache::LEGACY_TARGET));
+    }
     out.removed_count = out.removed.len() as u64;
-    out.freed_bytes = out.removed.iter().map(|r| r.bytes).sum();
+    out.freed_bytes = out
+        .removed
+        .iter()
+        .fold(0u64, |acc, r| acc.saturating_add(r.bytes));
     Ok(out)
 }
 
@@ -722,6 +828,7 @@ mod tests {
     fn clean_keeps_nvrtc_unless_asked() {
         let default = CleanSelection::default().areas();
         assert!(default.contains(&Area::Models) && default.contains(&Area::Build));
+        assert!(default.contains(&Area::Digests));
         assert!(!default.contains(&Area::Nvrtc));
         let all = CleanSelection {
             all: true,

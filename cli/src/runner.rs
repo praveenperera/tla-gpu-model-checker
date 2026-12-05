@@ -235,7 +235,7 @@ pub fn ensure(plan: &BuildPlan) -> Result<Runner, BuildError> {
 
     let io =
         |what: &str, e: color_eyre::Report| Stop::new(StopKind::Build, format!("{what}: {e:#}"));
-    let _lock = plan
+    let lock = plan
         .cache
         .build_lock(|| {
             if plan.progress {
@@ -333,6 +333,16 @@ pub fn ensure(plan: &BuildPlan) -> Result<Runner, BuildError> {
         )
     })?;
     cache::copy_atomic(&built, &bin).map_err(|e| io("store the runner", e))?;
+    plan.cache.protect(plan.model_dir);
+    plan.cache.protect(&target);
+    plan.cache
+        .protect(&plan.cache.runtime_dir(crate::runtime::hash()));
+    if let Some(tc) = plan.gpu {
+        plan.cache.protect(&plan.cache.oxide_target_dir(&tc.arch));
+    }
+    // release build.lock before evicting so eviction can take its non-blocking shared guard
+    drop(lock);
+    plan.cache.evict();
     Ok(Runner {
         path: bin,
         cached: false,
@@ -602,7 +612,13 @@ pub fn run(exe: &Exe, plan: &RunPlan) -> Result<RunOutput, Stop> {
 /// run there: not for a search that saves checkpoints, which pauses on Ctrl-C and so keeps a
 /// process of its own. None when the run is the child's, or the output could not be captured
 fn run_in_process(exe: &Exe, plan: &RunPlan, cmd: &Command) -> Option<RunOutput> {
-    let Exe::Zero { model, cache, .. } = exe else {
+    let Exe::Zero {
+        model,
+        cache,
+        cache_max,
+        ..
+    } = exe
+    else {
         return None;
     };
     let checkpointing = matches!(&plan.search, Search::Bfs(b) if b.checkpoint.is_some());
@@ -622,7 +638,7 @@ fn run_in_process(exe: &Exe, plan: &RunPlan, cmd: &Command) -> Option<RunOutput>
         _ => Vec::new(),
     };
     let pid = std::process::id();
-    let run = || crate::zero_rustc::inproc::run(model, cache.as_deref(), args);
+    let run = || crate::zero_rustc::inproc::run(model, cache.as_deref(), *cache_max, args);
     let out = if spills.is_empty() {
         run()
     } else {
@@ -754,6 +770,7 @@ pub enum Exe {
         warpspec: PathBuf,
         model: ZeroModel,
         cache: Option<PathBuf>,
+        cache_max: Option<cache::CacheLimit>,
     },
 }
 
@@ -776,6 +793,7 @@ impl Exe {
                 warpspec,
                 model,
                 cache,
+                cache_max,
             } => {
                 let mut lead = vec![
                     "__runner".into(),
@@ -786,6 +804,9 @@ impl Exe {
                 ];
                 if let Some(c) = cache {
                     lead.extend(["--code-cache".into(), c.clone().into_os_string()]);
+                }
+                if let Some(m) = cache_max {
+                    lead.extend(["--cache-max".into(), m.as_arg().into()]);
                 }
                 lead.push("--".into());
                 (warpspec, lead, vec!["--installed".into()])

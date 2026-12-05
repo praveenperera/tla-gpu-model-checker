@@ -8,27 +8,26 @@
 //! the model's generated Rust, its IR and its description. The file is stamped with the whole
 //! name, so one renamed, cut short or corrupted is refused and replaced
 //!
-//! The cache keeps within a budget, [`DEFAULT_MAX`] or `WARPSPEC_CODE_CACHE_MAX`. Only a write
-//! tidies it: it removes every file of another build, then the least recently used files until
-//! the rest fit. A hit reads its one file and nothing else, touching its time at most once an
-//! hour so the least recently used order holds
+//! `code/` is part of the unified managed cache (`WARPSPEC_CACHE_MAX`, default 128 MiB) and
+//! also honors an optional per-area budget `WARPSPEC_CODE_CACHE_MAX` (`0` turns the code cache
+//! off). Only a write tidies: a hit reads its one file and nothing else, touching its time at
+//! most once an hour so the least recently used order holds
 
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, SystemTime};
+use std::sync::{Arc, Mutex};
+use std::time::SystemTime;
 
 use sha2::{Digest, Sha256};
 use warpspec_cranelift::wscode::{Artifact, FORMAT};
 
+use crate::cache::{self, ActiveVersions, CacheLimit, CachePolicy, FileKind, PARTIAL_AGE};
+
 include!(concat!(env!("OUT_DIR"), "/code_build.rs"));
 
-/// The budget's variable: bytes, with an optional K, M, G or T suffix; 0 turns the cache off
+/// Optional per-area budget for `code/`: bytes with an optional K, M, G or T suffix,
+/// `unlimited`, or `0` to turn the code cache off
 pub const ENV_MAX: &str = "WARPSPEC_CODE_CACHE_MAX";
-/// The budget without `WARPSPEC_CODE_CACHE_MAX`: 512 MiB, thousands of compiled models
-pub const DEFAULT_MAX: u64 = 512 << 20;
-/// How stale a hit's time may grow before the hit touches it
-const TOUCH_AFTER: Duration = Duration::from_secs(3600);
-/// How old a partial file must be before a write takes it for one a dead process left
-const PARTIAL_AGE: Duration = Duration::from_secs(3600);
 const SUFFIX: &str = ".wscode";
 /// The lock in `code/` a write holds while it files its model and tidies, so two writers never
 /// both count the other's new file over the budget and evict it
@@ -38,11 +37,13 @@ pub const LOCK: &str = "write.lock";
 /// allocate for
 const MAX_FILE: u64 = 256 << 20;
 
-/// The `code/` directory of a cache and the budget it keeps to
+/// The `code/` directory of a cache and the policy it keeps to
 #[derive(Clone, Debug)]
 pub struct CodeCache {
+    root: PathBuf,
     dir: PathBuf,
-    max: u64,
+    policy: CachePolicy,
+    active: Arc<Mutex<BTreeSet<PathBuf>>>,
 }
 
 /// What a file of the cache is named by
@@ -73,6 +74,11 @@ impl Key {
     }
 }
 
+/// Current process's `<build>` tag when Cranelift supports this CPU target
+pub fn current_build_tag() -> Option<&'static str> {
+    build_tag().ok()
+}
+
 /// `<build>`: the file format, the model ABI, this build and the CPU target, once per process
 fn build_tag() -> Result<&'static str, String> {
     static TAG: std::sync::OnceLock<Result<String, String>> = std::sync::OnceLock::new();
@@ -100,50 +106,75 @@ fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-/// The budget `WARPSPEC_CODE_CACHE_MAX` sets, or the default
-pub fn max_bytes() -> Result<u64, String> {
-    match std::env::var(ENV_MAX) {
-        Ok(v) if !v.trim().is_empty() => {
-            crate::cache_cmd::parse_bytes(v.trim()).map_err(|e| format!("{ENV_MAX}={v}: {e}"))
-        }
-        _ => Ok(DEFAULT_MAX),
-    }
-}
-
 /// What a write removed to keep the cache tidy
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Tidied {
     /// Files of another build, or partial files a dead process left
     pub stale: u64,
-    /// Files of this build removed, least recently used first, to fit the budget
+    /// Files removed, least recently used first, to fit the budget
     pub evicted: u64,
     pub freed_bytes: u64,
 }
 
 impl CodeCache {
-    /// The code cache of the cache at `root`, keeping to the budget the environment sets
-    pub fn new(root: &Path) -> Result<Self, String> {
-        Ok(CodeCache {
-            dir: root.join(crate::cache::CODE),
-            max: max_bytes()?,
-        })
+    /// The code cache of the cache at `root`, keeping to the policy resolved from `total_flag`
+    /// and the environment
+    pub fn new(root: &Path, total_flag: Option<CacheLimit>) -> Result<Self, String> {
+        let policy = CachePolicy::resolve(total_flag)?;
+        Ok(Self::with_shared(
+            root.to_path_buf(),
+            policy,
+            Arc::new(Mutex::new(BTreeSet::new())),
+        ))
+    }
+
+    /// Shares the parent [`cache::Cache`]'s root, policy and active-entry protection set
+    pub fn with_shared(
+        root: PathBuf,
+        policy: CachePolicy,
+        active: Arc<Mutex<BTreeSet<PathBuf>>>,
+    ) -> Self {
+        let dir = root.join(cache::CODE);
+        Self {
+            root,
+            dir,
+            policy,
+            active,
+        }
+    }
+
+    /// Marks the cache entry containing `path` as protected during write-time eviction
+    pub fn protect(&self, path: &Path) {
+        if let Some(entry_root) = cache::entry_root(&self.root, path) {
+            self.active
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .insert(entry_root);
+        }
     }
 
     fn path(&self, key: &Key) -> PathBuf {
         self.dir.join(key.file_name())
     }
 
-    /// The largest file this cache writes, and so reads: one larger than the whole budget is
-    /// never kept
+    fn is_disabled(&self) -> bool {
+        self.policy.code == Some(CacheLimit::Bytes(0))
+    }
+
+    /// The largest `.wscode` file this cache writes and reads: capped by `MAX_FILE`, and by
+    /// `WARPSPEC_CODE_CACHE_MAX` when explicitly set to a byte count
     fn file_limit(&self) -> u64 {
-        self.max.min(MAX_FILE)
+        match self.policy.code {
+            Some(CacheLimit::Bytes(n)) => n.min(MAX_FILE),
+            None | Some(CacheLimit::Unlimited) => MAX_FILE,
+        }
     }
 
     /// The compiled model filed under `key`, or None when there is none or it is unreadable
     /// or larger than any this cache writes, which it removes for a write to replace. Reads
     /// that one file only, and at most [`MAX_FILE`] bytes of it
     pub fn get(&self, key: &Key) -> Option<Artifact> {
-        if self.max == 0 {
+        if self.is_disabled() {
             return None;
         }
         let path = self.path(key);
@@ -162,18 +193,8 @@ impl CodeCache {
         };
         match decoded {
             Ok(a) => {
-                let stale = meta
-                    .modified()
-                    .ok()
-                    .and_then(|m| SystemTime::now().duration_since(m).ok())
-                    .is_some_and(|age| age > TOUCH_AFTER);
-                if stale {
-                    // only orders the least recently used, so failing to touch it fails nothing
-                    let _ = std::fs::File::options()
-                        .write(true)
-                        .open(&path)
-                        .and_then(|f| f.set_modified(SystemTime::now()));
-                }
+                cache::touch_if_stale(&path, meta.modified().ok());
+                self.protect(&path);
                 Some(a)
             }
             Err(_) => {
@@ -183,9 +204,13 @@ impl CodeCache {
         }
     }
 
-    /// Files `artifact` under `key`, then tidies the cache, holding [`LOCK`] for both; a file
-    /// larger than the whole budget is not kept
+    /// Files `artifact` under `key`, then runs bounded write-time eviction across `code/` (when
+    /// `WARPSPEC_CODE_CACHE_MAX` is set) and across all managed cache areas (under
+    /// `WARPSPEC_CACHE_MAX`), holding `evict.lock` then `code/write.lock`
     pub fn put(&self, key: &Key, artifact: &Artifact) -> Result<Tidied, String> {
+        if self.is_disabled() {
+            return Ok(Tidied::default());
+        }
         let name = key.file_name();
         let bytes = artifact.encode(name.as_bytes())?;
         if bytes.len() as u64 > self.file_limit() {
@@ -198,8 +223,14 @@ impl CodeCache {
             .dir
             .join(format!("{name}.partial-{}", std::process::id()));
         std::fs::write(&tmp, &bytes).map_err(|e| format!("write {}: {e}", tmp.display()))?;
+
+        // strict lock order: evict.lock before code/write.lock
+        let evict_lock = cache::evict::lock_evict(&self.root).map_err(|e| {
+            let _ = std::fs::remove_file(&tmp);
+            format!("lock {}: {e}", self.root.join(cache::EVICT_LOCK).display())
+        })?;
         let lock_path = self.dir.join(LOCK);
-        let lock = std::fs::File::options()
+        let code_lock = std::fs::File::options()
             .create(true)
             .truncate(false)
             .write(true)
@@ -217,14 +248,41 @@ impl CodeCache {
                 path.display()
             ));
         }
-        let tidied = self.tidy(&name);
-        drop(lock);
+        self.protect(&path);
+
+        let mut tidied = if let Some(CacheLimit::Bytes(code_max)) = self.policy.code {
+            self.tidy_code(&name, code_max)
+        } else {
+            Tidied::default()
+        };
+
+        if let CacheLimit::Bytes(total_max) = self.policy.total {
+            let protected = self
+                .active
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .clone();
+            let ev = cache::evict::evict_locked(
+                &self.root,
+                total_max,
+                &protected,
+                &ActiveVersions::current(),
+                true,
+            );
+            tidied.stale = tidied.stale.saturating_add(ev.stale);
+            tidied.evicted = tidied.evicted.saturating_add(ev.lru);
+            tidied.freed_bytes = tidied.freed_bytes.saturating_add(ev.freed_bytes);
+        }
+
+        drop(code_lock);
+        drop(evict_lock);
         Ok(tidied)
     }
 
-    /// Removes other builds' files and dead writers' partial files, then this build's least
-    /// recently used files until the rest fit the budget, never `keep`
-    fn tidy(&self, keep: &str) -> Tidied {
+    /// Enforces an explicit `WARPSPEC_CODE_CACHE_MAX` sub-budget inside `code/`: removes other
+    /// builds' files and dead writers' partial files, then this build's least recently used
+    /// files until `code/` fits `code_max`, never removing `keep`
+    fn tidy_code(&self, keep: &str, code_max: u64) -> Tidied {
         let mut out = Tidied::default();
         let Ok(entries) = std::fs::read_dir(&self.dir) else {
             return out;
@@ -234,12 +292,18 @@ impl CodeCache {
         let mut ours: Vec<(SystemTime, u64, PathBuf)> = Vec::new();
         let mut total = 0u64;
         for e in entries.flatten() {
+            let Ok(ft) = e.file_type() else {
+                continue;
+            };
+            if FileKind::of(ft) != FileKind::File {
+                continue;
+            }
             let name = e.file_name().to_string_lossy().into_owned();
             let Some(parsed) = parse_name(&name) else {
                 // not a file this cache writes
                 continue;
             };
-            let Ok(meta) = e.metadata() else {
+            let Ok(meta) = std::fs::symlink_metadata(e.path()) else {
                 continue;
             };
             let modified = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
@@ -251,13 +315,13 @@ impl CodeCache {
             };
             if stale {
                 if std::fs::remove_file(e.path()).is_ok() {
-                    out.stale += 1;
-                    out.freed_bytes += meta.len();
+                    out.stale = out.stale.saturating_add(1);
+                    out.freed_bytes = out.freed_bytes.saturating_add(meta.len());
                 }
                 continue;
             }
             if let Name::Code { .. } = parsed {
-                total += meta.len();
+                total = total.saturating_add(meta.len());
                 if name != keep {
                     ours.push((modified, meta.len(), e.path()));
                 }
@@ -265,16 +329,38 @@ impl CodeCache {
         }
         ours.sort();
         for (_, len, path) in ours {
-            if total <= self.max {
+            if total <= code_max {
                 break;
             }
             if std::fs::remove_file(&path).is_ok() {
-                total -= len;
-                out.evicted += 1;
-                out.freed_bytes += len;
+                total = total.saturating_sub(len);
+                out.evicted = out.evicted.saturating_add(1);
+                out.freed_bytes = out.freed_bytes.saturating_add(len);
             }
         }
         out
+    }
+}
+
+/// Classification of a managed file in `code/` against the current build tag
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CodeEntry {
+    Current,
+    StaleBuild,
+    Partial,
+}
+
+/// Classifies `name` in `code/` against `current_build`
+pub fn classify_entry(name: &str, current_build: Option<&str>) -> Option<CodeEntry> {
+    match parse_name(name)? {
+        Name::Partial => Some(CodeEntry::Partial),
+        Name::Code { build } => {
+            if current_build.is_some_and(|cur| build != cur) {
+                Some(CodeEntry::StaleBuild)
+            } else {
+                Some(CodeEntry::Current)
+            }
+        }
     }
 }
 

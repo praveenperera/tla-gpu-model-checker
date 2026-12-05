@@ -28,6 +28,8 @@ fn bare(args: &[&str]) -> Command {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_warpspec"));
     cmd.args(args)
         .env_remove("WARPSPEC_CACHE_DIR")
+        .env_remove("WARPSPEC_CACHE_MAX")
+        .env_remove("WARPSPEC_CODE_CACHE_MAX")
         .env_remove("WARPSPEC_GEN")
         .env_remove("WARPSPEC_NO_GPU");
     cmd
@@ -136,24 +138,36 @@ fn status_reports_a_populated_cache_by_area() {
     let v = json(&o);
     assert_eq!(v["cache_dir"], t.path().to_str().unwrap());
     assert_eq!(v["total_bytes"], POPULATED_BYTES);
+    assert_eq!(v["managed_bytes"], POPULATED_BYTES - 7000 - 10 - 5);
+    assert_eq!(v["non_evicted_bytes"], 7000 + 10 + 5);
+    assert_eq!(v["nvrtc_bytes"], 7000);
+    assert_eq!(v["max_bytes"], 128u64 << 20);
+    assert_eq!(v["cap"]["mode"], "bounded");
+    assert_eq!(v["cap"]["bytes"], 128u64 << 20);
     assert_eq!(v["total_files"], 13);
     assert_eq!(v["models"], 3);
     // three models and a record, a target, a kernel, an NVRTC, a scratch dir, two locks and
     // the stray file
     assert_eq!(v["entries"], 11);
     let models = area(&v, "models");
+    assert_eq!(models["managed"], true);
     assert_eq!(models["bytes"], 1000 + 24 + 2000 + 4000 + 500 + 100);
     assert_eq!(models["entries"], 4);
     assert_eq!(models["dirs"], serde_json::json!(["inputs", "models"]));
     assert_eq!(area(&v, "build")["bytes"], 8000);
+    assert_eq!(area(&v, "build")["managed"], true);
     assert_eq!(area(&v, "kernels")["bytes"], 300);
+    assert_eq!(area(&v, "kernels")["managed"], true);
     assert_eq!(area(&v, "nvrtc")["bytes"], 7000);
+    assert_eq!(area(&v, "nvrtc")["managed"], false);
     assert_eq!(area(&v, "locks")["entries"], 2);
+    assert_eq!(area(&v, "locks")["managed"], false);
     assert_eq!(
         area(&v, "locks")["dirs"],
         serde_json::json!(["build.lock", "runtime-*.lock"])
     );
     assert_eq!(area(&v, "other")["bytes"], 5);
+    assert_eq!(area(&v, "other")["managed"], false);
 
     let now = SystemTime::now()
         .duration_since(SystemTime::UNIX_EPOCH)
@@ -169,6 +183,8 @@ fn status_reports_a_populated_cache_by_area() {
     ok(&o);
     let text = stdout(&o);
     assert!(text.contains("3 models"), "{text}");
+    assert!(text.contains("128.0 MiB cap"), "{text}");
+    assert!(text.contains("non-evicted:"), "{text}");
     assert!(text.contains("nvrtc"), "{text}");
     assert!(text.contains("oldest entry: "), "{text}");
 }
@@ -189,10 +205,12 @@ fn removed_names(v: &Value) -> Vec<String> {
 }
 
 #[test]
-fn prune_by_bytes_evicts_least_recently_used_models() {
+fn prune_by_bytes_evicts_stale_and_least_recently_used_managed_entries() {
     let t = populated();
     let models = t.path().join("models");
-    // the models take 7524 bytes; under 5000 only the newest (4500) stays
+    // managed prunable entries total 15924 bytes: stale target (8000), OLD (1024, 30d),
+    // INPUT (100, 30d), MID (2000, 10d), ptx (300, 5d), NEW (4500, 1d). Under 5000, the stale
+    // target goes first, then the oldest entries until ptx (300) + NEW (4500) = 4800 remain
     let o = cache(
         &[
             "cache",
@@ -207,21 +225,31 @@ fn prune_by_bytes_evicts_least_recently_used_models() {
     ok(&o);
     let v = json(&o);
     assert_eq!(v["dry_run"], true);
-    assert_eq!(removed_names(&v), [OLD, MID]);
-    assert_eq!(v["freed_bytes"], 1024 + 2000);
-    assert_eq!(v["remaining_count"], 1);
-    assert_eq!(v["remaining_bytes"], 4500);
+    let removed = removed_names(&v);
+    assert_eq!(removed[0], "0123456789abcdef", "{removed:?}");
+    assert_eq!(removed.len(), 4, "{removed:?}");
+    assert!(removed.contains(&OLD.to_string()));
+    assert!(removed.contains(&MID.to_string()));
+    assert!(removed.iter().any(|n| n.ends_with(".json")));
+    assert_eq!(v["freed_bytes"], 8000 + 1024 + 100 + 2000);
+    assert_eq!(v["remaining_count"], 2);
+    assert_eq!(v["remaining_bytes"], 4800);
     assert!(models.join(OLD).exists() && models.join(MID).exists());
+    assert!(t.path().join(TARGET).exists() && t.path().join(INPUT).exists());
 
     let o = cache(&["cache", "prune", "--max-bytes", "5000"], t.path());
     ok(&o);
-    assert!(stdout(&o).contains("removed 2 entries"), "{}", stdout(&o));
+    assert!(stdout(&o).contains("removed 4 entries"), "{}", stdout(&o));
     assert!(!models.join(OLD).exists());
     assert!(!models.join(MID).exists());
+    assert!(!t.path().join(TARGET).exists());
+    assert!(!t.path().join(INPUT).exists());
     assert!(models.join(NEW).join("zero/abc/model.c").exists());
-    // pruning touches only models
-    assert!(t.path().join(TARGET).exists());
-    assert!(t.path().join(INPUT).exists());
+    assert!(t.path().join("ptx/0123456789abcdef0123.ptx").exists());
+    // nvrtc, tmp, locks and foreign files are never pruned
+    assert!(t.path().join(NVRTC).exists());
+    assert!(t.path().join("tmp/gen-123-456-0/x").exists());
+    assert!(t.path().join("notes.txt").exists());
 
     // within the limit already: nothing to do
     let o = cache(&["cache", "prune", "--max-bytes", "1M", "--json"], t.path());
@@ -232,18 +260,27 @@ fn prune_by_bytes_evicts_least_recently_used_models() {
 }
 
 #[test]
-fn prune_by_age_evicts_models_unused_that_long() {
+fn prune_by_age_evicts_managed_entries_unused_that_long() {
     let t = populated();
     let o = cache(&["cache", "prune", "--max-age", "7", "--json"], t.path());
     ok(&o);
     let v = json(&o);
     assert_eq!(v["max_age_days"], 7);
-    assert_eq!(removed_names(&v), [OLD, MID]);
-    assert_eq!(v["removed_count"], 2);
-    assert_eq!(v["freed_bytes"], 3024);
+    let removed = removed_names(&v);
+    assert_eq!(removed.len(), 3, "{removed:?}");
+    assert!(removed.contains(&OLD.to_string()));
+    assert!(removed.contains(&MID.to_string()));
+    assert!(removed.iter().any(|n| n.ends_with(".json")));
+    assert_eq!(v["removed_count"], 3);
+    assert_eq!(v["freed_bytes"], 3024 + 100);
     let models = t.path().join("models");
     assert!(!models.join(OLD).exists() && !models.join(MID).exists());
+    assert!(!t.path().join(INPUT).exists());
     assert!(models.join(NEW).exists());
+    assert!(t.path().join(TARGET).exists());
+    assert!(t.path().join("ptx/0123456789abcdef0123.ptx").exists());
+    // nvrtc is 20 days old and is never pruned
+    assert!(t.path().join(NVRTC).exists());
 
     let o = bare(&["cache", "prune", "--max-age", "1", "--max-bytes", "1"])
         .output()
@@ -354,10 +391,12 @@ fn clean_and_prune_delete_only_what_warpspec_wrote() {
     let o = cache(&["cache", "prune", "--max-bytes", "0", "--json"], d);
     ok(&o);
     let v = json(&o);
-    assert_eq!(removed_names(&v), [OLD, MID, NEW]);
+    assert_eq!(v["removed_count"], 6, "{v}");
     for f in foreign {
         assert!(d.join(f).exists(), "prune removed {f}");
     }
+    assert!(d.join(NVRTC).exists(), "prune removed nvrtc");
+    assert!(d.join("tmp/gen-123-456-0/x").exists(), "prune removed tmp");
 
     let o = cache(&["cache", "status", "--json"], d);
     ok(&o);

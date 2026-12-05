@@ -158,6 +158,7 @@ pub struct CheckOptions {
     /// `--continue`: search on past every failure and report them all
     pub continue_search: bool,
     pub cache_dir: Option<PathBuf>,
+    pub cache_max: Option<cache::CacheLimit>,
     pub no_cache: bool,
     /// Compile and cache the runner without running it
     pub build_only: bool,
@@ -700,7 +701,8 @@ pub(crate) fn prepare(
         return Err(usage(format!("--lib {} is not a directory", dir.display())));
     }
     let gen_bin = generator::locate()?;
-    let cache = Cache::locate(opts.cache_dir.as_deref()).map_err(|e| usage(format!("{e:#}")))?;
+    let cache = Cache::locate_with(opts.cache_dir.as_deref(), opts.cache_max)
+        .map_err(|e| usage(format!("{e:#}")))?;
     let bundled =
         runtime::bundled(&cache).map_err(|e| Stop::new(StopKind::Build, format!("{e:#}")))?;
     *after = Some(AfterCheck {
@@ -884,12 +886,13 @@ pub(crate) fn prepare(
     let pipelines =
         (!opts.no_cache).then(|| cache.model_dir(&crate::metal::cache_key(&generated.digest)));
     #[cfg(all(feature = "metal", target_os = "macos"))]
-    let (backend, metal_found) =
-        match crate::metal::stage(opts, &files.msl, &model_src, pipelines, report, backend)? {
-            crate::metal::Stage::Done(v) => return Ok(Prep::Done(v)),
-            crate::metal::Stage::Then(b) => (b, None),
-            crate::metal::Stage::Trace(f) => (Backend::Cpu, Some(f)),
-        };
+    let (backend, metal_found) = match crate::metal::stage(
+        opts, &files.msl, &model_src, pipelines, report, backend, &cache,
+    )? {
+        crate::metal::Stage::Done(v) => return Ok(Prep::Done(v)),
+        crate::metal::Stage::Then(b) => (b, None),
+        crate::metal::Stage::Trace(f) => (Backend::Cpu, Some(f)),
+    };
     #[cfg(not(all(feature = "metal", target_os = "macos")))]
     let metal_found: Option<crate::cuda::Found> = None;
     // a GPU's failure stands through the CPU rerun that traces it, whichever GPU found it
@@ -919,10 +922,19 @@ pub(crate) fn prepare(
         } else {
             cache.model_dir(&key)
         };
-        if !opts.no_cache
-            && let Err(stop) = store_model(&model_dir, &model_src, &inputs)
-        {
-            return without_trace(opts, report, cuda_found.as_ref(), stop, "").map(Prep::Done);
+        if !opts.no_cache {
+            match store_model(&model_dir, &model_src, &inputs) {
+                Ok(wrote) => {
+                    cache.protect_model(&model_dir);
+                    if wrote {
+                        cache.evict();
+                    }
+                }
+                Err(stop) => {
+                    return without_trace(opts, report, cuda_found.as_ref(), stop, "")
+                        .map(Prep::Done);
+                }
+            }
         }
 
         // a CUDA violation's trace, from the search's rerun or a simulation's replay, comes
@@ -1394,6 +1406,9 @@ fn zero_rustc_stage(
         }
         cache::copy_atomic(&lowered.description, &files.description)
             .map_err(|e| build(format!("{e:#}")))?;
+        if !opts.no_cache {
+            cache.evict();
+        }
     }
     let warpspec = match std::env::current_exe() {
         Ok(p) => p,
@@ -1409,15 +1424,9 @@ fn zero_rustc_stage(
         Err(e) => return Err(build(format!("find the warpspec executable: {e}"))),
     };
 
-    // --no-cache compiles the model afresh and keeps nothing; a budget that does not parse
-    // stops the check, as a bad flag would
-    let code = if opts.no_cache {
-        None
-    } else {
-        let c = zero_rustc::code_cache::CodeCache::new(&cache.root)
-            .map_err(|e| Stop::new(StopKind::Usage, e))?;
-        Some(c)
-    };
+    // --no-cache compiles the model afresh and keeps nothing; Cache::locate_with already
+    // parsed the cache budget once at startup
+    let code = (!opts.no_cache).then(|| cache.code_cache());
     match zero_rustc::jit::prepare(&files.rust, &files.description, code.as_ref()) {
         Ok((cached, seconds)) => Ok(ZeroStage::Run(Prepared {
             exe: Exe::Zero {
@@ -1427,6 +1436,7 @@ fn zero_rustc_stage(
                     description: files.description.clone(),
                 },
                 cache: code.is_some().then(|| cache.root.clone()),
+                cache_max: opts.cache_max,
             },
             cached,
             build_seconds: seconds,
@@ -1605,20 +1615,21 @@ fn recorded_arch(backend: &Backend, g: &Generated) -> Option<String> {
 }
 
 /// Keeps the generated model `model_src` in its cache directory `model_dir`, with the spec
-/// and cfg it came from
-fn store_model(model_dir: &Path, model_src: &Path, inputs: &Inputs) -> Result<(), Stop> {
+/// and cfg it came from; returns whether `model.rs` was newly written (cache miss)
+fn store_model(model_dir: &Path, model_src: &Path, inputs: &Inputs) -> Result<bool, Stop> {
     let build = |what: String| Stop::new(StopKind::Build, what);
     std::fs::create_dir_all(model_dir)
         .map_err(|e| build(format!("create {}: {e}", model_dir.display())))?;
     let stored = model_dir.join("model.rs");
-    if !stored.is_file() {
+    let wrote = !stored.is_file();
+    if wrote {
         cache::copy_atomic(model_src, &stored).map_err(|e| build(format!("{e:#}")))?;
     }
     let _ = std::fs::write(
         model_dir.join("source.txt"),
         format!("{}\n{}\n", inputs.spec.display(), inputs.cfg.display()),
     );
-    Ok(())
+    Ok(wrote)
 }
 
 /// A step of handing a GPU check's model to the CPU that stopped with `stop`: a GPU check's

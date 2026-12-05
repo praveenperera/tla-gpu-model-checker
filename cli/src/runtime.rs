@@ -81,6 +81,7 @@ pub fn shared(cache: &Cache) -> Result<SharedTree> {
     let hash = hash();
     let root = cache.runtime_dir(hash);
     if is_complete(&root) {
+        cache.protect(&root);
         return Ok(SharedTree { root });
     }
 
@@ -88,8 +89,11 @@ pub fn shared(cache: &Cache) -> Result<SharedTree> {
     // before another finished installing it never moves the new tree aside. std locks with
     // flock on Linux and macOS and LockFileEx on Windows, each held per open file, so threads
     // of one process that each open the lock exclude each other too
-    let _lock = cache.runtime_lock(hash)?;
+    let lock = cache.runtime_lock(hash)?;
     install(cache, &root, hash, shared_file, |_| {})?;
+    drop(lock);
+    cache.protect(&root);
+    cache.evict();
     Ok(SharedTree { root })
 }
 
@@ -98,10 +102,14 @@ pub fn bundled(cache: &Cache) -> Result<Bundled> {
     let hash = hash();
     let root = cache.bundled_dir(hash);
     if is_complete(&root) {
+        cache.protect(&root);
         return Ok(Bundled { root });
     }
-    let _lock = cache.runtime_lock(hash)?;
+    let lock = cache.runtime_lock(hash)?;
     install(cache, &root, hash, bundled_file, |_| {})?;
+    drop(lock);
+    cache.protect(&root);
+    cache.evict();
     Ok(Bundled { root })
 }
 
@@ -219,10 +227,7 @@ mod tests {
     use crate::cache::Cache;
 
     fn cache(dir: &Path) -> Cache {
-        Cache {
-            root: dir.to_path_buf(),
-            _in_use: None,
-        }
+        Cache::for_test(dir.to_path_buf())
     }
 
     /// A tree with the host sources but no marker, as a CI cache's cleanup leaves it
@@ -385,10 +390,7 @@ mod tests {
     #[test]
     fn the_bundled_tree_holds_only_the_generator_modules() {
         let dir = tempfile::tempdir().unwrap();
-        let cache = Cache {
-            root: dir.path().to_path_buf(),
-            _in_use: None,
-        };
+        let cache = Cache::for_test(dir.path().to_path_buf());
         let b = bundled(&cache).unwrap();
         assert!(b.modules_dir().join("Bags.tla").is_file());
         assert!(!b.root.join("host").exists());

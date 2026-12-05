@@ -61,7 +61,10 @@ pub fn warpspec(args: &[&str]) -> Command {
         .arg("--cache-dir")
         .arg(cache_dir())
         .env("WARPSPEC_GEN", generator())
+        // the shared test cache holds the rustc host target dir and every test's models
+        .env("WARPSPEC_CACHE_MAX", "2G")
         .env_remove("WARPSPEC_CACHE_DIR")
+        .env_remove("WARPSPEC_CODE_CACHE_MAX")
         .current_dir(repo());
     cmd
 }

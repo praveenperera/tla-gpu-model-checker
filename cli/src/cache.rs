@@ -4,35 +4,203 @@
 //! for one set of inputs, `digests/` the SHA-256 of the generator executable the input keys
 //! cover, and `targets/<hash>/` the cargo build directory every runner built from runtime
 //! `<hash>` shares, where the host library compiles once and a new model recompiles only the
-//! runner binary. `code/` holds the native code Cranelift compiled for each model, kept
-//! within a budget (`zero_rustc::code_cache`). `ptx/` and `cuda/` hold compiled GPU kernels, `target-oxide/` cuda-oxide's
-//! build directory, `nvrtc/` the NVRTC `warpspec install-nvrtc` downloads, `spill/` a search's
-//! spilled states and `tmp/` scratch space. [`Area`] and [`child_area`] sort these for
-//! `warpspec cache`, which deletes only entries named as warpspec names them
+//! runner binary. `code/` holds the native code Cranelift compiled for each model
+//! (`zero_rustc::code_cache`), `ptx/` and `cuda/` compiled GPU kernels, `target-oxide/`
+//! cuda-oxide's build directory, `nvrtc/` the NVRTC `warpspec install-nvrtc` downloads,
+//! `spill/` a search's spilled states and `tmp/` scratch space.
+//!
+//! All managed cache areas (`models/`, `inputs/`, `code/`, `targets/`, `target-oxide/`,
+//! `target/`, `runtime/`, `bundled/`, `ptx/`, `cuda/`, `digests/`) are kept within a unified
+//! budget (`DEFAULT_MAX` = 128 MiB, configurable via `WARPSPEC_CACHE_MAX` or `--cache-max`) by
+//! write-time-only auto-eviction ([`evict`]). Downloaded `nvrtc/`, active lock files, scratch
+//! and spill directories, active entries, and foreign files are never evicted
 
+pub mod evict;
+
+use std::collections::BTreeSet;
 use std::fs::File;
-use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::io::Read;
+use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime};
 
 use color_eyre::eyre::{Result, WrapErr, eyre};
 use sha2::{Digest, Sha256};
 
 use crate::generator::Generated;
+use crate::zero_rustc::code_cache::{self, CodeCache, CodeEntry};
 
-/// The cache root and the directories under it
+/// Environment variable configuring the total managed cache cap (bytes with optional K, M, G, T
+/// suffix, `0`, or `unlimited`)
+pub const ENV_MAX: &str = "WARPSPEC_CACHE_MAX";
+
+/// Default total managed cache cap: 128 MiB
+pub const DEFAULT_MAX: u64 = 128 << 20;
+
+/// How old an entry's modification time may grow before a warm hit refreshes it
+pub const TOUCH_AFTER: Duration = Duration::from_secs(3600);
+
+/// How old a `.partial-<pid>` or `.<pid>.tmp` file must be before write-time eviction treats it
+/// as abandoned by a dead process
+pub const PARTIAL_AGE: Duration = Duration::from_secs(3600);
+
+/// Configured size cap for a cache area or the whole managed cache
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CacheLimit {
+    /// Keep managed entries at or below this many bytes (`0` evicts everything except protected
+    /// and active entries; for `WARPSPEC_CODE_CACHE_MAX`, `0` disables `code/`)
+    Bytes(u64),
+    /// Do not auto-evict by total size (`unlimited`)
+    Unlimited,
+}
+
+impl CacheLimit {
+    /// The default unified cap: 128 MiB
+    pub const DEFAULT: Self = Self::Bytes(DEFAULT_MAX);
+
+    /// Renders this limit as a CLI argument value (`--cache-max`)
+    pub fn as_arg(self) -> String {
+        match self {
+            Self::Bytes(n) => n.to_string(),
+            Self::Unlimited => "unlimited".to_string(),
+        }
+    }
+}
+
+/// Parsed cache size policy for a session, resolved once at the CLI boundary
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CachePolicy {
+    /// Unified cap across all managed areas (`--cache-max` / `WARPSPEC_CACHE_MAX`)
+    pub total: CacheLimit,
+    /// Optional separate budget for `code/` (`WARPSPEC_CODE_CACHE_MAX`); `None` when unset
+    pub code: Option<CacheLimit>,
+}
+
+impl CachePolicy {
+    #[cfg(test)]
+    pub const fn default_policy() -> Self {
+        Self {
+            total: CacheLimit::DEFAULT,
+            code: None,
+        }
+    }
+
+    /// Resolves the policy from an optional CLI `--cache-max` flag and the environment
+    pub fn resolve(total_flag: Option<CacheLimit>) -> std::result::Result<Self, String> {
+        Ok(Self {
+            total: Self::resolve_total(total_flag)?,
+            code: Self::resolve_code()?,
+        })
+    }
+
+    /// Resolves the unified cap from an optional CLI flag, else `WARPSPEC_CACHE_MAX`, else
+    /// [`CacheLimit::DEFAULT`]
+    pub fn resolve_total(
+        total_flag: Option<CacheLimit>,
+    ) -> std::result::Result<CacheLimit, String> {
+        if let Some(limit) = total_flag {
+            return Ok(limit);
+        }
+        match read_env_limit(ENV_MAX)? {
+            Some(limit) => Ok(limit),
+            None => Ok(CacheLimit::DEFAULT),
+        }
+    }
+
+    /// Resolves the optional `WARPSPEC_CODE_CACHE_MAX` sub-budget
+    pub fn resolve_code() -> std::result::Result<Option<CacheLimit>, String> {
+        read_env_limit(code_cache::ENV_MAX)
+    }
+
+    /// Effective byte budget for `code/` when bounded, `None` when unlimited
+    pub fn effective_code_bytes(self) -> Option<u64> {
+        match (self.total, self.code) {
+            (_, Some(CacheLimit::Bytes(0))) => Some(0),
+            (CacheLimit::Bytes(t), Some(CacheLimit::Bytes(c))) => Some(t.min(c)),
+            (CacheLimit::Bytes(t), None | Some(CacheLimit::Unlimited)) => Some(t),
+            (CacheLimit::Unlimited, Some(CacheLimit::Bytes(c))) => Some(c),
+            (CacheLimit::Unlimited, None | Some(CacheLimit::Unlimited)) => None,
+        }
+    }
+}
+
+fn read_env_limit(name: &str) -> std::result::Result<Option<CacheLimit>, String> {
+    let Some(raw) = std::env::var_os(name) else {
+        return Ok(None);
+    };
+    let text = raw
+        .to_str()
+        .ok_or_else(|| format!("{name} is not valid UTF-8"))?;
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    parse_limit(trimmed)
+        .map(Some)
+        .map_err(|e| format!("{name}={text}: {e}"))
+}
+
+/// Parses a byte count such as `500000000`, `128M`, `2G` or `1TiB` (powers of 1024, with
+/// optional `iB` or `B` suffix and optional `_` digit separators)
+pub fn parse_bytes(s: &str) -> std::result::Result<u64, String> {
+    let t = s.trim();
+    let digits = t
+        .find(|c: char| !c.is_ascii_digit() && c != '_')
+        .unwrap_or(t.len());
+    let (num, unit) = t.split_at(digits);
+    let clean = num.replace('_', "");
+    let n: u64 = clean
+        .parse()
+        .map_err(|_| format!("{s:?} is not a byte count such as 128M, 2G or 500000000"))?;
+    let shift = match unit.trim().to_ascii_uppercase().as_str() {
+        "" | "B" => 0,
+        "K" | "KB" | "KIB" => 10,
+        "M" | "MB" | "MIB" => 20,
+        "G" | "GB" | "GIB" => 30,
+        "T" | "TB" | "TIB" => 40,
+        _ => return Err(format!("{s:?} has an unknown unit; use K, M, G or T")),
+    };
+    n.checked_mul(1u64 << shift)
+        .ok_or_else(|| format!("{s:?} is too large"))
+}
+
+/// Parses a cache size limit: a byte count ([`parse_bytes`]) or `unlimited`
+pub fn parse_limit(s: &str) -> std::result::Result<CacheLimit, String> {
+    let t = s.trim();
+    if t.eq_ignore_ascii_case("unlimited") {
+        return Ok(CacheLimit::Unlimited);
+    }
+    parse_bytes(t)
+        .map(CacheLimit::Bytes)
+        .map_err(|_| format!("{s:?} is not a byte count (such as 128M, 2G, 0) or `unlimited`"))
+}
+
+/// The cache root, policy, and active-entry protection for one process
 #[derive(Clone, Debug)]
 pub struct Cache {
     pub root: PathBuf,
     /// The shared in-use lock (`IN_USE_LOCK`), held while any clone lives, so `warpspec
     /// cache clean` and `prune` wait for this process to finish with the cache
     pub _in_use: Option<Arc<File>>,
+    policy: CachePolicy,
+    /// Canonical entry roots actively read or written by this process, never evicted by it
+    active: Arc<Mutex<BTreeSet<PathBuf>>>,
+    /// Shared locks held on active `models/<key>/model.rs` files so concurrent processes
+    /// never evict a model directory while this process is using it
+    _model_locks: Arc<Mutex<Vec<File>>>,
 }
 
 impl Cache {
     /// `--cache-dir`, else `$WARPSPEC_CACHE_DIR`, `$XDG_CACHE_HOME/warpspec` or the platform's
-    /// default (`default_root`), created when missing
+    /// default (`default_root`), created when missing, with cache policy from the environment
     pub fn locate(flag: Option<&Path>) -> Result<Self> {
+        Self::locate_with(flag, None)
+    }
+
+    /// Like [`Self::locate`], applying an optional `--cache-max` override
+    pub fn locate_with(flag: Option<&Path>, max: Option<CacheLimit>) -> Result<Self> {
+        let policy = CachePolicy::resolve(max).map_err(|e| eyre!("{e}"))?;
         let root = Self::resolve(flag)?;
         std::fs::create_dir_all(&root)
             .wrap_err_with(|| format!("create cache directory {}", root.display()))?;
@@ -48,7 +216,72 @@ impl Cache {
         Ok(Self {
             root,
             _in_use: Some(Arc::new(lock)),
+            policy,
+            active: Arc::new(Mutex::new(BTreeSet::new())),
+            _model_locks: Arc::new(Mutex::new(Vec::new())),
         })
+    }
+
+    #[cfg(test)]
+    pub fn for_test(root: PathBuf) -> Self {
+        Self::for_test_with(root, CachePolicy::default_policy())
+    }
+
+    #[cfg(test)]
+    pub fn for_test_with(root: PathBuf, policy: CachePolicy) -> Self {
+        Self {
+            root,
+            _in_use: None,
+            policy,
+            active: Arc::new(Mutex::new(BTreeSet::new())),
+            _model_locks: Arc::new(Mutex::new(Vec::new())),
+        }
+    }
+
+    /// Marks the cache entry containing `path` as active for this session so write-time
+    /// eviction never removes it
+    pub fn protect(&self, path: &Path) {
+        if let Some(root) = entry_root(&self.root, path) {
+            self.active
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .insert(root);
+        }
+    }
+
+    /// Protects `model_dir` in this process and holds a shared lock on its `model.rs` so
+    /// concurrent `warpspec` processes will not evict it while this check runs
+    pub fn protect_model(&self, model_dir: &Path) {
+        self.protect(model_dir);
+        let model_rs = model_dir.join("model.rs");
+        if std::fs::symlink_metadata(&model_rs).is_ok_and(|m| m.is_file())
+            && let Ok(file) = File::open(&model_rs)
+            && file.lock_shared().is_ok()
+        {
+            self._model_locks
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .push(file);
+        }
+    }
+
+    /// Runs write-time eviction across all managed areas, protecting all entries active in
+    /// this session. No-op when `WARPSPEC_CACHE_MAX=unlimited`
+    pub fn evict(&self) -> evict::Evicted {
+        if self.policy.total == CacheLimit::Unlimited {
+            return evict::Evicted::default();
+        }
+        let protected = self
+            .active
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        evict::evict_cache(&self.root, self.policy.total, &protected)
+    }
+
+    /// The Cranelift code cache sharing this cache's root, policy and active-entry protection
+    pub fn code_cache(&self) -> CodeCache {
+        CodeCache::with_shared(self.root.clone(), self.policy, Arc::clone(&self.active))
     }
 
     /// The absolute cache root `locate` uses, without creating it, for the commands that only
@@ -101,13 +334,22 @@ impl Cache {
         self.root.join(OXIDE_TARGETS).join(arch)
     }
 
-    /// The generation recorded for the generator inputs `key` (`generator::input_key`)
+    /// The generation recorded for the generator inputs `key` (`generator::input_key`).
+    /// Warm hits touch the file at most once per hour and never run eviction
     pub fn recorded(&self, key: &str) -> Option<Generated> {
-        let text = std::fs::read(self.inputs_file(key)).ok()?;
-        serde_json::from_slice(&text).ok()
+        let path = self.inputs_file(key);
+        let mut file = File::open(&path).ok()?;
+        let modified = file.metadata().and_then(|m| m.modified()).ok();
+        let mut text = Vec::new();
+        file.read_to_end(&mut text).ok()?;
+        let parsed: Generated = serde_json::from_slice(&text).ok()?;
+        touch_if_stale(&path, modified);
+        self.protect(&path);
+        Some(parsed)
     }
 
-    /// Records `generated` as what the generator wrote for the inputs `key`
+    /// Records `generated` as what the generator wrote for the inputs `key`, then runs bounded
+    /// write-time eviction
     pub fn record(&self, key: &str, generated: &Generated) -> Result<()> {
         let path = self.inputs_file(key);
         let dir = path.parent().expect("inputs/<key>.json has a parent");
@@ -116,7 +358,10 @@ impl Cache {
         std::fs::write(&tmp, serde_json::to_vec(generated)?)
             .wrap_err_with(|| format!("write {}", tmp.display()))?;
         std::fs::rename(&tmp, &path)
-            .wrap_err_with(|| format!("rename {} to {}", tmp.display(), path.display()))
+            .wrap_err_with(|| format!("rename {} to {}", tmp.display(), path.display()))?;
+        self.protect(&path);
+        self.evict();
+        Ok(())
     }
 
     fn inputs_file(&self, key: &str) -> PathBuf {
@@ -136,9 +381,20 @@ impl Cache {
             return self.digest(path, false);
         }
         let id = file_identity(path)?;
-        let text = std::fs::read_to_string(self.digest_memo(&id)).ok()?;
+        let memo_path = self.digest_memo(&id);
+        let mut file = File::open(&memo_path).ok()?;
+        let modified = file.metadata().and_then(|m| m.modified()).ok();
+        let mut text = String::new();
+        file.read_to_string(&mut text).ok()?;
         let (who, digest) = text.split_once('\n')?;
-        (who == id && digest.len() == 64).then(|| digest.to_string())
+        let ok = who == id && digest.len() == 64;
+        if ok {
+            touch_if_stale(&memo_path, modified);
+            self.protect(&memo_path);
+            Some(digest.to_string())
+        } else {
+            None
+        }
     }
 
     /// Lowercase hex SHA-256 of the executable at `path`, or `None` when it cannot be read or
@@ -165,7 +421,11 @@ impl Cache {
         if let Some(id) = id
             && file_identity(path).as_deref() == Some(id.as_str())
         {
-            let _ = write_atomic(&self.digest_memo(&id), format!("{id}\n{digest}").as_bytes());
+            let memo_path = self.digest_memo(&id);
+            if write_atomic(&memo_path, format!("{id}\n{digest}").as_bytes()).is_ok() {
+                self.protect(&memo_path);
+                self.evict();
+            }
         }
         Some(digest)
     }
@@ -184,8 +444,8 @@ impl Cache {
     /// returned guard drops
     pub fn scratch(&self, tag: &str) -> Result<Scratch> {
         static SEQ: AtomicU64 = AtomicU64::new(0);
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
+        let nanos = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
             .map(|d| d.as_nanos())
             .unwrap_or(0);
         let dir = self.root.join(TMP).join(format!(
@@ -202,9 +462,7 @@ impl Cache {
     pub fn runtime_lock(&self, hash: &str) -> Result<File> {
         std::fs::create_dir_all(&self.root)
             .wrap_err_with(|| format!("create {}", self.root.display()))?;
-        let path = self
-            .root
-            .join(format!("{RUNTIME_LOCK_PREFIX}{hash}{LOCK_SUFFIX}"));
+        let path = self.root.join(runtime_lock_name(hash));
         let file = File::options()
             .create(true)
             .truncate(false)
@@ -240,6 +498,36 @@ impl Cache {
     }
 }
 
+/// Refreshes `path`'s modification time only if `modified` is older than [`TOUCH_AFTER`],
+/// keeping LRU order fresh without a write on every warm hit
+pub fn touch_if_stale(path: &Path, modified: Option<SystemTime>) {
+    let stale = modified
+        .and_then(|m| SystemTime::now().duration_since(m).ok())
+        .is_some_and(|age| age > TOUCH_AFTER);
+    if stale {
+        let _ = File::options()
+            .write(true)
+            .open(path)
+            .and_then(|f| f.set_modified(SystemTime::now()));
+    }
+}
+
+/// Normalizes any path inside the cache to its top-level entry root (`<root>/<top>/<child>`)
+pub fn entry_root(root: &Path, path: &Path) -> Option<PathBuf> {
+    let rel = path.strip_prefix(root).ok()?;
+    let mut comps = rel.components();
+    let top = comps.next()?;
+    let child = comps.next()?;
+    match (top, child) {
+        (Component::Normal(t), Component::Normal(c)) => Some(root.join(t).join(c)),
+        _ => None,
+    }
+}
+
+pub fn runtime_lock_name(hash: &str) -> String {
+    format!("{RUNTIME_LOCK_PREFIX}{hash}{LOCK_SUFFIX}")
+}
+
 pub const MODELS: &str = "models";
 pub const CODE: &str = "code";
 pub const INPUTS: &str = "inputs";
@@ -256,6 +544,8 @@ pub const TMP: &str = "tmp";
 pub const SPILL: &str = "spill";
 pub const DIGESTS: &str = "digests";
 pub const BUILD_LOCK: &str = "build.lock";
+/// Serializes write-time auto-eviction across concurrent processes
+pub const EVICT_LOCK: &str = "evict.lock";
 /// Every process that locates the cache holds this shared, and `warpspec cache clean` and
 /// `prune` hold it exclusively, so they never delete what a running check is using
 pub const IN_USE_LOCK: &str = "cache.lock";
@@ -265,6 +555,21 @@ const RUNTIME_LOCK_PREFIX: &str = "runtime-";
 /// The runtime locks, `runtime-<hash>.lock`, as reports name them together
 pub const RUNTIME_LOCKS: &str = "runtime-*.lock";
 const LOCK_SUFFIX: &str = ".lock";
+
+/// Top-level directories owned by managed (auto-evicted) cache areas
+pub const MANAGED_TOP_DIRS: &[&str] = &[
+    MODELS,
+    INPUTS,
+    CODE,
+    TARGETS,
+    OXIDE_TARGETS,
+    LEGACY_TARGET,
+    RUNTIME,
+    BUNDLED,
+    PTX,
+    CUDA,
+    DIGESTS,
+];
 
 /// Every top-level directory the cache writes, by the area it belongs to
 const LAYOUT: &[(&str, Area)] = &[
@@ -278,20 +583,20 @@ const LAYOUT: &[(&str, Area)] = &[
     (BUNDLED, Area::Runtime),
     (PTX, Area::Kernels),
     (CUDA, Area::Kernels),
+    (DIGESTS, Area::Digests),
     (NVRTC, Area::Nvrtc),
     (TMP, Area::Scratch),
     (SPILL, Area::Scratch),
-    (DIGESTS, Area::Scratch),
 ];
 
 /// What an entry of the cache holds
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Area {
-    /// Generated models with their compiled runners and lowerings, and the generator
-    /// records that point at them
+    /// Generated models with their compiled runners, Metal archives and lowerings, and the
+    /// generator records that point at them
     Models,
-    /// Native code Cranelift compiled for models, `.wscode` files within a budget
+    /// Native code Cranelift compiled for models, `.wscode` files
     Code,
     /// Cargo build directories for rustc-built runners and cuda-oxide kernels
     Build,
@@ -299,9 +604,11 @@ pub enum Area {
     Runtime,
     /// GPU kernels compiled as PTX or with NVRTC
     Kernels,
-    /// NVRTC downloaded from NVIDIA
+    /// Remembered SHA-256 digests of generator executables
+    Digests,
+    /// NVRTC downloaded from NVIDIA (never auto-evicted or pruned)
     Nvrtc,
-    /// Scratch space, spilled states and remembered executable digests
+    /// Active per-run scratch space and spilled search states (never auto-evicted or pruned)
     Scratch,
     /// The lock files concurrent processes coordinate through, which nothing deletes
     Locks,
@@ -310,17 +617,27 @@ pub enum Area {
 }
 
 impl Area {
-    pub const ALL: [Self; 9] = [
+    pub const ALL: [Self; 10] = [
         Self::Models,
         Self::Code,
         Self::Build,
         Self::Runtime,
         Self::Kernels,
+        Self::Digests,
         Self::Nvrtc,
         Self::Scratch,
         Self::Locks,
         Self::Other,
     ];
+
+    /// Whether this area counts toward the unified cache cap and is subject to write-time
+    /// eviction and `warpspec cache prune`
+    pub fn is_managed(self) -> bool {
+        matches!(
+            self,
+            Self::Models | Self::Code | Self::Build | Self::Runtime | Self::Kernels | Self::Digests
+        )
+    }
 
     /// The area whose top-level directory is `name`, if any
     pub fn of_dir(name: &str) -> Option<Self> {
@@ -333,7 +650,7 @@ impl Area {
             .strip_prefix(RUNTIME_LOCK_PREFIX)
             .and_then(|n| n.strip_suffix(LOCK_SUFFIX))
             .is_some_and(|h| is_hex(h, 16));
-        if name == BUILD_LOCK || name == IN_USE_LOCK || runtime_lock {
+        if name == BUILD_LOCK || name == IN_USE_LOCK || name == EVICT_LOCK || runtime_lock {
             Self::Locks
         } else {
             Self::Other
@@ -355,6 +672,7 @@ impl Area {
             Self::Build => "build",
             Self::Runtime => "runtime",
             Self::Kernels => "kernels",
+            Self::Digests => "digests",
             Self::Nvrtc => "nvrtc",
             Self::Scratch => "scratch",
             Self::Locks => "locks",
@@ -363,34 +681,102 @@ impl Area {
     }
 }
 
+/// Non-following file kind of a directory entry, excluding symlinks and special files
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FileKind {
+    File,
+    Dir,
+    /// Symlink, FIFO, socket, or device node — never owned or deleted by warpspec
+    Special,
+}
+
+impl FileKind {
+    pub fn of(ft: std::fs::FileType) -> Self {
+        if ft.is_symlink() {
+            Self::Special
+        } else if ft.is_dir() {
+            Self::Dir
+        } else if ft.is_file() {
+            Self::File
+        } else {
+            Self::Special
+        }
+    }
+}
+
+/// Active version tags for the currently running `warpspec` binary
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ActiveVersions {
+    /// Embedded runtime/bundled/target hash (`runtime::hash()`)
+    pub runtime_hash: &'static str,
+    /// Active Cranelift `.wscode` build tag, `None` when Cranelift has no host target
+    pub code_build: Option<&'static str>,
+}
+
+impl ActiveVersions {
+    pub fn current() -> Self {
+        Self {
+            runtime_hash: crate::runtime::hash(),
+            code_build: code_cache::current_build_tag(),
+        }
+    }
+}
+
+/// How auto-eviction and `warpspec cache prune` treat an entry
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Retention {
+    /// Never evicted or pruned (`nvrtc/`, `tmp/`, `spill/`, locks, foreign files, live partials)
+    NeverEvict,
+    /// Belongs to an older binary/ABI version or an abandoned dead writer; evicted first
+    StaleVersion,
+    /// Active version's shared `runtime/<hash>/` or `bundled/<hash>/`; counted in managed size
+    /// and kept while this version runs
+    ActiveVersion,
+    /// Regular managed entry evicted least recently used first once total exceeds the cap
+    Lru,
+}
+
+impl Retention {
+    /// Whether `warpspec cache prune` may remove this entry
+    pub fn is_prunable(self) -> bool {
+        matches!(self, Self::StaleVersion | Self::Lru)
+    }
+}
+
 /// The area of `name`, a child of the top-level directory `top` (at `dir`): `top`'s own when
-/// its name is one warpspec writes there, `Locks` for a lock, and `Other` for anything else,
-/// such as a file a user left there or a directory `--cache-dir` named by mistake, so
-/// `warpspec cache clean` and `prune` delete only what warpspec wrote
-pub fn child_area(top: &str, dir: &Path, name: &str, is_dir: bool) -> Area {
+/// its name and file kind are ones warpspec writes there, `Locks` for a lock, and `Other` for
+/// anything else (including symlinks, special files, or a user's file), so `clean`, `prune`
+/// and auto-eviction delete only what warpspec wrote
+pub fn child_area(top: &str, dir: &Path, name: &str, kind: FileKind) -> Area {
+    if kind == FileKind::Special {
+        return Area::Other;
+    }
     let Some(area) = Area::of_dir(top) else {
         return Area::Other;
     };
-    // a partial file write_atomic or record left behind: `<name>.partial-<pid>`
-    let settled = |n: &str| match n.split_once(".partial-") {
-        Some((base, pid)) if is_digits(pid) => base.to_string(),
-        _ => n.to_string(),
-    };
+    let is_dir = kind == FileKind::Dir;
+    let is_file = kind == FileKind::File;
     let ours = match top {
         MODELS => is_dir && is_hex(name, 20),
         INPUTS => {
-            let n = settled(name);
-            !is_dir && (is_hex(&n, 64) || n.strip_suffix(".json").is_some_and(|k| is_hex(k, 64)))
+            let (base, _) = split_partial(name);
+            is_file
+                && (is_hex(base, 64) || base.strip_suffix(".json").is_some_and(|k| is_hex(k, 64)))
         }
-        DIGESTS => !is_dir && is_hex(&settled(name), 32),
-        CODE if name == crate::zero_rustc::code_cache::LOCK => return Area::Locks,
-        CODE => !is_dir && crate::zero_rustc::code_cache::is_cache_file(name),
+        DIGESTS => {
+            let (base, _) = split_partial(name);
+            is_file && is_hex(base, 32)
+        }
+        CODE if is_file && name == code_cache::LOCK => return Area::Locks,
+        CODE => is_file && code_cache::is_cache_file(name),
         TARGETS | RUNTIME | BUNDLED => is_dir && is_hex(name, 16),
         OXIDE_TARGETS => is_dir && name.strip_prefix("sm_").is_some_and(is_digits),
         // a cargo target directory, which cargo tags; an untagged `target/` is not ours
-        LEGACY_TARGET => dir.join("CACHEDIR.TAG").is_file(),
-        PTX | CUDA => !is_dir && is_kernel_file(name),
-        NVRTC if name == NVRTC_INSTALL_LOCK => return Area::Locks,
+        LEGACY_TARGET => {
+            std::fs::symlink_metadata(dir.join("CACHEDIR.TAG")).is_ok_and(|m| m.is_file())
+        }
+        PTX | CUDA => is_file && is_kernel_file(name),
+        NVRTC if is_file && name == NVRTC_INSTALL_LOCK => return Area::Locks,
         NVRTC => is_dir && is_nvrtc_dir(name),
         TMP => is_dir && is_scratch_dir(name),
         SPILL => {
@@ -403,6 +789,64 @@ pub fn child_area(top: &str, dir: &Path, name: &str, is_dir: bool) -> Area {
         _ => false,
     };
     if ours { area } else { Area::Other }
+}
+
+/// Classifies one child of `top` into its [`Area`] and [`Retention`] policy
+pub fn classify_child(
+    top: &str,
+    dir: &Path,
+    name: &str,
+    kind: FileKind,
+    modified: Option<SystemTime>,
+    now: SystemTime,
+    versions: &ActiveVersions,
+) -> (Area, Retention) {
+    let area = child_area(top, dir, name, kind);
+    if !area.is_managed() {
+        return (area, Retention::NeverEvict);
+    }
+    let stale_partial = |m: Option<SystemTime>| {
+        if m.is_some_and(|t| now.duration_since(t).is_ok_and(|age| age > PARTIAL_AGE)) {
+            Retention::StaleVersion
+        } else {
+            Retention::NeverEvict
+        }
+    };
+    let retention = match top {
+        INPUTS | DIGESTS if split_partial(name).1 => stale_partial(modified),
+        PTX | CUDA if is_kernel_tmp(name) => stale_partial(modified),
+        CODE => match code_cache::classify_entry(name, versions.code_build) {
+            Some(CodeEntry::Partial) => stale_partial(modified),
+            Some(CodeEntry::StaleBuild) => Retention::StaleVersion,
+            Some(CodeEntry::Current) => Retention::Lru,
+            None => Retention::NeverEvict,
+        },
+        RUNTIME | BUNDLED => {
+            if name == versions.runtime_hash {
+                Retention::ActiveVersion
+            } else {
+                Retention::StaleVersion
+            }
+        }
+        TARGETS => {
+            if name == versions.runtime_hash {
+                Retention::Lru
+            } else {
+                Retention::StaleVersion
+            }
+        }
+        LEGACY_TARGET => Retention::StaleVersion,
+        _ => Retention::Lru,
+    };
+    (area, retention)
+}
+
+/// Splits `<base>.partial-<pid>` into `(base, true)`, or `(name, false)` otherwise
+fn split_partial(name: &str) -> (&str, bool) {
+    match name.split_once(".partial-") {
+        Some((base, pid)) if is_digits(pid) => (base, true),
+        _ => (name, false),
+    }
 }
 
 fn is_hex(s: &str, len: usize) -> bool {
@@ -426,6 +870,16 @@ fn is_kernel_file(name: &str) -> bool {
             None => ext_ok(rest),
             Some((ext, tail)) => ext_ok(ext) && tail.strip_suffix(".tmp").is_some_and(is_digits),
         }
+}
+
+fn is_kernel_tmp(name: &str) -> bool {
+    let Some((key, rest)) = name.split_once('.') else {
+        return false;
+    };
+    is_hex(key, 20)
+        && rest.split_once('.').is_some_and(|(ext, tail)| {
+            (ext == "ptx" || ext == "cubin") && tail.strip_suffix(".tmp").is_some_and(is_digits)
+        })
 }
 
 /// An install `<version>-<platform>`, its staging `.<version>-<pid>-<nanos>` or the copy an
@@ -557,7 +1011,7 @@ pub fn file_identity(path: &Path) -> Option<String> {
     let modified = meta
         .modified()
         .ok()?
-        .duration_since(std::time::UNIX_EPOCH)
+        .duration_since(SystemTime::UNIX_EPOCH)
         .ok()?
         .as_nanos();
     #[cfg(unix)]
@@ -604,17 +1058,14 @@ pub fn copy_atomic(from: &Path, to: &Path) -> Result<()> {
 mod tests {
     use std::path::{Path, PathBuf};
 
-    use super::Cache;
+    use super::{Cache, CacheLimit, DEFAULT_MAX, parse_bytes, parse_limit};
 
     /// The digest is remembered for the file as it is, and a rewrite of the file is hashed
     /// again; a script has none
     #[test]
     fn an_executable_s_digest_is_remembered_until_it_changes() {
         let dir = tempfile::tempdir().unwrap();
-        let cache = Cache {
-            root: dir.path().join("cache"),
-            _in_use: None,
-        };
+        let cache = Cache::for_test(dir.path().join("cache"));
         let exe = dir.path().join("tla-gpu-gen");
         std::fs::write(&exe, b"generator one").unwrap();
         assert_eq!(cache.known_digest(&exe, true), None);
@@ -640,10 +1091,7 @@ mod tests {
 
         // with no memo, as on Windows, the digest is hashed up front, so a lookup keyed on it
         // still hits, and nothing is remembered
-        let bare = Cache {
-            root: dir.path().join("bare"),
-            _in_use: None,
-        };
+        let bare = Cache::for_test(dir.path().join("bare"));
         assert_eq!(bare.known_digest(&exe, false).as_deref(), Some(two));
         assert_eq!(bare.digest(&exe, false).as_deref(), Some(two));
         assert!(!bare.root.join("digests").exists());
@@ -655,11 +1103,24 @@ mod tests {
 
     #[test]
     fn each_runtime_builds_in_its_own_target_dir() {
-        let cache = Cache {
-            root: PathBuf::from("/cache"),
-            _in_use: None,
-        };
+        let cache = Cache::for_test(PathBuf::from("/cache"));
         assert_eq!(cache.target_dir("0a1b"), Path::new("/cache/targets/0a1b"));
         assert_ne!(cache.target_dir("0a1b"), cache.target_dir("2c3d"));
+    }
+
+    #[test]
+    fn default_cap_is_128_mib_and_limits_parse() {
+        assert_eq!(DEFAULT_MAX, 128 * 1024 * 1024);
+        assert_eq!(parse_limit("0"), Ok(CacheLimit::Bytes(0)));
+        assert_eq!(parse_limit("128M"), Ok(CacheLimit::Bytes(128 << 20)));
+        assert_eq!(parse_limit("2GiB"), Ok(CacheLimit::Bytes(2 << 30)));
+        assert_eq!(parse_limit("unlimited"), Ok(CacheLimit::Unlimited));
+        assert_eq!(parse_limit("UNLIMITED"), Ok(CacheLimit::Unlimited));
+        assert_eq!(parse_bytes("1_024K"), Ok(1 << 20));
+        assert!(parse_limit("").is_err());
+        assert!(parse_limit("-1").is_err());
+        assert!(parse_limit("5Q").is_err());
+        assert!(parse_limit("lots").is_err());
+        assert!(parse_limit("99999999999T").is_err());
     }
 }

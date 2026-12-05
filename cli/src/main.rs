@@ -167,12 +167,13 @@ enum CacheCmd {
     /// and anything else in those directories are kept, and a missing cache directory is not
     /// an error. Refuses, exiting 1, while any warpspec process is using the cache
     Clean(CacheCleanArgs),
-    /// Remove generated models (models/<key>/) and their compiled code (code/*.wscode), least
-    /// recently used first, until the rest are within --max-age or --max-bytes. A model's last
-    /// use is the newest modification time under its directory, which every check that uses it
-    /// updates; compiled code's is its file's, which a check that loads it touches hourly.
-    /// Refuses, exiting 1, while any warpspec process is using the cache
-    #[command(group(ArgGroup::new("limit").required(true).args(["max_age", "max_bytes"])))]
+    /// Remove managed cache entries (models/, code/, inputs/, ptx/, cuda/, digests/, build
+    /// directories, and stale runtime/bundled versions), stale versions then least recently used
+    /// first, until the rest fit --max-age, --max-bytes, or the configured cache cap
+    /// ($WARPSPEC_CACHE_MAX, default 128 MiB). Never touches nvrtc/, active runtime/bundled
+    /// trees, tmp/, spill/, locks or foreign files. Refuses, exiting 1, while any warpspec
+    /// process is using the cache
+    #[command(group(ArgGroup::new("limit").args(["max_age", "max_bytes"])))]
     Prune(CachePruneArgs),
 }
 
@@ -217,12 +218,13 @@ struct CacheCleanArgs {
 struct CachePruneArgs {
     #[command(flatten)]
     common: CacheDirArgs,
-    /// Remove models last used more than DAYS days ago
-    #[arg(long, value_name = "DAYS", value_parser = cache_cmd::parse_days)]
+    /// Remove managed entries last used more than DAYS days ago
+    #[arg(long, value_name = "DAYS", allow_hyphen_values = true, value_parser = cache_cmd::parse_days)]
     max_age: Option<cache_cmd::MaxAge>,
-    /// Remove the least recently used models until the rest take at most BYTES (a number, or
-    /// one with K, M, G or T for powers of 1024, such as 2G)
-    #[arg(long, value_name = "BYTES", value_parser = cache_cmd::parse_bytes)]
+    /// Remove stale versions and the least recently used managed entries until the rest take at
+    /// most BYTES (a number, or one with K, M, G or T for powers of 1024, such as 128M or 2G;
+    /// defaults to $WARPSPEC_CACHE_MAX or 128M when neither --max-age nor --max-bytes is given)
+    #[arg(long, value_name = "BYTES", allow_hyphen_values = true, value_parser = cache_cmd::parse_bytes)]
     max_bytes: Option<u64>,
     /// Only list what would be removed
     #[arg(long)]
@@ -251,6 +253,9 @@ struct RunnerArgs {
     /// The warpspec cache whose code cache holds the model compiled, or files it once compiled
     #[arg(long, value_name = "DIR", requires = "model")]
     code_cache: Option<PathBuf>,
+    /// Maximum total size of managed cache areas (overrides $WARPSPEC_CACHE_MAX)
+    #[arg(long, value_name = "BYTES|unlimited", allow_hyphen_values = true, value_parser = cache::parse_limit)]
+    cache_max: Option<cache::CacheLimit>,
     /// The runner's command line
     #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
     args: Vec<OsString>,
@@ -509,6 +514,11 @@ struct CheckArgs {
     /// or %LOCALAPPDATA%\warpspec on Windows]
     #[arg(long, value_name = "DIR")]
     cache_dir: Option<PathBuf>,
+    /// Maximum total size of managed cache areas (models, code, inputs, GPU kernels, build
+    /// directories and digests), such as 128M, 2G, 0 or unlimited [default: $WARPSPEC_CACHE_MAX,
+    /// else 128M]
+    #[arg(long, value_name = "BYTES|unlimited", allow_hyphen_values = true, value_parser = cache::parse_limit)]
+    cache_max: Option<cache::CacheLimit>,
     /// Regenerate and recompile the model in a scratch directory instead of reusing or
     /// storing a cached runner (dependencies stay cached)
     #[arg(long)]
@@ -561,6 +571,10 @@ struct ConformArgs {
     /// user cache directory]
     #[arg(long, value_name = "DIR")]
     cache_dir: Option<PathBuf>,
+    /// Maximum total size of managed cache areas, such as 128M, 2G, 0 or unlimited
+    /// [default: $WARPSPEC_CACHE_MAX, else 128M]
+    #[arg(long, value_name = "BYTES|unlimited", allow_hyphen_values = true, value_parser = cache::parse_limit)]
+    cache_max: Option<cache::CacheLimit>,
     /// Build in scratch space and leave the cache untouched
     #[arg(long)]
     no_cache: bool,
@@ -652,7 +666,8 @@ fn main() -> ExitCode {
         Cmd::Conform(args) => run_conform(*args),
         Cmd::Runner(args) => {
             let cache = args.code_cache.clone();
-            zero_rustc::runner_main(args.installed(), cache, args.args)
+            let cache_max = args.cache_max;
+            zero_rustc::runner_main(args.installed(), cache, cache_max, args.args)
         }
         Cmd::Tlc(args) => tlc::main(&args.args, &java::ModulePath::default()),
         // clap drops a `--`, which SANY's command line and java's pass on, so these two read
@@ -774,7 +789,16 @@ fn cache_command(cmd: CacheCmd) -> ExitCode {
             let limit = match (a.max_age, a.max_bytes) {
                 (Some(age), _) => cache_cmd::Limit::MaxAge(age),
                 (None, Some(bytes)) => cache_cmd::Limit::MaxBytes(bytes),
-                (None, None) => unreachable!("clap requires --max-age or --max-bytes"),
+                (None, None) => match cache::CachePolicy::resolve_total(None) {
+                    Ok(cache::CacheLimit::Bytes(bytes)) => cache_cmd::Limit::MaxBytes(bytes),
+                    Ok(cache::CacheLimit::Unlimited) => {
+                        return fail(format!(
+                            "{} is unlimited; pass --max-bytes or --max-age to prune",
+                            cache::ENV_MAX
+                        ));
+                    }
+                    Err(e) => return fail(e),
+                },
             };
             match cache_cmd::prune(&root, limit, a.dry_run, std::time::SystemTime::now()) {
                 Ok(p) => {
@@ -972,6 +996,7 @@ fn check_options(args: CheckArgs, cpu_backend: CpuBackendChoice) -> CheckOptions
         trace_limit: args.trace_limit,
         continue_search: args.continue_search,
         cache_dir: args.cache_dir,
+        cache_max: args.cache_max,
         no_cache: args.no_cache,
         build_only: args.build_only,
         install_nvrtc: args.install_nvrtc,
@@ -1010,6 +1035,7 @@ fn run_conform(args: ConformArgs) -> ExitCode {
                 all_init: true,
             },
             cache_dir: args.cache_dir,
+            cache_max: args.cache_max,
             no_cache: args.no_cache,
             progress: !json,
         }),

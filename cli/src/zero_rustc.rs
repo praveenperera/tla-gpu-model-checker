@@ -173,6 +173,7 @@ impl tla_gpu_host::Registry for NoModels {
 pub fn runner_main(
     installed: Option<ZeroModel>,
     cache: Option<PathBuf>,
+    cache_max: Option<crate::cache::CacheLimit>,
     args: Vec<OsString>,
 ) -> ExitCode {
     let run = || -> Result<()> {
@@ -180,7 +181,11 @@ pub fn runner_main(
         if let Some(ZeroModel { model, description }) = &installed {
             let code = cache
                 .as_deref()
-                .map(code_cache::CodeCache::new)
+                .map(|root| {
+                    let c = code_cache::CodeCache::new(root, cache_max)?;
+                    c.protect(model);
+                    Ok::<_, String>(c)
+                })
                 .transpose()
                 .map_err(|e| eyre!(e))?;
             jit::install(model, description, code.as_ref())?;
