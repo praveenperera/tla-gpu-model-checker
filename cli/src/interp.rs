@@ -23,7 +23,7 @@ use crate::cache::Cache;
 use crate::check::{CheckOptions, Inputs};
 use crate::cpu_backend::{CpuBackend, CpuBackendChoice};
 use crate::generator::{self, AfterCheck, Ints, Lowering};
-use crate::outcome::{EvalError, Raised, SearchStats, Stats, Stop, StopKind, Verdict};
+use crate::outcome::{EvalError, Lasso, Raised, SearchStats, Stats, Stop, StopKind, Verdict};
 use crate::report::Draft;
 use crate::runtime;
 
@@ -324,7 +324,7 @@ fn adopt(report: &mut Draft, tried: Draft) {
     report.device = None;
     report.prints = tried.prints;
     report.trace = tried.trace;
-    report.lasso_trace = None;
+    report.lasso_trace = tried.lasso_trace;
     report.trace_text = tried.trace_text;
     report.timings.run_s = tried.timings.run_s;
     report.timings.search_s = tried.timings.search_s;
@@ -391,6 +391,7 @@ fn run(
             | warpspec_interp::Verdict::Violated { .. }
             | warpspec_interp::Verdict::PropertyViolated { .. }
             | warpspec_interp::Verdict::Deadlock
+            | warpspec_interp::Verdict::LivenessViolated { .. }
     );
     if how == Use::Cold && error {
         return declined(
@@ -448,7 +449,19 @@ fn run(
         }
         _ => {}
     }
-    *after = after_check(opts, inputs, report.trace.is_some())?;
+    // the compiled pipeline's liveness pass renders its lasso from the graph it checked, with
+    // no trace search, so --trace-limit leaves it be
+    if let warpspec_interp::Verdict::LivenessViolated { lasso, .. } = &r.verdict
+        && !opts.no_trace
+    {
+        report.lasso_trace = Some(lasso.json.clone());
+        report.trace_text = Some(lasso.text.clone());
+    }
+    *after = after_check(
+        opts,
+        inputs,
+        report.trace.is_some() || report.lasso_trace.is_some(),
+    )?;
     if let warpspec_interp::Verdict::InvariantError { message, .. }
     | warpspec_interp::Verdict::NextError { message, .. } = &r.verdict
     {
@@ -492,6 +505,14 @@ fn verdict(v: warpspec_interp::Verdict, s: &warpspec_interp::Stats) -> Verdict {
             Verdict::Error(EvalError::Init(message.trim_end_matches('.').to_string()))
         }
         V::Assumption { message } => Verdict::Error(EvalError::Assumption(message)),
+        V::LivenessViolated { property, lasso } => Verdict::LivenessViolated {
+            property,
+            lasso: Some(Lasso {
+                stem: lasso.stem,
+                cycle: lasso.cycle,
+            }),
+            stats: Some(stats(s)),
+        },
     }
 }
 

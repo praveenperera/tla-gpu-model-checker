@@ -14,6 +14,7 @@ use crate::error::{Fault, R};
 use crate::eval::{Ctx, Machine};
 use crate::ir::Expr;
 use crate::list::{Build, List};
+use crate::live::{self, Plan, Recorder};
 use crate::load::Program;
 use crate::value::{Atom, Value};
 
@@ -75,6 +76,23 @@ pub enum Verdict {
     Assumption {
         message: String,
     },
+    /// A temporal PROPERTY fails on the behavior the lasso shows
+    LivenessViolated {
+        property: String,
+        lasso: Lasso,
+    },
+}
+
+/// A liveness counterexample: a behavior that runs through `stem` states into a cycle of
+/// `cycle` states it repeats forever, as TLC prints it and as the runner's JSON
+/// (`{"stem", "cycle", "back_to"}`)
+#[derive(Clone, Debug, PartialEq)]
+pub struct Lasso {
+    pub stem: u64,
+    /// At least 1: a cycle of one state stutters there
+    pub cycle: u64,
+    pub text: String,
+    pub json: Json,
 }
 
 /// What part of a PROPERTY a [`Verdict::PropertyViolated`] names
@@ -183,6 +201,8 @@ struct Search<'m, 'p> {
     start: Instant,
     /// The limit the search passed
     limit: Option<String>,
+    /// The state graph the liveness checks search, recorded when the program has any
+    live: Option<Recorder<'p>>,
 }
 
 /// Checks `prog`, giving up past `limits`
@@ -262,6 +282,7 @@ fn run_with(m: &Machine<'_>, prog: &Program, limits: Limits) -> Result<Found, St
         Some(e) => permutations(m, e).map_err(stop)?,
         None => Vec::new(),
     };
+    let live = Plan::new(m).map_err(stop)?.map(Recorder::new);
     let mut s = Search {
         m,
         prog,
@@ -272,13 +293,22 @@ fn run_with(m: &Machine<'_>, prog: &Program, limits: Limits) -> Result<Found, St
         limits,
         start,
         limit: None,
+        live,
     };
     let r = s.search();
-    s.stats.seconds = start.elapsed().as_secs_f64();
     if let Some(why) = s.limit.take() {
+        s.stats.seconds = start.elapsed().as_secs_f64();
         return Err(Stop::Limit(why));
     }
-    let (verdict, trace) = r.map_err(stop)?;
+    let (mut verdict, trace) = r.map_err(stop)?;
+    // the temporal properties are checked once the search found every state, and nothing
+    // else, as TLC checks them
+    if let (Verdict::Passed, Some(g)) = (&verdict, &s.live)
+        && let Some((property, lasso)) = live::check(m, g).map_err(stop)?
+    {
+        verdict = Verdict::LivenessViolated { property, lasso };
+    }
+    s.stats.seconds = start.elapsed().as_secs_f64();
     Ok((verdict, s.stats, trace))
 }
 
@@ -628,6 +658,9 @@ impl<'m, 'p> Search<'m, 'p> {
                 if count == 0 && self.prog.check_deadlock {
                     return self.failed(Failure::Deadlock(i));
                 }
+                if let Some(g) = &mut self.live {
+                    g.expanded(self.m, i)?;
+                }
                 self.within_limits()?;
             }
             level = next_level;
@@ -645,7 +678,7 @@ impl<'m, 'p> Search<'m, 'p> {
             .and_then(|k| k.then(|| self.key(&t)).transpose())?;
         let at = match kept {
             Some(key) => {
-                if !self.seen.insert(key) {
+                if !self.seen.insert(key.clone()) {
                     return Ok(None);
                 }
                 let id = self.nodes.len() as u32;
@@ -655,6 +688,9 @@ impl<'m, 'p> Search<'m, 'p> {
                     action: None,
                 });
                 level.push(id);
+                if let Some(g) = &mut self.live {
+                    g.state(self.m, id, key, &t, true)?;
+                }
                 At::Kept(id)
             }
             None => At::Pruned {
@@ -692,21 +728,32 @@ impl<'m, 'p> Search<'m, 'p> {
                 state: t.clone(),
                 action: Some(act.label()),
             }
-        } else if !self.seen.insert(self.key(&t)?) {
-            At::Seen {
-                parent: i,
-                state: t.clone(),
-                action: act.label(),
-            }
         } else {
-            let id = self.nodes.len() as u32;
-            self.nodes.push(Node {
-                state: t.clone(),
-                parent: Some(i),
-                action: Some(act.label()),
-            });
-            next_level.push(id);
-            At::Kept(id)
+            let key = self.key(&t)?;
+            let at = if !self.seen.insert(key.clone()) {
+                At::Seen {
+                    parent: i,
+                    state: t.clone(),
+                    action: act.label(),
+                }
+            } else {
+                let id = self.nodes.len() as u32;
+                self.nodes.push(Node {
+                    state: t.clone(),
+                    parent: Some(i),
+                    action: Some(act.label()),
+                });
+                next_level.push(id);
+                if let Some(g) = &mut self.live {
+                    g.state(self.m, id, key.clone(), &t, false)?;
+                }
+                At::Kept(id)
+            };
+            // the liveness graph's edge, the step Next took to a state it keeps
+            if let Some(g) = &mut self.live {
+                g.edge(i, &key, act.label());
+            }
+            at
         };
         // TLC checks the invariants of a state it has not seen, then the PROPERTY's
         // [][A]_v on every step it generates
@@ -860,30 +907,14 @@ impl<'m, 'p> Search<'m, 'p> {
                 }
                 text.push_str(&format!("State {}: <{action}>\n", i + 1));
             }
-            let mut vars = Map::new();
-            let mut tla = Map::new();
-            let many = self.prog.vars.len() > 1;
-            for (k, (var, v)) in self.prog.vars.iter().zip(s.iter()).enumerate() {
-                if k > 0 {
-                    text.push('\n');
-                }
-                if many {
-                    text.push_str("/\\ ");
-                }
-                let mut shown = String::new();
-                v.write_tla(&mut shown);
-                text.push_str(var);
-                text.push_str(" = ");
-                text.push_str(&shown);
-                vars.insert(var.clone(), v.to_json());
-                tla.insert(var.clone(), Json::String(shown));
-            }
+            let (shown, vars, tla) = show_state(self.prog, s);
+            text.push_str(&shown);
             text.push_str("\n\n");
             let mut step = json!({
                 "action": action,
                 "state": i + 1,
-                "tla": Json::Object(tla),
-                "vars": Json::Object(vars),
+                "tla": tla,
+                "vars": vars,
             });
             // the dumps read an action's context from the arguments it was applied to
             if let Some(call) = label.as_ref().and_then(Label::call) {
@@ -903,6 +934,31 @@ impl<'m, 'p> Search<'m, 'p> {
             json,
         }
     }
+}
+
+/// State `s` as TLC prints it in a trace, `/\ x = 1` a line for each variable when there
+/// are several, and as the runner's JSON: each variable's value, and its TLA+ text
+pub(crate) fn show_state(prog: &Program, s: &[Value]) -> (String, Json, Json) {
+    let mut text = String::new();
+    let mut vars = Map::new();
+    let mut tla = Map::new();
+    let many = prog.vars.len() > 1;
+    for (k, (var, v)) in prog.vars.iter().zip(s.iter()).enumerate() {
+        if k > 0 {
+            text.push('\n');
+        }
+        if many {
+            text.push_str("/\\ ");
+        }
+        let mut shown = String::new();
+        v.write_tla(&mut shown);
+        text.push_str(var);
+        text.push_str(" = ");
+        text.push_str(&shown);
+        vars.insert(var.clone(), v.to_json());
+        tla.insert(var.clone(), Json::String(shown));
+    }
+    (text, Json::Object(vars), Json::Object(tla))
 }
 
 #[derive(Clone, Copy)]

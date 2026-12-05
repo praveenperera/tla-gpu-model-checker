@@ -28,12 +28,13 @@ mod error;
 mod eval;
 mod ir;
 mod list;
+mod live;
 mod load;
 mod value;
 
 use std::path::{Path, PathBuf};
 
-pub use check::{Limits, PropertyKind, Report, Stats, Stop, Trace, Verdict};
+pub use check::{Lasso, Limits, PropertyKind, Report, Stats, Stop, Trace, Verdict};
 pub use load::Options;
 
 /// Loads and checks the spec `spec` under the cfg `cfg`, on a thread of its own with a stack

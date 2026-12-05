@@ -1302,6 +1302,7 @@ dependencies = [
  "warpspec-lir",
  "warpspec-modules",
  "warpspec-syntax",
+ "warpspec-tableau",
  "warpspec-trace",
 ]
 
@@ -1516,6 +1517,7 @@ version = "0.2.1"
 dependencies = [
  "serde_json",
  "warpspec-syntax",
+ "warpspec-tableau",
 ]
 
 [[package]]
@@ -1568,6 +1570,10 @@ dependencies = [
 
 [[package]]
 name = "warpspec-syntax"
+version = "0.2.1"
+
+[[package]]
+name = "warpspec-tableau"
 version = "0.2.1"
 
 [[package]]
