@@ -51,8 +51,24 @@ fn tlcget_reads_the_cdot_property_of_the_tlc_run_warpspec_matches() {
     }
 }
 
+/// `Cdot` without its ASSUMEs, so nothing stops the run before Next composes
+const BARE: &str = "---- MODULE Bare ----
+EXTENDS Naturals
+VARIABLE x
+Init == x = 0
+A == x < 3 /\\ x' = x + 1
+B == x' = x + 1
+Next == A \\cdot B
+====
+";
+
 /// `warpspec java JVM_ARGS -cp tla2tools.jar tlc2.TLC -workers 1 SPEC` in `dir` on `backend`
 fn java(dir: &Path, backend: &str, jvm: &[&str], spec: &str) -> Output {
+    java_with(dir, backend, jvm, spec, &[])
+}
+
+/// `java` with the environment variables `env` set
+fn java_with(dir: &Path, backend: &str, jvm: &[&str], spec: &str, env: &[(&str, &str)]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_warpspec"))
         .arg("java")
         .args(jvm)
@@ -61,6 +77,10 @@ fn java(dir: &Path, backend: &str, jvm: &[&str], spec: &str) -> Output {
         .env("WARPSPEC_CACHE_DIR", cache_dir())
         .env("WARPSPEC_NO_GPU", "1")
         .env("WARPSPEC_CPU_BACKEND", backend)
+        .env_remove("JAVA_TOOL_OPTIONS")
+        .env_remove("JDK_JAVA_OPTIONS")
+        .env_remove("_JAVA_OPTIONS")
+        .envs(env.iter().copied())
         .current_dir(dir)
         .output()
         .expect("run warpspec java")
@@ -69,8 +89,10 @@ fn java(dir: &Path, backend: &str, jvm: &[&str], spec: &str) -> Output {
 /// The `-D` options of a `java` command line reach `TLCGet`: TLC 2026.11.28 run with
 /// `-Dtlc2.tool.impl.Tool.cdot=false` finds the initial state violating `Inv` (exit 12), and
 /// with `=true` passes (1 distinct of 2 generated). A property only the command line sets
-/// reads as given, and without it the ASSUME reading it fails (exit 10), as in TLC. A spec that writes `\cdot` with the property off, which TLC then refuses
-/// to evaluate (exit 75), stops with exit 1 rather than composing as with it on
+/// reads as given, and without it the ASSUME reading it fails (exit 10), as in TLC. With
+/// the cdot property off or unset, `Cdot`'s ASSUME on it fails first, as TLC's does (exit
+/// 10). A spec that writes `\cdot` with no such guard, which TLC then refuses to evaluate
+/// (exit 75), stops with exit 1 rather than composing as with the property on
 #[test]
 fn warpspec_java_reads_the_command_lines_system_properties() {
     let dir = tempfile::tempdir().expect("a temp dir");
@@ -85,11 +107,14 @@ fn warpspec_java_reads_the_command_lines_system_properties() {
     )
     .expect("write the cfg");
     std::fs::write(dir.path().join("Cdot.tla"), SPEC).expect("write the spec");
-    std::fs::write(
-        dir.path().join("Cdot.cfg"),
-        "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n",
-    )
-    .expect("write the cfg");
+    std::fs::write(dir.path().join("Bare.tla"), BARE).expect("write the spec");
+    for name in ["Cdot", "Bare"] {
+        std::fs::write(
+            dir.path().join(format!("{name}.cfg")),
+            "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n",
+        )
+        .expect("write the cfg");
+    }
     let text = |o: &Output| String::from_utf8_lossy(&o.stdout).into_owned();
     for backend in BACKENDS {
         let off = java(
@@ -119,37 +144,32 @@ fn warpspec_java_reads_the_command_lines_system_properties() {
         // without the property the ASSUME reading it fails, as TLC's does (exit 10)
         let unset = java(dir.path(), backend, &[], "Subject.tla");
         assert_eq!(unset.status.code(), Some(10), "{backend}: {}", text(&unset));
-        let cdot_off = java(
-            dir.path(),
-            backend,
-            &["-Dtlc2.tool.impl.Tool.cdot=false"],
-            "Cdot.tla",
-        );
-        assert_eq!(
-            cdot_off.status.code(),
-            Some(1),
-            "{backend}: {}",
-            text(&cdot_off)
-        );
-        assert!(
-            text(&cdot_off).contains("action composition"),
-            "{backend}: {}",
-            text(&cdot_off)
-        );
-        // absent `-Dtlc2.tool.impl.Tool.cdot` under `warpspec java` also refuses `\cdot`,
-        // matching plain `java -cp tla2tools.jar tlc2.TLC`
-        let cdot_absent = java(dir.path(), backend, &[], "Cdot.tla");
-        assert_eq!(
-            cdot_absent.status.code(),
-            Some(1),
-            "{backend}: {}",
-            text(&cdot_absent)
-        );
-        assert!(
-            text(&cdot_absent).contains("action composition"),
-            "{backend}: {}",
-            text(&cdot_absent)
-        );
+        for jvm in [&["-Dtlc2.tool.impl.Tool.cdot=false"][..], &[]] {
+            let guarded = java(dir.path(), backend, jvm, "Cdot.tla");
+            assert_eq!(
+                guarded.status.code(),
+                Some(10),
+                "{backend} {jvm:?}: {}",
+                text(&guarded)
+            );
+            assert!(
+                text(&guarded).contains("Assumption line 4"),
+                "{backend} {jvm:?}: {}",
+                text(&guarded)
+            );
+            let bare = java(dir.path(), backend, jvm, "Bare.tla");
+            assert_eq!(
+                bare.status.code(),
+                Some(1),
+                "{backend} {jvm:?}: {}",
+                text(&bare)
+            );
+            assert!(
+                text(&bare).contains("action composition"),
+                "{backend} {jvm:?}: {}",
+                text(&bare)
+            );
+        }
         let cdot_on = java(
             dir.path(),
             backend,
@@ -202,6 +222,9 @@ fn warpspec_java_without_cdot_property_matches_plain_java_and_isolates_cache() {
             .env("WARPSPEC_CACHE_DIR", &shared_cache)
             .env("WARPSPEC_NO_GPU", "1")
             .env("WARPSPEC_CPU_BACKEND", backend)
+            .env_remove("JAVA_TOOL_OPTIONS")
+            .env_remove("JDK_JAVA_OPTIONS")
+            .env_remove("_JAVA_OPTIONS")
             .current_dir(dir.path())
             .output()
             .expect("run warpspec java")
@@ -259,5 +282,100 @@ fn warpspec_java_without_cdot_property_matches_plain_java_and_isolates_cache() {
             "{backend}: {}",
             text(&off)
         );
+    }
+}
+
+/// TLC 2026.11.28's answers where `System.getProperty` or the JVM decides a property: an
+/// empty key raises "key can't be empty" (exit 75), and in a POSTCONDITION fails it as an
+/// assumption (exit 10). A key the JVM or TLC sets itself (`java.version`) has a value
+/// warpspec cannot know, so it stops with exit 1 rather than read the bare key. `-D-foo=bar`
+/// sets the key `-foo`, a `\cdot` no action reaches needs no property, and the JVM reads
+/// `-D` options from `JAVA_TOOL_OPTIONS` and `JDK_JAVA_OPTIONS` before its command line and
+/// from `_JAVA_OPTIONS` after it, so the last one wins
+#[test]
+fn warpspec_java_reads_system_properties_as_the_jvm_does() {
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let specs = [
+        ("EmptyKey", "Init == x = TLCGet(\"-D\")", ""),
+        (
+            "PostEmptyKey",
+            "Init == x = 0\nPost == TLCGet(\"-D\") = \"z\"",
+            "POSTCONDITION Post",
+        ),
+        (
+            "JvmSet",
+            "Init == x = TLCGet(\"-Djava.version\")\nInv == x = \"-Djava.version\"",
+            "INVARIANT Inv",
+        ),
+        (
+            "DashKey",
+            "Init == x = TLCGet(\"-D-foo\")\nInv == x = \"bar\"",
+            "INVARIANT Inv",
+        ),
+        (
+            "UnusedCdot",
+            "Init == x = 0\nUnused == (x' = x + 1) \\cdot (x' = x + 1)",
+            "",
+        ),
+        (
+            "Option",
+            "Init == x = TLCGet(\"-Dtest.option\")\nInv == x = \"from-env\"",
+            "INVARIANT Inv",
+        ),
+    ];
+    for (name, defs, cfg) in specs {
+        write_spec(
+            dir.path(),
+            name,
+            &format!(
+                "---- MODULE {name} ----\nEXTENDS Naturals, TLC\nVARIABLE x\n{defs}\nNext == UNCHANGED x\n====\n"
+            ),
+            &format!("INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n{cfg}\n"),
+        );
+    }
+    let text = |o: &Output| {
+        format!(
+            "{}{}",
+            String::from_utf8_lossy(&o.stdout),
+            String::from_utf8_lossy(&o.stderr)
+        )
+    };
+    let env = "-Dtest.option=from-env";
+    let cli = "-Dtest.option=cli";
+    /// A spec, its JVM options, its environment, TLC's exit code and text the output holds
+    type Case<'a> = (
+        &'a str,
+        &'a [&'a str],
+        &'a [(&'a str, &'a str)],
+        i32,
+        &'a str,
+    );
+    let cases: [Case; 11] = [
+        ("EmptyKey", &[], &[], 75, "key can't be empty"),
+        ("PostEmptyKey", &[], &[], 10, ""),
+        ("JvmSet", &[], &[], 1, "reads a Java system property"),
+        ("DashKey", &["-D-foo=bar"], &[], 0, ""),
+        ("UnusedCdot", &[], &[], 0, ""),
+        ("Option", &[], &[], 12, "Invariant Inv is violated"),
+        ("Option", &[], &[("JAVA_TOOL_OPTIONS", env)], 0, ""),
+        ("Option", &[], &[("JDK_JAVA_OPTIONS", env)], 0, ""),
+        ("Option", &[cli], &[("JAVA_TOOL_OPTIONS", env)], 12, ""),
+        ("Option", &[cli], &[("_JAVA_OPTIONS", env)], 0, ""),
+        // an options file the JVM would read is one warpspec cannot follow
+        (
+            "Option",
+            &[],
+            &[("JAVA_TOOL_OPTIONS", "@opts")],
+            1,
+            "JAVA_TOOL_OPTIONS",
+        ),
+    ];
+    for backend in BACKENDS {
+        for (name, jvm, vars, code, says) in cases {
+            let out = java_with(dir.path(), backend, jvm, &format!("{name}.tla"), vars);
+            let what = format!("{name} {jvm:?} {vars:?} {backend}: {}", text(&out));
+            assert_eq!(out.status.code(), Some(code), "{what}");
+            assert!(text(&out).contains(says), "{what}");
+        }
     }
 }

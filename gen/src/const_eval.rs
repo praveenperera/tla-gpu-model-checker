@@ -469,6 +469,12 @@ impl Builtins {
         }
     }
 
+    /// Why TLC would refuse to evaluate action composition under the run's Java system
+    /// properties, or `None` when it evaluates it
+    pub fn cdot_disabled(&self) -> Option<String> {
+        self.config.jvm.cdot_disabled()
+    }
+
     /// `v` as TLC's `ToString` and `PrintT` write it, in TLC's order
     pub fn tlc_string(&self, v: &CV) -> String {
         let java = self.java_records.borrow();
@@ -1020,7 +1026,7 @@ impl Builtins {
                         eval_error(format!("TLCGet(\"{s}\") of a register never set"))
                     })
                 }
-                _ if s.starts_with("-D") => Ok(self.config.jvm.get(s)),
+                _ if s.starts_with("-D") => self.config.jvm.get(s),
                 _ => Err(format!("TLCGet(\"{s}\") is not supported")),
             },
             _ => Err(eval_error(format!("TLCGet of {k}"))),
@@ -1056,7 +1062,7 @@ impl Builtins {
                 (None, Some(why)) => Err(format!("TLCGet(\"stats\") in a POSTCONDITION: {why}")),
                 (None, None) => Err(eval_error(format!("TLCGet({s}) was undefined."))),
             },
-            _ if s.starts_with("-D") => Ok(self.config.jvm.get(s)),
+            _ if s.starts_with("-D") => self.config.jvm.get(s),
             _ => match (run.counters.get(s.as_str()), &run.missing) {
                 (Some(v), _) => Ok(v.clone()),
                 (None, Some(why)) if COUNTERS.contains(&s.as_str()) => {
@@ -3431,6 +3437,30 @@ pub const CDOT_PROPERTY: &str = "tlc2.tool.impl.Tool.cdot";
 /// where `\cdot` is enabled as if TLC were started with `-Dtlc2.tool.impl.Tool.cdot=true`
 const NATIVE_PROFILE: &[(&str, &str)] = &[(CDOT_PROPERTY, "true")];
 
+/// The prefixes of the Java system properties the JVM sets itself (`java.version`, `os.name`,
+/// `user.dir`, `file.encoding`, ...) or TLC sets as it runs (`tlc2.`, under `-simulate`), which
+/// a `java` command line need not show
+const JVM_SET: &[&str] = &[
+    "java.",
+    "javax.",
+    "jdk.",
+    "sun.",
+    "com.sun.",
+    "os.",
+    "user.",
+    "file.",
+    "path.",
+    "line.",
+    "native.",
+    "stdout.",
+    "stderr.",
+    "jvmci.",
+    "awt.",
+    "tlc2.",
+    "tla2sany.",
+    "util.",
+];
+
 /// Which Java system-property defaults apply when `TLCGet("-D<name>")` or `\cdot` runs
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum JvmProfile {
@@ -3467,9 +3497,16 @@ impl JvmProperties {
         Ok(Self { profile, given })
     }
 
-    /// `TLCGet(key)` of a `-D` key: `System.getProperty(name, key)`
-    fn get(&self, key: &str) -> CV {
+    /// `TLCGet(key)` of a `-D` key: `System.getProperty(name, key)`, which raises for an
+    /// empty name and answers `key` for a property the JVM does not have. A property the
+    /// command line leaves out that the JVM or TLC sets itself (`JVM_SET`) has a value
+    /// warpspec cannot know, so reading it is refused
+    fn get(&self, key: &str) -> R<CV> {
         let name = key.strip_prefix("-D").unwrap_or(key);
+        if name.is_empty() {
+            // Java's `System.getProperty` throws IllegalArgumentException
+            return Err(eval_error("key can't be empty".into()));
+        }
         let value = self
             .given
             .get(name)
@@ -3481,7 +3518,15 @@ impl JvmProperties {
                     .map(|(_, v)| *v),
                 JvmProfile::Java => None,
             });
-        CV::Str(value.unwrap_or(key).to_string())
+        match value {
+            Some(v) => Ok(CV::Str(v.to_string())),
+            None if name != CDOT_PROPERTY && JVM_SET.iter().any(|p| name.starts_with(p)) => {
+                Err(format!(
+                    "TLCGet(\"{key}\") reads a Java system property the JVM or TLC sets itself, whose value warpspec cannot know without Java; set it with -D{name}=VALUE"
+                ))
+            }
+            None => Ok(CV::Str(key.to_string())),
+        }
     }
 
     /// Why TLC would refuse `\cdot` under these properties (`Boolean.getBoolean`, which takes

@@ -7,8 +7,8 @@
 //! continuation, while membership/intersection/difference test only the candidate at hand.
 //! Unknown, recursive, or opaque set forms refuse cleanly instead of losing repeats or order
 
-use crate::harness::{counts, json, run};
-use crate::support::{BACKENDS, arg, write_spec};
+use crate::harness::counts;
+use crate::support::{BACKENDS, check, modes, write_spec};
 
 fn spec(name: &str, vars: &str, defs: &str) -> String {
     format!("---- MODULE {name} ----\nEXTENDS Naturals\nVARIABLES {vars}\n{defs}\n====\n")
@@ -16,40 +16,6 @@ fn spec(name: &str, vars: &str, defs: &str) -> String {
 
 fn spec_tlc(name: &str, vars: &str, defs: &str) -> String {
     format!("---- MODULE {name} ----\nEXTENDS Naturals, TLC\nVARIABLES {vars}\n{defs}\n====\n")
-}
-
-/// The storage modes a check runs under: exact, `--compact` and `--spill`, the spill
-/// directory under `dir`
-fn modes(dir: &std::path::Path, name: &str) -> [Vec<String>; 3] {
-    let spill = dir.join(format!("spill-{name}"));
-    let compact = ["--compact", "16", "--skip-liveness"].map(String::from);
-    let mut spilled: Vec<String> = ["--compact", "16", "--slots", "64", "--spill"]
-        .map(String::from)
-        .to_vec();
-    spilled.push(arg(&spill).to_string());
-    spilled.extend(["--spill-ram", "0", "--skip-liveness"].map(String::from));
-    [Vec::new(), compact.to_vec(), spilled]
-}
-
-/// `tla`/`cfg` checked on `backend` with extra arguments `extra`, as JSON
-fn check(
-    tla: &std::path::Path,
-    cfg: &std::path::Path,
-    backend: &str,
-    extra: &[String],
-) -> (Option<i32>, serde_json::Value) {
-    let mut args = vec![
-        "check",
-        arg(tla),
-        arg(cfg),
-        "--cpu",
-        "--cpu-backend",
-        backend,
-        "--json",
-    ];
-    args.extend(extra.iter().map(String::as_str));
-    let out = run(&args);
-    (out.status.code(), json(&out))
 }
 
 /// TLC 2026.11.28's generated and distinct counts across both CPU backends and all three
@@ -1171,6 +1137,12 @@ fn unused_lazy_cap_and_diff_do_not_evaluate_membership_eagerly() {
             "x, y",
             "Init == x = {} /\\ y = 0\nNext == y = 0 /\\ x' = ((SUBSET {0}) \\cap ({0} \\X {0})) /\\ y' = 0",
         ),
+        // the successor is kept, so TLC fingerprints it and raises, guard or not
+        (
+            "KeptLazyCapUnguarded",
+            "x",
+            "Init == x = {}\nNext == x' = ((SUBSET {0}) \\cap ({0} \\X {0}))",
+        ),
         (
             "InitLazyCap",
             "x",
@@ -1194,24 +1166,55 @@ fn unused_lazy_cap_and_diff_do_not_evaluate_membership_eagerly() {
             assert_eq!(code, Some(75), "{name} {backend}: {v}");
         }
     }
+}
 
-    // unguarded Next evaluation errors stop generation with exit 1 rather than passing
-    let (tla, cfg) = write_spec(
-        dir.path(),
-        "KeptLazyCapUnguarded",
-        &spec(
-            "KeptLazyCapUnguarded",
-            "x",
-            "Init == x = {}\nNext == x' = ((SUBSET {0}) \\cap ({0} \\X {0}))",
+/// `SetCapValue.Enumerator` lists the right operand and tests each member against the left
+/// when the left cannot be enumerated (`Int`, `Nat`, `STRING`), as TLC 2026.11.28 does: an
+/// empty right operand gives no member and no error, a right operand of ranges gives its own
+/// members, and a tuple tested against `Int` raises TLC's error (exit 75)
+#[test]
+fn a_cap_with_an_unenumerable_left_operand_lists_the_right() {
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let with_ints = |name: &str, init: &str| {
+        format!(
+            "---- MODULE {name} ----\nEXTENDS Integers\nVARIABLE x\nInit == {init}\nNext == UNCHANGED x\n====\n"
+        )
+    };
+    let cases = [
+        (
+            "CapEmptyRight",
+            "(x \\in (Int \\cap ({0} \\X {}))) \\/ x = 0",
+            Some((1, 2, 1)),
         ),
-        "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n",
-    );
-    for backend in BACKENDS {
-        let (code, v) = check(&tla, &cfg, backend, &[]);
-        assert_eq!(code, Some(1), "KeptLazyCapUnguarded {backend}: {v}");
-        assert_eq!(
-            v["error"]["kind"], "generation",
-            "KeptLazyCapUnguarded {backend}: {v}"
+        (
+            "CapRightRanges",
+            "x \\in (Int \\cap (UNION {1..2, 3..4}))",
+            Some((4, 8, 1)),
+        ),
+        ("CapRightTuples", "x \\in (Int \\cap ({1} \\X {0}))", None),
+    ];
+    for (name, init, want) in cases {
+        let (tla, cfg) = write_spec(
+            dir.path(),
+            name,
+            &with_ints(name, init),
+            "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n",
         );
+        for backend in BACKENDS {
+            for (i, mode) in modes(dir.path(), name).iter().enumerate() {
+                let (code, v) = check(&tla, &cfg, backend, mode);
+                let what = format!("{name} mode {i} {backend}: {v}");
+                match want {
+                    Some(c) => {
+                        assert_eq!(code, Some(0), "{what}");
+                        assert_eq!(counts(&v), c, "{what}");
+                    }
+                    None => {
+                        assert_eq!(code, Some(75), "{what}");
+                        assert_eq!(v["error"]["kind"], "init_evaluation", "{what}");
+                    }
+                }
+            }
+        }
     }
 }

@@ -61,6 +61,11 @@ impl JvmProperties {
         self.given.insert(name.to_string(), value.to_string());
     }
 
+    /// The value of property `name`, if one was given
+    pub fn get(&self, name: &str) -> Option<&str> {
+        self.given.get(name).map(String::as_str)
+    }
+
     /// The properties in name order
     pub fn iter(&self) -> impl Iterator<Item = (&str, &str)> {
         self.given.iter().map(|(n, v)| (n.as_str(), v.as_str()))
@@ -71,8 +76,9 @@ impl JvmProperties {
         if self.profile == JvmProfile::Java {
             cmd.arg("--jvm-profile").arg("java");
         }
+        // attached, so a name that starts with `-` (`-D-foo=bar`) is not read as a flag
         for (name, value) in self.iter() {
-            cmd.arg("--jvm-property").arg(format!("{name}={value}"));
+            cmd.arg(format!("--jvm-property={name}={value}"));
         }
     }
 }

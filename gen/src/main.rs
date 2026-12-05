@@ -1776,6 +1776,10 @@ pub struct Slot {
     /// Where the ACTION_CONSTRAINT's checks start in `cx.checks`: TLC evaluates it only on a
     /// successor the CONSTRAINT keeps, so its errors come after the CONSTRAINT's pruning
     pub ac_from: usize,
+    /// Where the checks of fingerprinting the successor start in `cx.checks`, at or after
+    /// `ac_from`: TLC evaluates a lazy `\cap` or `\` a successor holds only when it
+    /// fingerprints a successor both constraints keep, so their errors come after all pruning
+    pub fp_from: usize,
 }
 
 /// What one bound did to the type it bounds
@@ -2380,12 +2384,6 @@ fn front(args: &Args) -> Result<Front> {
         .iter()
         .flat_map(|m| &m.defs)
         .any(|d| writes_cdot(&d.body));
-    if cdot && let Some(reason) = jvm_properties(args)?.cdot_disabled() {
-        bail!(
-            "the spec writes action composition (\\cdot), which TLC evaluates only with -D{}=true, and {reason}",
-            const_eval::CDOT_PROPERTY
-        );
-    }
     // before the cfg's scoped overrides, which find a renamed definition by its origin and
     // then put the root module's names into it
     let shared = rename_local_clashes(&mut modules, &mut uses, &name).shared;
@@ -2909,6 +2907,9 @@ fn compile_staged(
     let mut inferred: HashMap<String, Ty> = HashMap::new();
     // Init's constant values, for variables TypeOK does not describe
     let mut init_vals: Option<HashMap<String, Vec<CV>>> = None;
+    // the variables an Init branch gives a lazy \cap or \ that raises TLC's error, which TLC
+    // raises only on a state the CONSTRAINT keeps, so the variable may have no value
+    let mut init_raised: HashSet<String> = HashSet::new();
     if let Some(why) = &args.arena_temps {
         notes.push(format!(
             "the model computes values in its interned arena, so it runs on the CPU only: {why}"
@@ -2977,7 +2978,9 @@ fn compile_staged(
                 if init_vals.is_none() {
                     g.rt.restart();
                     let mut brs = g.enumerate(init_ast, &None, Cx { init: true, when: rt::When::Init, ..Default::default() }).map_err(|m| init_failed(&format!("{v}: no TypeOK type, and Init does not enumerate before a layout: "), m))?;
-                    g.finalize_lazy_sets(&mut brs).map_err(|m| {
+                    // a lazy \cap or \ TLC raises an error on gives no value, as TLC evaluates
+                    // it only on a state the CONSTRAINT keeps
+                    g.materialize_all_assigned(&mut brs).map_err(|m| {
                         init_failed(
                             &format!(
                                 "{v}: no TypeOK type, and Init does not enumerate before a layout: "
@@ -2999,6 +3002,8 @@ fn compile_staged(
                         for (n, x) in &b.assigns {
                             if let V::C(c) = x {
                                 m.entry(n.clone()).or_default().push(c.clone());
+                            } else if stage::Gen::has_lazy_cap_diff(x) {
+                                init_raised.insert(n.clone());
                             }
                         }
                     }
@@ -3014,7 +3019,19 @@ fn compile_staged(
                     stay: args.int_leaves.clone(),
                     made: BTreeSet::new(),
                 };
-                let mut t = Ty::infer(v, &vals, extra, args.int_bits, &mut promote).map_err(|m| eyre!("no `{v} \\in S` or `{v} \\subseteq S` conjunct in an invariant to take its type from, and inferring from Init failed: {m}"))?;
+                let mut t = if vals.is_empty()
+                    && init_raised.contains(v)
+                    && extra.get(v.as_str()).is_none_or(|x| x.is_empty())
+                {
+                    // no state holds a value for it: Init's raises TLC's error where the
+                    // CONSTRAINT keeps the state, and no state is reached where it prunes it
+                    notes.push(format!(
+                        "{v}: every value Init gives it is a lazy set TLC raises an error on, so no state holds it"
+                    ));
+                    Ty::Enum(Rc::new(cv::Univ::tagged(Vec::new(), v.clone())))
+                } else {
+                    Ty::infer(v, &vals, extra, args.int_bits, &mut promote).map_err(|m| eyre!("no `{v} \\in S` or `{v} \\subseteq S` conjunct in an invariant to take its type from, and inferring from Init failed: {m}"))?
+                };
                 promoted.extend(promote.made);
                 if typed_by_key(&g, &inv_conj, v, &mut t) {
                     notes.push(format!(
@@ -3097,7 +3114,7 @@ fn compile_staged(
                 },
             )
             .and_then(|mut brs| {
-                g.finalize_lazy_sets(&mut brs)?;
+                g.materialize_all_assigned(&mut brs)?;
                 Ok(brs)
             })
             .map(|brs| {
@@ -3221,7 +3238,7 @@ fn compile_staged(
     // Init: constant, enumerated now
     g.rt.restart();
     let reads_before_init = g.rt.reads();
-    let mut init_brs = g
+    let init_brs = g
         .enumerate(
             init_ast,
             &None,
@@ -3231,8 +3248,6 @@ fn compile_staged(
                 ..Default::default()
             },
         )
-        .map_err(|m| init_failed("", m))?;
-    g.finalize_lazy_sets(&mut init_brs)
         .map_err(|m| init_failed("", m))?;
     // what Init printed and set, each once though branches share it, then what the CONSTRAINT
     // and invariants evaluated on its states did, which the model replays as a run starts
@@ -3327,8 +3342,42 @@ fn compile_staged(
             bail!("a CONSTRAINT on an initial state raises a check that may fail: {c}");
         }
         start.append(&mut cx.effects.take_start());
+        // TLC fingerprints an initial state the CONSTRAINT keeps, which evaluates any lazy
+        // \cap or \ it holds; one it prunes keeps them lazy for the invariants it still checks
+        let materialized;
+        let mut b = b;
+        let mut lazy_raises = false;
+        if g.holds_lazy_sets(b) {
+            let mut m = b.clone();
+            match g
+                .materialize_assigned(&mut m)
+                .map_err(|m| init_failed("", m))?
+            {
+                None => {
+                    materialized = m;
+                    b = &materialized;
+                }
+                // under a VIEW TLC fingerprints the view, so the set raises its error only where
+                // something reads it
+                Some(why) if ok && view_def.is_some() => bail!(
+                    "an initial state the CONSTRAINT keeps holds a lazy \\cap or \\ that raises TLC's error when evaluated ({why}), which TLC under the VIEW stores unevaluated"
+                ),
+                Some(why) if ok => {
+                    if init.is_empty() && init_pruned.is_empty() {
+                        return Err(init_eval_error(&why));
+                    }
+                    notes.push(
+                        "Init raises TLC's error after its first initial states, so the run checks those and then stops on it, as TLC does".to_string(),
+                    );
+                    init_error = Some(InitStop::Eval(format!("{INIT_FAILED}{why}")));
+                    cut = Some(i);
+                    break;
+                }
+                Some(_) => lazy_raises = true,
+            }
+        }
         for (n, _) in &lay.vars {
-            if !matches!(b.assigns.get(n), Some(V::C(_))) {
+            if !lazy_raises && !matches!(b.assigns.get(n), Some(V::C(_))) {
                 bail!("Init leaves {n} unassigned or not constant")
             }
         }
@@ -3380,6 +3429,11 @@ fn compile_staged(
                 }
             }
             if let Some(f) = fail {
+                if lazy_raises {
+                    bail!(
+                        "an invariant fails on an initial state the CONSTRAINT prunes that holds a lazy \\cap or \\ TLC cannot evaluate, which TLC evaluates printing the state"
+                    );
+                }
                 let vals = lay
                     .vars
                     .iter()
@@ -3497,8 +3551,8 @@ fn compile_staged(
     g.actions.borrow_mut().clear();
     g.dead_actions.borrow_mut().clear();
     g.note_action(&cx);
-    let mut brs = g.enumerate(next_ast, &None, cx).map_err(e)?;
-    g.finalize_lazy_sets(&mut brs).map_err(e)?;
+    // a lazy \cap or \ a successor holds is evaluated after its constraints, below
+    let brs = g.enumerate(next_ast, &None, cx).map_err(e)?;
     let actions = g.actions.take();
     let dead_actions = g.dead_actions.take();
     let mut slots = Vec::new();
@@ -3559,6 +3613,7 @@ fn compile_staged(
                 pruned: None,
                 constraint: None,
                 ac_from,
+                fp_from: ac_from,
             });
         }
         if b.dead {
@@ -3577,6 +3632,7 @@ fn compile_staged(
                     pruned: None,
                     constraint: None,
                     ac_from,
+                    fp_from: ac_from,
                 });
             }
             continue;
@@ -3588,8 +3644,13 @@ fn compile_staged(
         let mut builds = false;
         let mut constraint = None;
         let mut ac_from = None;
+        let mut fp_from = None;
         let mut missing = Vec::new();
-        if !b.ghost && b.failed.is_none() {
+        // packs the successor's values into `writes`, naming each variable it leaves unassigned
+        let write_all = |b: &mut Cx,
+                         writes: &mut Vec<(usize, u32, u32, String)>,
+                         missing: &mut Vec<String>|
+         -> Result<()> {
             for (n, l) in &lay.vars {
                 // a packed variable given a value read from the arena takes values its inferred
                 // type never saw, so it is held in the arena too
@@ -3609,13 +3670,26 @@ fn compile_staged(
                             g.want_shape(n, t, &v);
                         }
                         stage::STORE.with(|s| *s.borrow_mut() = Some(n.as_str().into()));
-                        let wrote = g.write_lay(&mut b, l, &v, &mut writes);
+                        let wrote = g.write_lay(b, l, &v, writes);
                         stage::STORE.with(|s| *s.borrow_mut() = None);
                         wrote.map_err(e)?
                     }
                     None => missing.push(n.clone()),
                 }
             }
+            Ok(())
+        };
+        // a successor holding a lazy \cap or \ is packed only once its constraints kept it
+        let lazy = !b.ghost && b.failed.is_none() && g.holds_lazy_sets(&b);
+        if lazy {
+            missing.extend(
+                lay.vars
+                    .iter()
+                    .filter(|(n, _)| !b.assigns.contains_key(n))
+                    .map(|(n, _)| n.clone()),
+            );
+        } else if !b.ghost && b.failed.is_none() {
+            write_all(&mut b, &mut writes, &mut missing)?;
         }
         if b.ghost {
             // A's successor in `A \\cdot B`: generated, then dropped like a constrained state,
@@ -3679,6 +3753,33 @@ fn compile_staged(
                 }
             }
             b.conds.truncate(conds);
+            // TLC fingerprints a successor both constraints keep, which evaluates any lazy
+            // \cap or \ it holds, so the errors of that come after all the pruning
+            if lazy {
+                fp_from = Some(b.checks.len());
+                match g
+                    .materialize_assigned(&mut b)
+                    .map_err(|m| eyre!("{label}: {m}"))?
+                {
+                    None => write_all(&mut b, &mut writes, &mut missing)?,
+                    // under a VIEW TLC fingerprints the view, so the set raises its error only
+                    // where something reads it; a state holding it is one warpspec cannot pack
+                    Some(why) if view_def.is_some() => {
+                        let k = stage::overflow(
+                            stage::Why::Value,
+                            "Next",
+                            format!(
+                                "a lazy \\cap or \\ that raises TLC's error when evaluated, which TLC under the VIEW stores unevaluated ({why})"
+                            ),
+                        );
+                        b.checks.push(("false".into(), k));
+                    }
+                    Some(why) => {
+                        failing.push(format!("{label} ({why})"));
+                        b.checks.push(("false".into(), stage::Kind::Error));
+                    }
+                }
+            }
             // its effects run as the slot builds, before the CONSTRAINT can prune, where TLC
             // evaluates it only on a successor the CONSTRAINT keeps
             if b.effects.run().len() > effects_from && !cfg.constraints.is_empty() {
@@ -3714,10 +3815,12 @@ fn compile_staged(
             b.post.splice(0..0, dep);
         }
         let ac_from = ac_from.unwrap_or(b.checks.len());
+        let fp_from = fp_from.unwrap_or(b.checks.len());
         slots.push(Slot {
             label,
             cx: b,
             writes,
+            fp_from,
             pruned,
             constraint,
             ac_from,
@@ -3730,7 +3833,8 @@ fn compile_staged(
             incomplete.join("; ")
         ));
     }
-    if g.cdot {
+    // a \cdot the Java properties disable stops the generation where Next reaches it
+    if g.cdot && g.builtins.cdot_disabled().is_none() {
         notes.push(
             "\\cdot follows TLC run with -Dtlc2.tool.impl.Tool.cdot=true; without it TLC reports an error"
                 .into(),
@@ -5242,7 +5346,11 @@ fn run(args: &Args) -> Result<()> {
         model.live.checks.len()
     );
     for n in &report.notes {
-        eprintln!("note: {n}");
+        // the CLI reads one note a line, and TLC's messages span several
+        eprintln!(
+            "note: {}",
+            n.split_whitespace().collect::<Vec<_>>().join(" ")
+        );
     }
     if let Some(u) = &model.live.under_symmetry {
         eprintln!("{}", u.line());

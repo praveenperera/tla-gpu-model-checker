@@ -311,6 +311,13 @@ pub enum AssignedSet {
     Opaque,
 }
 
+/// Whether TLC's value for `v` is a set that is not `Enumerable`: `Int`, `Nat` and `STRING`,
+/// which TLC holds as user values that only test membership, so an intersection with one
+/// lists its other operand (`SetCapValue$Enumerator`)
+pub fn unenumerable(v: &V) -> bool {
+    matches!(v, V::C(CV::Sym(s)) if matches!(**s, Sym::Nat | Sym::Int | Sym::Str))
+}
+
 /// One evaluation context: a block of statements, plus, in an action, the branch so far
 #[derive(Clone, Default)]
 pub struct Cx {
@@ -10546,9 +10553,12 @@ impl<'a> Gen<'a> {
                 }
                 Ok(out)
             }
-            // TLC's SetCapValue$Enumerator / SetDiffValue$Enumerator always lists `a` and tests
-            // each element with `b.member(elem)` without swapping operands
+            // TLC's SetCapValue$Enumerator lists `a` and tests each element with
+            // `b.member(elem)`, unless `a` is not Enumerable (`Int`, `Nat`, `STRING`), when it
+            // lists `b` and tests each element with `a.member(elem)`; SetDiffValue$Enumerator
+            // always lists `a`
             SetX::Cap(a, b) => {
+                let (a, b) = if unenumerable(a) { (b, a) } else { (a, b) };
                 let dom = self.domain_of(cx, a)?;
                 let mut out = Vec::new();
                 for (m, g) in dom {
@@ -10577,7 +10587,7 @@ impl<'a> Gen<'a> {
     }
 
     /// Whether `v` contains a deferred lazy `SetX::Cap` or `SetX::Diff` anywhere inside
-    fn has_lazy_cap_diff(v: &V) -> bool {
+    pub fn has_lazy_cap_diff(v: &V) -> bool {
         match v {
             V::X(sx) => match &**sx {
                 SetX::Cap(..) | SetX::Diff(..) => true,
@@ -10678,44 +10688,51 @@ impl<'a> Gen<'a> {
         }
     }
 
-    /// Materializes deferred lazy `SetX::Cap`/`SetX::Diff` values on every surviving branch
-    /// after `Init` or `Next` enumeration, turning TLC evaluation errors into branch failures
-    /// while leaving dead, ghost, and already-failed branches untouched
-    pub fn finalize_lazy_sets(&self, brs: &mut [Cx]) -> R<()> {
+    /// `materialize_assigned` on every branch that has not failed, for the values the
+    /// branches give their variables: one whose lazy set raises TLC's error keeps it lazy
+    pub fn materialize_all_assigned(&self, brs: &mut [Cx]) -> R<()> {
         for b in brs {
-            self.finalize_lazy_set_branch(b)?;
+            if b.failed.is_none() && self.holds_lazy_sets(b) {
+                self.materialize_assigned(b)?;
+            }
         }
         Ok(())
     }
 
-    /// Materializes deferred lazy `SetX::Cap`/`SetX::Diff` values on one surviving branch
-    pub fn finalize_lazy_set_branch(&self, b: &mut Cx) -> R<()> {
-        if b.dead || b.ghost || b.failed.is_some() {
-            return Ok(());
-        }
+    /// Whether branch `b` assigns a variable a value holding a deferred lazy `SetX::Cap` or
+    /// `SetX::Diff`, which TLC evaluates only when something reads it or fingerprints it
+    pub fn holds_lazy_sets(&self, b: &Cx) -> bool {
+        b.assigns.values().any(Self::has_lazy_cap_diff)
+    }
+
+    /// Materializes the deferred lazy `SetX::Cap`/`SetX::Diff` values branch `b` assigns, as
+    /// TLC does when it fingerprints the state: the TLC evaluation error that raises, if any,
+    /// with the checks it staged dropped and the values left lazy
+    pub fn materialize_assigned(&self, b: &mut Cx) -> R<Option<String>> {
         let keys: Vec<String> = b
             .assigns
             .iter()
             .filter(|(_, v)| Self::has_lazy_cap_diff(v))
             .map(|(k, _)| k.clone())
             .collect();
-        if keys.is_empty() {
-            return Ok(());
-        }
+        let mark = (b.checks.len(), b.err_at.len());
+        let mut done = Vec::with_capacity(keys.len());
         for k in keys {
-            let v = b.assigns.get(&k).cloned().unwrap();
-            let mark = (b.checks.len(), b.err_at.len());
+            let v = b.assigns[&k].clone();
             match self.materialize_lazy_cap_diff(b, v) {
-                Ok(mat) => {
-                    b.assigns.insert(k, mat);
-                }
-                Err(m) => {
-                    self.fail_branch(b, mark, m)?;
-                    break;
-                }
+                Ok(mat) => done.push((k, mat)),
+                Err(m) => match m.strip_prefix(crate::cv::EVAL_ERROR) {
+                    Some(why) => {
+                        b.checks.truncate(mark.0);
+                        b.err_at.truncate(mark.1);
+                        return Ok(Some(why.to_string()));
+                    }
+                    None => return Err(m),
+                },
             }
         }
-        Ok(())
+        b.assigns.extend(done);
+        Ok(None)
     }
 
     /// Every combination of the bounds' values, with its scope and membership condition

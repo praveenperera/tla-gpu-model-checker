@@ -25,11 +25,12 @@ pub(crate) mod listing;
 pub(super) enum Cont<'a> {
     Done,
     Conj(&'a Ast, Env<'a>, Rc<Cont<'a>>),
-    /// One instance of an action-level `\A`, the body in the scope binding its element, which
-    /// is in the domain where the condition holds (TLC's `ActionItemList` holds the instances
-    /// still to come, so a lazy filter in one instance pulls its next member only after the
-    /// later instances ran)
-    Instance(&'a Ast, Env<'a>, V, Rc<Cont<'a>>),
+    /// The instances of an action-level `\A` from the given one on, each the body in the
+    /// scope binding its element with the condition under which that element is in the
+    /// domain, then the continuation after the `\A` (TLC's `ActionItemList` holds the
+    /// instances still to come, so a lazy filter in one instance pulls its next member only
+    /// after the later instances ran). The index is always below the number of instances
+    Instances(&'a Ast, Rc<[(Env<'a>, V)]>, usize, Rc<Cont<'a>>),
     RestoreFresh(Fresh, Rc<Cont<'a>>),
     RestoreDepth(u32, Rc<Cont<'a>>),
 }
@@ -39,9 +40,50 @@ fn has_conj(mut cont: &Cont<'_>) -> bool {
     loop {
         match cont {
             Cont::Done => return false,
-            Cont::Conj(..) | Cont::Instance(..) => return true,
+            Cont::Conj(..) | Cont::Instances(..) => return true,
             Cont::RestoreFresh(_, next) | Cont::RestoreDepth(_, next) => cont = next,
         }
+    }
+}
+
+/// What walking part of an action leaves: finished branches, then at most one branch about
+/// to run the remaining instances of an action-level `\A`. Handing that last step back as a
+/// tail call, rather than running it, lets the trampoline in `Gen::force` take the next
+/// instance, so a flat `\A` keeps a fixed number of Rust frames however many elements it
+/// has. A caller that does more work after a walk must force it first, which keeps TLC's
+/// depth-first order: the type has no other way to reach its branches
+#[must_use]
+pub(super) struct Walk<'a> {
+    done: Vec<Cx>,
+    tail: Option<Tail<'a>>,
+}
+
+/// A branch about to run the `\A` instances of `cont` (a `Cont::Instances`), with the call
+/// depth and detached flag the walk had when it reached them
+struct Tail<'a> {
+    br: Cx,
+    cont: Rc<Cont<'a>>,
+    depth: u32,
+    detached: bool,
+}
+
+impl<'a> Walk<'a> {
+    /// The finished branches `before`, then what `rest` leaves
+    fn after(mut before: Vec<Cx>, rest: Walk<'a>) -> Self {
+        if before.is_empty() {
+            return rest;
+        }
+        before.extend(rest.done);
+        Walk {
+            done: before,
+            tail: rest.tail,
+        }
+    }
+}
+
+impl From<Vec<Cx>> for Walk<'_> {
+    fn from(done: Vec<Cx>) -> Self {
+        Walk { done, tail: None }
     }
 }
 
@@ -461,13 +503,14 @@ impl<'a> Gen<'a> {
         r
     }
 
-    /// Runs `cont` on branch `br` unless `br` already failed or is dead
-    pub(super) fn run_cont(&self, mut br: Cx, cont: &Rc<Cont<'a>>) -> R<Vec<Cx>> {
+    /// Runs `cont` on branch `br` unless `br` already failed or is dead. The instances of an
+    /// `\A` are left to the caller as the walk's tail
+    pub(super) fn run_cont(&self, mut br: Cx, cont: &Rc<Cont<'a>>) -> R<Walk<'a>> {
         if br.failed.is_some() || br.dead {
-            return Ok(vec![br]);
+            return Ok(vec![br].into());
         }
         match cont.as_ref() {
-            Cont::Done => Ok(vec![br]),
+            Cont::Done => Ok(vec![br].into()),
             Cont::RestoreFresh(was, next) => {
                 br.fresh = was.clone();
                 self.run_cont(br, next)
@@ -479,38 +522,83 @@ impl<'a> Gen<'a> {
                 r
             }
             Cont::Conj(e, env, next) => self.enumerate_cont(e, env, br, next),
-            Cont::Instance(body, env, g, next) => match g {
-                V::C(CV::Bool(true)) => self.enumerate_cont(body, env, br, next),
-                V::C(CV::Bool(false)) => self.run_cont(br, next),
-                _ => {
-                    // an element outside a runtime domain has no instance
-                    let mut out = Vec::new();
-                    if let Some(x) = self.guard(br.clone(), g.clone())? {
-                        out.extend(self.enumerate_cont(body, env, x, next)?);
-                    }
-                    let mut b1 = br;
-                    let used = b1.used_prime;
-                    let ng = self.not(&mut b1, g.clone())?;
-                    b1.used_prime = used;
-                    if let Some(y) = self.guard(b1, ng)? {
-                        out.extend(self.run_cont(y, next)?);
-                    }
-                    Ok(out)
+            Cont::Instances(..) => Ok(Walk {
+                done: Vec::new(),
+                tail: Some(Tail {
+                    br,
+                    cont: cont.clone(),
+                    depth: self.depth.get(),
+                    detached: self.cont.get(),
+                }),
+            }),
+        }
+    }
+
+    /// The branches `w` leaves once its tail ran: the trampoline that takes one `\A`
+    /// instance at a time, each with the call depth and detached flag it was reached with
+    pub(super) fn force(&self, w: Walk<'a>) -> R<Vec<Cx>> {
+        let Walk { mut done, mut tail } = w;
+        while let Some(t) = tail.take() {
+            let depth = self.depth.replace(t.depth);
+            let detached = self.cont.replace(t.detached);
+            let r = self.instance(t.br, &t.cont);
+            self.depth.set(depth);
+            self.cont.set(detached);
+            let w = r?;
+            done.extend(w.done);
+            tail = w.tail;
+        }
+        Ok(done)
+    }
+
+    /// One instance of an action-level `\A` on `br`: the body for the element `cont` (a
+    /// `Cont::Instances`) is at, with the instances after it, then the continuation after
+    /// the `\A`, as what follows
+    fn instance(&self, br: Cx, cont: &Rc<Cont<'a>>) -> R<Walk<'a>> {
+        let Cont::Instances(body, items, at, next) = cont.as_ref() else {
+            unreachable!("a tail runs the instances of an \\A")
+        };
+        let rest = if at + 1 < items.len() {
+            Rc::new(Cont::Instances(body, items.clone(), at + 1, next.clone()))
+        } else {
+            next.clone()
+        };
+        let (env, g) = &items[*at];
+        match g {
+            V::C(CV::Bool(true)) => self.enumerate_cont(body, env, br, &rest),
+            V::C(CV::Bool(false)) => self.run_cont(br, &rest),
+            _ => {
+                // an element outside a runtime domain has no instance
+                let mut out = Vec::new();
+                if let Some(x) = self.guard(br.clone(), g.clone())? {
+                    out.extend(self.force(self.enumerate_cont(body, env, x, &rest)?)?);
                 }
-            },
+                let mut b1 = br;
+                let used = b1.used_prime;
+                let ng = self.not(&mut b1, g.clone())?;
+                b1.used_prime = used;
+                match self.guard(b1, ng)? {
+                    Some(y) => Ok(Walk::after(out, self.run_cont(y, &rest)?)),
+                    None => Ok(out.into()),
+                }
+            }
         }
     }
 
     /// Runs `cont` on every branch in `brs` in order
-    pub(super) fn run_cont_all(&self, brs: Vec<Cx>, cont: &Rc<Cont<'a>>) -> R<Vec<Cx>> {
+    pub(super) fn run_cont_all(&self, brs: Vec<Cx>, cont: &Rc<Cont<'a>>) -> R<Walk<'a>> {
         if matches!(cont.as_ref(), Cont::Done) {
-            return Ok(brs);
+            return Ok(brs.into());
         }
         let mut out = Vec::new();
-        for b in brs {
-            out.extend(self.run_cont(b, cont)?);
+        let n = brs.len();
+        for (i, b) in brs.into_iter().enumerate() {
+            if i + 1 == n {
+                return Ok(Walk::after(out, self.run_cont(b, cont)?));
+            }
+            out.extend(self.force(self.run_cont(b, cont)?)?);
         }
-        Ok(out)
+        Ok(out.into())
     }
 
     /// `enumerate_cont` for `e`, code a call or an argument enters, with the branch's fresh
@@ -521,7 +609,7 @@ impl<'a> Gen<'a> {
         env: &Env<'a>,
         mut br: Cx,
         cont: &Rc<Cont<'a>>,
-    ) -> R<Vec<Cx>> {
+    ) -> R<Walk<'a>> {
         if br.fresh.is_none() {
             return self.enumerate_cont(e, env, br, cont);
         }
@@ -556,15 +644,22 @@ impl<'a> Gen<'a> {
     }
 
     pub fn enumerate(&self, e: &'a Ast, env: &Env<'a>, br: Cx) -> R<Vec<Cx>> {
-        self.enumerate_cont(e, env, br, &Rc::new(Cont::Done))
+        let w = self.enumerate_cont(e, env, br, &Rc::new(Cont::Done))?;
+        self.force(w)
     }
 
-    fn enumerate_cont(&self, e: &'a Ast, env: &Env<'a>, br: Cx, cont: &Rc<Cont<'a>>) -> R<Vec<Cx>> {
+    fn enumerate_cont(
+        &self,
+        e: &'a Ast,
+        env: &Env<'a>,
+        br: Cx,
+        cont: &Rc<Cont<'a>>,
+    ) -> R<Walk<'a>> {
         // once Init has assigned every variable, TLC's getInitStates evaluates the rest
         // with eval (short-circuiting boolean guards, without branching or repeating states)
         if br.init && self.all_assigned(&br) {
             let Some(b) = self.guard_expr(br, env, e)? else {
-                return Ok(Vec::new());
+                return Ok(Vec::new().into());
             };
             return self.run_cont(b, cont);
         }
@@ -582,15 +677,27 @@ impl<'a> Gen<'a> {
         match e {
             Ast::And(xs) => self.enumerate_and(xs, env, br, cont),
             Ast::Bin(op, a, b) if *op == CDOT && self.cdot => {
+                // TLC reads its property only when it reaches a composition, after the ASSUMEs
+                if let Some(reason) = self.builtins.cdot_disabled() {
+                    return Err(format!(
+                        "action composition (\\cdot), which TLC evaluates only with -D{}=true, and {reason}",
+                        crate::const_eval::CDOT_PROPERTY
+                    ));
+                }
                 let out = self.enumerate_cdot(a, b, env, br, cont)?;
                 self.run_cont_all(out, cont)
             }
             Ast::Or(xs) => {
+                // the last disjunct is a tail call; the others run their continuation before
+                // the next disjunct is walked
                 let mut out = Vec::new();
-                for x in xs {
-                    out.extend(self.enumerate_cont(x, env, br.clone(), cont)?);
+                let Some((last, init)) = xs.split_last() else {
+                    return Ok(out.into());
+                };
+                for x in init {
+                    out.extend(self.force(self.enumerate_cont(x, env, br.clone(), cont)?)?);
                 }
-                Ok(out)
+                Ok(Walk::after(out, self.enumerate_cont(last, env, br, cont)?))
             }
             Ast::Quant(false, bounds, body) => self.enumerate_exists(bounds, body, env, br, cont),
             Ast::Quant(true, bounds, body) => self.enumerate_every(bounds, body, env, br, cont),
@@ -612,7 +719,7 @@ impl<'a> Gen<'a> {
                     return self.assign_eq(br, &v, env, rhs, cont);
                 }
                 let Some(b) = self.guard_expr(br, env, e)? else {
-                    return Ok(Vec::new());
+                    return Ok(Vec::new().into());
                 };
                 self.run_cont(b, cont)
             }
@@ -629,7 +736,7 @@ impl<'a> Gen<'a> {
             // ENABLED is a state predicate, so in an action it is a guard
             Ast::Temporal("ENABLED", _) => {
                 let Some(b) = self.guard_expr(br, env, e)? else {
-                    return Ok(Vec::new());
+                    return Ok(Vec::new().into());
                 };
                 self.run_cont(b, cont)
             }
@@ -638,7 +745,7 @@ impl<'a> Gen<'a> {
             }
             _ => {
                 let Some(b) = self.guard_expr(br, env, e)? else {
-                    return Ok(Vec::new());
+                    return Ok(Vec::new().into());
                 };
                 self.run_cont(b, cont)
             }
@@ -679,7 +786,7 @@ impl<'a> Gen<'a> {
         env: &Env<'a>,
         mut br: Cx,
         cont: &Rc<Cont<'a>>,
-    ) -> R<Vec<Cx>> {
+    ) -> R<Walk<'a>> {
         let Some((first, rest)) = xs.split_first() else {
             return self.run_cont(br, cont);
         };
@@ -750,7 +857,7 @@ impl<'a> Gen<'a> {
         env: &Env<'a>,
         br: Cx,
         cont: &Rc<Cont<'a>>,
-    ) -> R<Vec<Cx>> {
+    ) -> R<Walk<'a>> {
         // a body the loop cannot stage, or whose forks it would undercount, or that
         // hits a fatal evaluation error on one iteration, unrolls
         let fam = match self.family(&br, env, bounds) {
@@ -775,7 +882,7 @@ impl<'a> Gen<'a> {
             Ok(c) => c,
             Err(m) => {
                 self.fail_branch(&mut b0, mark, m)?;
-                return Ok(vec![b0]);
+                return Ok(vec![b0].into());
             }
         };
         // an empty domain makes the \E false, after any error computing it was raised
@@ -784,7 +891,8 @@ impl<'a> Gen<'a> {
             return self.run_cont_all(out, cont);
         }
         let mut out = Vec::new();
-        for (e2, g, lab) in combos {
+        let n = combos.len();
+        for (i, (e2, g, lab)) in combos.into_iter().enumerate() {
             let constant = matches!(g, V::C(CV::Bool(true)));
             let Some(mut b) = self.guard(b0.clone(), g)? else {
                 continue;
@@ -796,9 +904,13 @@ impl<'a> Gen<'a> {
             b.label.extend(lab);
             // a domain known only at run time ends TLC's split of Next
             b.act.fixed |= !constant;
-            out.extend(self.enumerate_cont(body, &e2, b, cont)?);
+            let w = self.enumerate_cont(body, &e2, b, cont)?;
+            if i + 1 == n {
+                return Ok(Walk::after(out, w));
+            }
+            out.extend(self.force(w)?);
         }
-        Ok(out)
+        Ok(out.into())
     }
 
     // TLC walks an action-level \A as the conjunction of its instances, each one
@@ -811,7 +923,7 @@ impl<'a> Gen<'a> {
         env: &Env<'a>,
         br: Cx,
         cont: &Rc<Cont<'a>>,
-    ) -> R<Vec<Cx>> {
+    ) -> R<Walk<'a>> {
         let mut b0 = br;
         b0.act.fixed = true;
         let mark = (b0.checks.len(), b0.err_at.len());
@@ -824,7 +936,7 @@ impl<'a> Gen<'a> {
             Ok(c) => c,
             Err(m) => {
                 self.fail_branch(&mut b0, mark, m)?;
-                return Ok(vec![b0]);
+                return Ok(vec![b0].into());
             }
         };
         // an element never in the domain has no instance
@@ -841,7 +953,7 @@ impl<'a> Gen<'a> {
         env: &Env<'a>,
         br: Cx,
         cont: &Rc<Cont<'a>>,
-    ) -> R<Vec<Cx>> {
+    ) -> R<Walk<'a>> {
         // TLC takes the first arm whose guard holds
         let mut out = Vec::new();
         let mut br = br;
@@ -852,7 +964,7 @@ impl<'a> Gen<'a> {
             b0.used_prime = false;
             let Some(cv) = self.ev_branch(&mut b0, env, c)? else {
                 out.push(b0);
-                return Ok(out);
+                return Ok(out.into());
             };
             let used = b0.used_prime;
             // a constant condition leaves one live side, which keeps the errors raised
@@ -860,23 +972,26 @@ impl<'a> Gen<'a> {
             if let Some(b) = self.guard(b0.clone(), cv.clone())?
                 && !b.dead
             {
-                out.extend(self.enumerate_cont(x, env, b, cont)?);
+                // an arm that surely holds leaves the later arms unread, so it ends the walk
+                if matches!(cv, V::C(CV::Bool(true))) {
+                    return Ok(Walk::after(out, self.enumerate_cont(x, env, b, cont)?));
+                }
+                out.extend(self.force(self.enumerate_cont(x, env, b, cont)?)?);
             }
             let ncv = self.not(&mut b0, cv)?;
             b0.used_prime = used;
             rest = self.guard(b0, ncv)?.filter(|b| !b.dead);
         }
         match (rest, other) {
-            (Some(b), Some(o)) => out.extend(self.enumerate_cont(o, env, b, cont)?),
+            (Some(b), Some(o)) => Ok(Walk::after(out, self.enumerate_cont(o, env, b, cont)?)),
             // no arm holds and there is no OTHER: TLC's error, a slot that stops the
             // run once the conditions' negations hold
             (Some(mut b), None) => {
                 self.check(&mut b, "false".into(), Kind::Error);
-                out.extend(self.run_cont(b, cont)?);
+                Ok(Walk::after(out, self.run_cont(b, cont)?))
             }
-            (None, _) => {}
+            (None, _) => Ok(out.into()),
         }
-        Ok(out)
     }
 
     /// A call of `n` as an action, which TLC may split Next into
@@ -888,7 +1003,7 @@ impl<'a> Gen<'a> {
         env: &Env<'a>,
         br: Cx,
         cont: &Rc<Cont<'a>>,
-    ) -> R<Vec<Cx>> {
+    ) -> R<Walk<'a>> {
         match self.user_call(env, n, args)? {
             Some((body, e2)) => {
                 let mut b = br;
@@ -931,7 +1046,7 @@ impl<'a> Gen<'a> {
                 // RestoreDepth ensures later conjuncts run at the outer call depth
                 let d = self.depth.get();
                 if d >= MAX_CALL_DEPTH {
-                    return self.nested(n, || Ok(Vec::new()));
+                    return self.nested(n, || Ok(Vec::new().into()));
                 }
                 self.depth.set(d + 1);
                 let next = Rc::new(Cont::RestoreDepth(d, cont.clone()));
@@ -941,7 +1056,7 @@ impl<'a> Gen<'a> {
             }
             None => {
                 let Some(b) = self.guard_expr(br, env, e)? else {
-                    return Ok(Vec::new());
+                    return Ok(Vec::new().into());
                 };
                 self.run_cont(b, cont)
             }
@@ -956,7 +1071,7 @@ impl<'a> Gen<'a> {
         env: &Env<'a>,
         br: Cx,
         cont: &Rc<Cont<'a>>,
-    ) -> R<Vec<Cx>> {
+    ) -> R<Walk<'a>> {
         if let Some(Bind::Lazy(a, e2)) = lookup(env, n) {
             let e2 = e2.clone();
             if !bound_before_enabled(env, n, &br) {
@@ -983,7 +1098,7 @@ impl<'a> Gen<'a> {
                 self.note_action(&b);
                 let depth = self.depth.get();
                 if depth >= MAX_CALL_DEPTH {
-                    return self.nested(n, || Ok(Vec::new()));
+                    return self.nested(n, || Ok(Vec::new().into()));
                 }
                 self.depth.set(depth + 1);
                 let next = Rc::new(Cont::RestoreDepth(depth, cont.clone()));
@@ -993,7 +1108,7 @@ impl<'a> Gen<'a> {
             }
         }
         let Some(b) = self.guard_expr(br, env, e)? else {
-            return Ok(Vec::new());
+            return Ok(Vec::new().into());
         };
         self.run_cont(b, cont)
     }
@@ -1007,14 +1122,14 @@ impl<'a> Gen<'a> {
         env: &Env<'a>,
         br: Cx,
         cont: &Rc<Cont<'a>>,
-    ) -> R<Vec<Cx>> {
+    ) -> R<Walk<'a>> {
         if let Some(v) = self.target(&br, env, lhs)
             && !br.assigns.contains_key(&v)
         {
             return self.assign_member(br, &v, env, rhs, cont);
         }
         let Some(b) = self.guard_expr(br, env, e)? else {
-            return Ok(Vec::new());
+            return Ok(Vec::new().into());
         };
         self.run_cont(b, cont)
     }
@@ -1065,13 +1180,13 @@ impl<'a> Gen<'a> {
         a: &'a Ast,
         b: Option<&'a Ast>,
         cont: &Rc<Cont<'a>>,
-    ) -> R<Vec<Cx>> {
+    ) -> R<Walk<'a>> {
         let mut b0 = br;
         b0.act.fixed = true;
         b0.used_prime = false;
         let (cv, seen) = self.ev_watching(&mut b0, env, c)?;
         let Some(cv) = cv else {
-            return Ok(vec![b0]);
+            return Ok(vec![b0].into());
         };
         if let V::C(CV::Bool(_)) = cv {
             self.raise_folded_cuts(&mut b0, &seen);
@@ -1086,16 +1201,16 @@ impl<'a> Gen<'a> {
             _ => {
                 let mut out = Vec::new();
                 if let Some(x) = self.guard(b0.clone(), cv.clone())? {
-                    out.extend(self.enumerate_cont(a, env, x, cont)?);
+                    out.extend(self.force(self.enumerate_cont(a, env, x, cont)?)?);
                 }
                 let used = b0.used_prime;
                 let mut b1 = b0;
                 let ncv = self.not(&mut b1, cv)?;
                 b1.used_prime = used;
-                if let Some(y) = self.guard(b1, ncv)? {
-                    out.extend(other(y)?);
+                match self.guard(b1, ncv)? {
+                    Some(y) => Ok(Walk::after(out, other(y)?)),
+                    None => Ok(out.into()),
                 }
-                Ok(out)
             }
         }
     }
@@ -1183,7 +1298,7 @@ impl<'a> Gen<'a> {
         mut combos: Vec<(Env<'a>, V, Vec<String>)>,
         b0: Cx,
         cont: &Rc<Cont<'a>>,
-    ) -> R<Vec<Cx>> {
+    ) -> R<Walk<'a>> {
         let runtime = combos.iter().any(|(_, g, _)| !matches!(g, V::C(_)));
         if combos.len() < 2 || (runtime && !b0.witness) {
             return self.enumerate_all(body, combos, b0, cont);
@@ -1227,12 +1342,11 @@ impl<'a> Gen<'a> {
                 combos[f].2.clone(),
             )];
             order.extend(combos[f + 1..].iter().rev().cloned());
-            out.extend(self.enumerate_all(body, order, b, cont)?);
+            out.extend(self.force(self.enumerate_all(body, order, b, cont)?)?);
         }
         // an empty domain makes the \\A true
         let empty: Vec<Cx> = self.guard(b0, none_before)?.into_iter().collect();
-        out.extend(self.run_cont_all(empty, cont)?);
-        Ok(out)
+        Ok(Walk::after(out, self.run_cont_all(empty, cont)?))
     }
 
     /// A search's \\A over the instances `combos`, of a domain known only at run time, whose
@@ -1346,19 +1460,20 @@ impl<'a> Gen<'a> {
     /// The instances of an action-level \\A, conjoined: each instance runs with the instances
     /// after it and then `cont` as its continuation, as TLC's `ActionItemList` holds them, so
     /// a lazy filter in one instance pulls its next member only after the later instances
-    /// (and their effects) ran for the member before
+    /// (and their effects) ran for the member before. The instances are one continuation
+    /// with a cursor, which `Gen::force` steps through, rather than a chain of them
     fn enumerate_all(
         &self,
         body: &'a Ast,
         combos: Vec<(Env<'a>, V, Vec<String>)>,
         b0: Cx,
         cont: &Rc<Cont<'a>>,
-    ) -> R<Vec<Cx>> {
-        let mut next = cont.clone();
-        for (e2, g, _) in combos.into_iter().rev() {
-            next = Rc::new(Cont::Instance(body, e2, g, next));
+    ) -> R<Walk<'a>> {
+        if combos.is_empty() {
+            return self.run_cont(b0, cont);
         }
-        self.run_cont(b0, &next)
+        let items: Rc<[(Env<'a>, V)]> = combos.into_iter().map(|(e2, g, _)| (e2, g)).collect();
+        self.run_cont(b0, &Rc::new(Cont::Instances(body, items, 0, cont.clone())))
     }
 
     /// The definition without parameters a name in SPECIFICATION means, after the cfg's

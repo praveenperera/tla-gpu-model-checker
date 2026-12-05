@@ -102,8 +102,11 @@ fn fault_code(kind: Kind) -> &'static str {
 fn slot_body(m: &Model, k: usize, ind: &str, body: Body) -> String {
     let sl = &m.slots[k];
     // Next's checks, then the ACTION_CONSTRAINT's, which TLC evaluates only on a successor the
-    // CONSTRAINT keeps
-    let (next, action) = sl.cx.checks.split_at(sl.ac_from.min(sl.cx.checks.len()));
+    // CONSTRAINT keeps, then fingerprinting's, which TLC evaluates only on one both keep
+    let n_checks = sl.cx.checks.len();
+    let ac_from = sl.ac_from.min(n_checks);
+    let fp_from = sl.fp_from.clamp(ac_from, n_checks);
+    let (next, action) = sl.cx.checks[..fp_from].split_at(ac_from);
     let pick = |checks: &[(String, Kind)], want: &dyn Fn(Kind) -> bool| -> Vec<String> {
         checks
             .iter()
@@ -134,10 +137,12 @@ fn slot_body(m: &Model, k: usize, ind: &str, body: Body) -> String {
             })
             .collect()
     };
-    let stops_next = pick_stops(0..next.len());
-    let stops_action = pick_stops(next.len()..sl.cx.checks.len());
+    let stops_next = pick_stops(0..ac_from);
+    let stops_action = pick_stops(ac_from..fp_from);
+    let stops_fp = pick_stops(fp_from..n_checks);
     let cons = pick(next, &|k| k.prunes());
     let action_cons = pick(action, &|k| k.prunes());
+    let fp_cons = pick(&sl.cx.checks[fp_from..], &|k| k.prunes());
     // any other encoding check only fails to pack a successor, which a pruned one never needs
     let ovf: Vec<(String, Kind)> = sl
         .cx
@@ -154,6 +159,8 @@ fn slot_body(m: &Model, k: usize, ind: &str, body: Body) -> String {
     roots.extend(cons.iter().map(|s| s.as_str()));
     roots.extend(stops_action.iter().map(|(s, _)| s.as_str()));
     roots.extend(action_cons.iter().map(|s| s.as_str()));
+    roots.extend(stops_fp.iter().map(|(s, _)| s.as_str()));
+    roots.extend(fp_cons.iter().map(|s| s.as_str()));
     roots.extend(ovf.iter().map(|(s, _)| s.as_str()));
     if let Some(c) = &sl.constraint {
         roots.extend(c.checks.iter().map(|(s, _)| s.as_str()));
@@ -267,7 +274,8 @@ fn slot_body(m: &Model, k: usize, ind: &str, body: Body) -> String {
     }
     // TLC's errors building the successor come before any pruning; then its CONSTRAINT, the
     // bounds and the conjuncts left over, an error evaluating which stops the run; then its
-    // ACTION_CONSTRAINT, evaluated only on a successor the CONSTRAINT keeps. A value an Append
+    // ACTION_CONSTRAINT, evaluated only on a successor the CONSTRAINT keeps; then the errors
+    // of fingerprinting a successor both keep, such as a lazy \cap's. A value an Append
     // cut short stops the run before anything reads it. The rest of the encoding is checked
     // last, as TLC has none and a pruned successor is never packed
     // the checks in order, so the first that fails names the fault and leaves its site; the
@@ -321,6 +329,8 @@ fn slot_body(m: &Model, k: usize, ind: &str, body: Body) -> String {
     }
     stop(&mut o, &stops_action);
     prune(&mut o, &action_cons);
+    stop(&mut o, &stops_fp);
+    prune(&mut o, &fp_cons);
     if fault {
         stop(&mut o, &ovf);
         // the CONSTRAINT's runtime checks and the VIEW read the packed successor, which an

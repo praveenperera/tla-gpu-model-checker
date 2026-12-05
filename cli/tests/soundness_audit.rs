@@ -31,3 +31,6 @@ mod jvm_properties;
 
 #[path = "soundness_audit/lazy_union.rs"]
 mod lazy_union;
+
+#[path = "soundness_audit/lazy_fingerprint.rs"]
+mod lazy_fingerprint;

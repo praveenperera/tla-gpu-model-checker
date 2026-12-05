@@ -11,7 +11,7 @@
 //! keeps uncertainty explicit (`Opaque`, `Normalized`), memoizes operator calls, and skips
 //! unreachable arms of constant conditions.
 
-use super::{Cont, Cx, Env, Gen, V};
+use super::{Cont, Cx, Env, Gen, V, Walk};
 use crate::cv::{CV, EVAL_ERROR, R, Sym, UNDECIDED_ORDER};
 use crate::stage::{
     AssignedHeld, AssignedSet, Bind, BuiltOrder, Kind, SetX, SharedBuilt, SharedSet, bind,
@@ -213,6 +213,18 @@ pub(crate) enum Held<'a> {
     Shared(Rc<SharedSet>),
 }
 
+impl Held<'_> {
+    /// Whether TLC holds this set as one that is not `Enumerable` (`Int`, `Nat`, `STRING`)
+    fn unenumerable(&self) -> bool {
+        match self {
+            Held::Built(v, _) | Held::Lazy(v) | Held::Normalized(v) => {
+                crate::stage::unenumerable(v)
+            }
+            _ => false,
+        }
+    }
+}
+
 impl<'a> Held<'a> {
     /// Whether this tree contains any unevaluated lazy `SetPredValue`
     fn has_filter(&self) -> bool {
@@ -291,7 +303,7 @@ impl<'a> Gen<'a> {
         env: &Env<'a>,
         rhs: &'a Ast,
         cont: &Rc<Cont<'a>>,
-    ) -> R<Vec<Cx>> {
+    ) -> R<Walk<'a>> {
         let shape = self.set_shape(&br, env, rhs);
         match shape {
             SetShape::BuiltFlat => {
@@ -328,7 +340,7 @@ impl<'a> Gen<'a> {
                 let (mut b, held) =
                     crate::stage::assigning(ty.as_ref(), || self.held_built(b, env, rhs))?;
                 let Some(h) = held else {
-                    return Ok(vec![b]);
+                    return Ok(vec![b].into());
                 };
                 let (val, aset) = match h {
                     Held::Built(val, order) => (val, AssignedSet::Built(SharedBuilt::new(order))),
@@ -341,7 +353,7 @@ impl<'a> Gen<'a> {
                             ),
                             Err(m) => {
                                 self.fail_branch(&mut b, mark, m)?;
-                                return Ok(vec![b]);
+                                return Ok(vec![b].into());
                             }
                         }
                     }
@@ -360,7 +372,7 @@ impl<'a> Gen<'a> {
                 let staged =
                     crate::stage::assigning(ty.as_ref(), || self.ev_branch(&mut b, env, rhs));
                 let Some(val) = staged? else {
-                    return Ok(vec![b]);
+                    return Ok(vec![b].into());
                 };
                 let aset = match shape {
                     SetShape::LazyFlat => AssignedSet::LazyFlat,
@@ -374,7 +386,9 @@ impl<'a> Gen<'a> {
             SetShape::BuiltWalk | SetShape::LazyWalk | SetShape::BranchWalk => {
                 let ty = self.var_ty(v);
                 let mut out = Vec::new();
-                for (mut b, held) in self.held(br, env, rhs)? {
+                let walked = self.held(br, env, rhs)?;
+                let n = walked.len();
+                for (i, (mut b, held)) in walked.into_iter().enumerate() {
                     let Some(h) = held else {
                         out.push(b);
                         continue;
@@ -416,9 +430,13 @@ impl<'a> Gen<'a> {
                     };
                     b.assigned_sets.insert(v.to_string(), aset);
                     b.assigns.insert(v.to_string(), val);
-                    out.extend(self.run_cont(b, cont)?);
+                    let w = self.run_cont(b, cont)?;
+                    if i + 1 == n {
+                        return Ok(Walk::after(out, w));
+                    }
+                    out.extend(self.force(w)?);
                 }
-                Ok(out)
+                Ok(out.into())
             }
         }
     }
@@ -432,16 +450,23 @@ impl<'a> Gen<'a> {
         env: &Env<'a>,
         rhs: &'a Ast,
         cont: &Rc<Cont<'a>>,
-    ) -> R<Vec<Cx>> {
+    ) -> R<Walk<'a>> {
         let elem_form = self.elem_assigned_set(&br, env, rhs, 0);
         let mut out = Vec::new();
-        for (b, held) in self.held(br, env, rhs)? {
-            match held {
-                None => out.push(b),
-                Some(h) => out.extend(self.assign_held(b, v, &h, &elem_form, cont)?),
+        let walked = self.held(br, env, rhs)?;
+        let n = walked.len();
+        for (i, (b, held)) in walked.into_iter().enumerate() {
+            let Some(h) = held else {
+                out.push(b);
+                continue;
+            };
+            let w = self.assign_held(b, v, &h, &elem_form, cont)?;
+            if i + 1 == n {
+                return Ok(Walk::after(out, w));
             }
+            out.extend(self.force(w)?);
         }
-        Ok(out)
+        Ok(out.into())
     }
 
     /// Enumerates `h` into `v`, running `cont` depth-first for each yielded member
@@ -452,7 +477,7 @@ impl<'a> Gen<'a> {
         h: &Held<'a>,
         elem_form: &AssignedSet,
         cont: &Rc<Cont<'a>>,
-    ) -> R<Vec<Cx>> {
+    ) -> R<Walk<'a>> {
         match h {
             Held::Built(s, _) => self.assign_value(b0, v, s.clone(), true, elem_form, cont),
             Held::Lazy(s) => self.assign_value(b0, v, s.clone(), false, elem_form, cont),
@@ -473,7 +498,8 @@ impl<'a> Gen<'a> {
                     b.label.push(format!("{v}'={m}"));
                     b.assigned_sets.insert(v.to_string(), elem_form.clone());
                     b.assigns.insert(v.to_string(), V::C(m));
-                    self.run_cont(b, cont)
+                    // the next candidate is tested only after this member's conjuncts ran
+                    self.force(self.run_cont(b, cont)?)
                 })?;
                 produced.extend(res);
                 // as for an \E, an empty set keeps any errors or effects raised computing it
@@ -482,7 +508,7 @@ impl<'a> Gen<'a> {
                         self.guard(b0, V::C(CV::Bool(false)))?.into_iter().collect();
                     return self.run_cont_all(dead, cont);
                 }
-                Ok(produced)
+                Ok(produced.into())
             }
         }
     }
@@ -497,7 +523,7 @@ impl<'a> Gen<'a> {
         sorted: bool,
         elem_form: &AssignedSet,
         cont: &Rc<Cont<'a>>,
-    ) -> R<Vec<Cx>> {
+    ) -> R<Walk<'a>> {
         if let V::H(h) = &s {
             let mut brs = self.assign_h_member(b0, v, h)?;
             for b in &mut brs {
@@ -516,7 +542,7 @@ impl<'a> Gen<'a> {
             Ok(d) => d,
             Err(m) => {
                 self.fail_branch(&mut b0, mark, m)?;
-                return Ok(vec![b0]);
+                return Ok(vec![b0].into());
             }
         };
         if sorted && b0.witness {
@@ -527,7 +553,8 @@ impl<'a> Gen<'a> {
             return self.run_cont_all(dead, cont);
         }
         let mut out = Vec::new();
-        for (x, g) in dom {
+        let n = dom.len();
+        for (i, (x, g)) in dom.into_iter().enumerate() {
             let Some(mut b) = self.guard(b0.clone(), g)? else {
                 continue;
             };
@@ -538,9 +565,13 @@ impl<'a> Gen<'a> {
             b.label.push(format!("{v}'={x}"));
             b.assigned_sets.insert(v.to_string(), elem_form.clone());
             b.assigns.insert(v.to_string(), V::C(x));
-            out.extend(self.run_cont(b, cont)?);
+            let w = self.run_cont(b, cont)?;
+            if i + 1 == n {
+                return Ok(Walk::after(out, w));
+            }
+            out.extend(self.force(w)?);
         }
-        Ok(out)
+        Ok(out.into())
     }
 
     /// Streams each member of `h` lazily in TLC's exact enumeration order, invoking `on_member`
@@ -638,26 +669,36 @@ impl<'a> Gen<'a> {
                 }
                 on_member(b, m)
             }),
-            Held::Cap(a, b_set) => self.walk_held(b0, a, &mut |mut b, m| {
-                let mark = (b.checks.len(), b.err_at.len());
-                let outer = std::mem::replace(&mut b.used_prime, false);
-                let hit = match self.held_member(&mut b, &m, &V::C(CV::Bool(true)), b_set) {
-                    Ok(v) => v,
-                    Err(err) => {
-                        self.fail_branch(&mut b, mark, err)?;
-                        b.used_prime |= outer;
+            // TLC's SetCapValue$Enumerator lists `a` unless it is not Enumerable (`Int`, `Nat`,
+            // `STRING`), when it lists the other operand, testing each member in the one it
+            // does not list
+            Held::Cap(a, b_set) => {
+                let (listed, tested) = if a.unenumerable() {
+                    (b_set, a)
+                } else {
+                    (a, b_set)
+                };
+                self.walk_held(b0, listed, &mut |mut b, m| {
+                    let mark = (b.checks.len(), b.err_at.len());
+                    let outer = std::mem::replace(&mut b.used_prime, false);
+                    let hit = match self.held_member(&mut b, &m, &V::C(CV::Bool(true)), tested) {
+                        Ok(v) => v,
+                        Err(err) => {
+                            self.fail_branch(&mut b, mark, err)?;
+                            b.used_prime |= outer;
+                            return Ok(vec![b]);
+                        }
+                    };
+                    let Some(mut b) = self.guard(b, hit)? else {
+                        return Ok(Vec::new());
+                    };
+                    b.used_prime |= outer;
+                    if b.dead {
                         return Ok(vec![b]);
                     }
-                };
-                let Some(mut b) = self.guard(b, hit)? else {
-                    return Ok(Vec::new());
-                };
-                b.used_prime |= outer;
-                if b.dead {
-                    return Ok(vec![b]);
-                }
-                on_member(b, m)
-            }),
+                    on_member(b, m)
+                })
+            }
             Held::Diff(a, b_set) => self.walk_held(b0, a, &mut |mut b, m| {
                 let mark = (b.checks.len(), b.err_at.len());
                 let outer = std::mem::replace(&mut b.used_prime, false);

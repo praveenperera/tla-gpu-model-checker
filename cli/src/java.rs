@@ -24,7 +24,7 @@ use crate::generator::JvmProperties;
 use crate::{pcal, sany, tlc};
 
 /// The Java system property SANY and TLC read their module search path from
-const TLA_LIBRARY: &str = "-DTLA-Library=";
+const TLA_LIBRARY_NAME: &str = "TLA-Library";
 
 /// Where the TLA+ tools keep their standard modules, as a classpath resource
 const STANDARD_MODULES: &str = "tla2sany/StandardModules";
@@ -52,10 +52,13 @@ tla2sany/StandardModules under each classpath directory, then the CommunityModul
 TLAPS modules built into warpspec, then SANY's standard modules. A spec not found where its
 path points is looked up the same way.
 
-System properties (-Dname=value) are kept for TLCGet(\"-Dname\") to read, as TLC reads them.
-warpspec evaluates action composition (\\cdot) as TLC does with
--Dtlc2.tool.impl.Tool.cdot=true, and TLCGet reads that value unless the command line sets
-another; a spec that writes \\cdot with that property set otherwise exits 1 with an error.
+System properties (-Dname=value) are kept for TLCGet(\"-Dname\") to read, as TLC reads them,
+from JAVA_TOOL_OPTIONS, JDK_JAVA_OPTIONS, the command line and _JAVA_OPTIONS in that order,
+the last value of a name winning. Only the properties given are set, as in plain java:
+TLCGet(\"-Dtlc2.tool.impl.Tool.cdot\") reads the key itself unless one sets it, and a spec
+that reaches action composition (\\cdot) without -Dtlc2.tool.impl.Tool.cdot=true exits 1
+with an error, as TLC evaluates it only with that property. A property the JVM or TLC sets
+itself, such as java.version, exits 1 with an error unless the command line sets it.
 Other JVM options (-X..., -XX:..., -ea, -server, --add-opens, ...) are skipped. An unknown
 option, or any other main class, such as tlc2.REPL, exits 1 with an error.";
 
@@ -137,6 +140,12 @@ pub enum ArgError {
     UnknownJar(String),
     /// A main class warpspec has no counterpart for
     UnsupportedClass(String),
+    /// An environment variable the JVM reads options from, holding an option whose system
+    /// properties warpspec cannot read: quoting, an argument file, or an options file
+    UnreadableEnv {
+        var: &'static str,
+        option: String,
+    },
 }
 
 impl fmt::Display for ArgError {
@@ -154,6 +163,10 @@ impl fmt::Display for ArgError {
             Self::UnsupportedClass(class) => write!(
                 f,
                 "warpspec java runs only tlc2.TLC (warpspec tlc), tla2sany.SANY (warpspec sany) and pcal.trans (warpspec pcal), not {class}; run {class} with Java and the TLA+ tools"
+            ),
+            Self::UnreadableEnv { var, option } => write!(
+                f,
+                "{var} holds {option}, which may set Java system properties warpspec java cannot read; give the options without quotes, argument files or options files"
             ),
         }
     }
@@ -197,17 +210,62 @@ const SKIPPED_PREFIXES: &[&str] = &[
 /// JVM options that tune the JVM alone, whole
 const SKIPPED: &[&str] = &["-server", "-client", "-showversion", "--enable-preview"];
 
+/// The environment variables the JVM reads options from before the command line's own, in the
+/// order it reads them (`java` puts `JDK_JAVA_OPTIONS` before the command line's options)
+const ENV_BEFORE: &[&str] = &["JAVA_TOOL_OPTIONS", "JDK_JAVA_OPTIONS"];
+
+/// The environment variable the JVM reads options from after the command line's own, so its
+/// system properties override the command line's
+const ENV_AFTER: &str = "_JAVA_OPTIONS";
+
+/// Sets the system properties the options of environment variable `var` set, as the JVM
+/// splits them at white space; an option whose properties that split cannot tell (quoting, an
+/// `@` argument file, `-XX:Flags=` or `-XX:VMOptionsFile=`) is refused
+fn env_properties(
+    var: &'static str,
+    env: &dyn Fn(&str) -> Option<String>,
+    properties: &mut JvmProperties,
+) -> Result<(), ArgError> {
+    let Some(value) = env(var) else {
+        return Ok(());
+    };
+    for option in value.split_ascii_whitespace() {
+        if option.contains(['"', '\''])
+            || option.starts_with('@')
+            || option.starts_with("-XX:Flags=")
+            || option.starts_with("-XX:VMOptionsFile=")
+        {
+            return Err(ArgError::UnreadableEnv {
+                var,
+                option: option.to_string(),
+            });
+        }
+        if let Some(p) = option.strip_prefix("-D") {
+            let (name, value) = p.split_once('=').unwrap_or((p, ""));
+            properties.set(name, value);
+        }
+    }
+    Ok(())
+}
+
 /// The paths of a path-separated list, as Java splits a classpath or `TLA-Library`
 fn split(list: &str) -> impl Iterator<Item = PathBuf> + '_ {
     std::env::split_paths(list).filter(|d| !d.as_os_str().is_empty())
 }
 
-/// The tool and its arguments a `java` command line runs
-pub fn parse(args: &[OsString]) -> Result<Invocation, ArgError> {
+/// The tool and its arguments a `java` command line runs, with the JVM options of the
+/// environment variables `env` gives (`JAVA_TOOL_OPTIONS`, `JDK_JAVA_OPTIONS` and
+/// `_JAVA_OPTIONS`)
+pub fn parse(
+    args: &[OsString],
+    env: &dyn Fn(&str) -> Option<String>,
+) -> Result<Invocation, ArgError> {
     // like any system property, and like the classpath, the last one given wins
-    let mut library: Option<String> = None;
     let mut classpath: Option<String> = None;
     let mut properties = JvmProperties::java();
+    for var in ENV_BEFORE {
+        env_properties(var, env, &mut properties)?;
+    }
     let mut args = args.iter();
     while let Some(arg) = args.next() {
         let text = arg.to_string_lossy();
@@ -238,13 +296,8 @@ pub fn parse(args: &[OsString]) -> Result<Invocation, ArgError> {
                 value(flag)?;
                 continue;
             }
-            flag if flag.starts_with(TLA_LIBRARY) => {
-                let dirs = &flag[TLA_LIBRARY.len()..];
-                properties.set("TLA-Library", dirs);
-                library = Some(dirs.to_string());
-                continue;
-            }
-            // `-Dname=value`, or `-Dname`, which Java sets to the empty string
+            // `-Dname=value`, or `-Dname`, which Java sets to the empty string; the last
+            // `TLA-Library` is the module search path
             flag if flag.starts_with("-D") => {
                 let (name, value) = flag[2..].split_once('=').unwrap_or((&flag[2..], ""));
                 properties.set(name, value);
@@ -269,9 +322,10 @@ pub fn parse(args: &[OsString]) -> Result<Invocation, ArgError> {
             class => class,
         };
         let tool = Tool::of(class).ok_or_else(|| ArgError::UnsupportedClass(class.into()))?;
+        env_properties(ENV_AFTER, env, &mut properties)?;
         let path = ModulePath {
-            library: library
-                .as_deref()
+            library: properties
+                .get(TLA_LIBRARY_NAME)
                 .map(split)
                 .into_iter()
                 .flatten()
@@ -298,7 +352,7 @@ pub fn parse(args: &[OsString]) -> Result<Invocation, ArgError> {
 /// `warpspec java`: runs the tool the `java` command line `args` names, exiting with its exit
 /// code, or 1 when there is none to run
 pub fn main(args: &[OsString]) -> ExitCode {
-    match parse(args) {
+    match parse(args, &|var| std::env::var(var).ok()) {
         Ok(Invocation {
             tool: Tool::Tlc,
             path,
@@ -374,9 +428,14 @@ mod tests {
         a.iter().map(OsString::from).collect()
     }
 
+    /// `super::parse` with no JVM options in the environment
+    fn parse(a: &[OsString]) -> Result<Invocation, ArgError> {
+        super::parse(a, &|_| None)
+    }
+
     fn library(dirs: &[&str]) -> String {
         let joined = std::env::join_paths(dirs).expect("joins");
-        format!("{TLA_LIBRARY}{}", joined.to_string_lossy())
+        format!("-D{TLA_LIBRARY_NAME}={}", joined.to_string_lossy())
     }
 
     #[test]
@@ -484,6 +543,49 @@ mod tests {
         );
         // the tool's own arguments are not the JVM's
         assert_eq!(inv.args, args(&["-Dnot.a.jvm.option=1", "S"]));
+    }
+
+    /// The JVM reads `JAVA_TOOL_OPTIONS`, then `JDK_JAVA_OPTIONS`, then the command line, then
+    /// `_JAVA_OPTIONS`, the last value of a property winning; a name may start with `-`
+    #[test]
+    fn reads_system_properties_from_the_jvm_environment() {
+        let env = |var: &str| match var {
+            "JAVA_TOOL_OPTIONS" => Some("-Xmx1g -Da=tool -Db=tool -Dc=tool -Dd=tool".into()),
+            "JDK_JAVA_OPTIONS" => Some("-Db=jdk -Dc=jdk\t-D-dash=x".into()),
+            "_JAVA_OPTIONS" => Some(" -Dd=after ".into()),
+            _ => None,
+        };
+        let inv = super::parse(&args(&["-Dc=line", "-Dd=line", "tlc2.TLC", "S"]), &env)
+            .expect("the arguments parse");
+        assert_eq!(
+            inv.properties.iter().collect::<Vec<_>>(),
+            vec![
+                ("-dash", "x"),
+                ("a", "tool"),
+                ("b", "jdk"),
+                ("c", "line"),
+                ("d", "after"),
+            ]
+        );
+        // a library the environment gives is the module search path too
+        let env = |var: &str| (var == "JAVA_TOOL_OPTIONS").then(|| library(&["lib"]));
+        let inv = super::parse(&args(&["tlc2.TLC", "S"]), &env).expect("the arguments parse");
+        assert_eq!(inv.path.library, vec![PathBuf::from("lib")]);
+        for option in [
+            "-Dx=\"a\"",
+            "@args.txt",
+            "-XX:VMOptionsFile=o.txt",
+            "-XX:Flags=f",
+        ] {
+            let env = |var: &str| (var == "_JAVA_OPTIONS").then(|| option.to_string());
+            assert_eq!(
+                super::parse(&args(&["tlc2.TLC", "S"]), &env),
+                Err(ArgError::UnreadableEnv {
+                    var: "_JAVA_OPTIONS",
+                    option: option.into()
+                })
+            );
+        }
     }
 
     #[test]
