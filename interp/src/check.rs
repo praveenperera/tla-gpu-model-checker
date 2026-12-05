@@ -84,6 +84,8 @@ pub enum Verdict {
         invariant: String,
         message: String,
         initial: bool,
+        /// What kind of error it is, which decides TLC's totals on an initial state
+        raised: Raised,
     },
     Deadlock,
     /// A PROPERTY's state predicate fails on an initial state, or its `[][A]_v` on a step
@@ -115,11 +117,35 @@ pub enum InitStep {
     /// Evaluating the initial predicate, where TLC stops with its totals so far
     Predicate,
     /// Checking an initial state the predicate gave, its CONSTRAINT or VIEW, where TLC's
-    /// totals depend on how it raised the error: one it raises as a `FingerprintException`
-    /// (a composite value's operation, such as membership in a listed set or applying a
-    /// tuple) makes it compute the initial states again and count them all, which the
-    /// interpreter cannot tell apart, so its totals are not TLC's
-    State,
+    /// totals depend on what kind of error it raised
+    State(Raised),
+}
+
+/// What kind of error TLC raises, which decides its totals where it raises one checking an
+/// initial state
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Raised {
+    /// TLC's own error, such as comparing values of different kinds. Where a composite
+    /// value's operation raises it (membership in a listed set, `\subseteq`, applying a
+    /// tuple), TLC raises it as a `FingerprintException`, computes the initial states again
+    /// and counts them all, which the interpreter does not tell apart, so its totals are not
+    /// TLC's
+    Tlc,
+    /// A standard module's error, such as `x \div 0`, or a failed `Assert`, which those
+    /// operations never raise, as their operands are values already: TLC closes with its
+    /// totals so far
+    Module,
+}
+
+impl Raised {
+    /// The kind of error `f` is, none for a fault TLC does not raise
+    fn of(f: &Fault) -> Option<Raised> {
+        match f {
+            Fault::Eval(_) => Some(Raised::Tlc),
+            Fault::Module(_) | Fault::Assert(_) => Some(Raised::Module),
+            Fault::MaybeEval(_) | Fault::Unsupported(_) => None,
+        }
+    }
 }
 
 /// What raised a [`Verdict::NextError`], which decides TLC's exit code and what its trace
@@ -254,8 +280,13 @@ struct Node {
     level: u64,
 }
 
-/// A failed invariant: its code (index + 1, `EVAL` set for an evaluation error) and the state
-const EVAL: u32 = 1 << 30;
+/// How a state fails an invariant
+enum Breach {
+    /// The invariant is FALSE there
+    False,
+    /// Evaluating it raised an error TLC raises too
+    Error { message: String, raised: Raised },
+}
 
 /// Where a failure was met: a kept state, or a pruned one after its parent
 #[derive(Clone)]
@@ -614,8 +645,8 @@ fn permute(v: &Value, p: &HashMap<Atom, Value>, budget: Budget<'_>) -> R<Value> 
 /// the states in the order it found them and checks each successor as it generates it
 enum Failure {
     Deadlock(u32),
-    /// An invariant's code (index + 1, `EVAL` set for an evaluation error), where, and why
-    Invariant(u32, At, String),
+    /// The index of the invariant that fails, where, and how
+    Invariant(usize, At, Breach),
     /// A kept state whose successors failed to compute
     Next(Broken),
     /// The index of the PROPERTY part that fails, into the program's list of its kind
@@ -684,28 +715,29 @@ impl<'m, 'p> Search<'m, 'p> {
 
     /// The first invariant `t`, a state at TLC level `level`, fails, as a code, with why when
     /// it fails to evaluate
-    fn invariants(&self, t: &[Value], level: u64) -> R<Option<(u32, String)>> {
+    fn invariants(&self, t: &[Value], level: u64) -> R<Option<(usize, Breach)>> {
         self.m.level.set(level);
         for (k, (_, e)) in self.prog.invariants.iter().enumerate() {
-            let code = k as u32 + 1;
-            match self.m.eval(e, &None, &Ctx::state(t)) {
-                Ok(Value::Bool(true)) => {}
-                Ok(Value::Bool(false)) => return Ok(Some((code, String::new()))),
-                Ok(v) => {
-                    return Ok(Some((
-                        code | EVAL,
-                        format!(
-                            "The invariant {} is not a Boolean: it is a {}",
-                            self.prog.invariants[k].0,
-                            v.describe()
-                        ),
-                    )));
-                }
-                Err(Fault::Eval(why) | Fault::Module(why) | Fault::Assert(why)) => {
-                    return Ok(Some((code | EVAL, why)));
-                }
-                Err(u) => return Err(u),
-            }
+            let breach = match self.m.eval(e, &None, &Ctx::state(t)) {
+                Ok(Value::Bool(true)) => continue,
+                Ok(Value::Bool(false)) => Breach::False,
+                Ok(v) => Breach::Error {
+                    message: format!(
+                        "The invariant {} is not a Boolean: it is a {}",
+                        self.prog.invariants[k].0,
+                        v.describe()
+                    ),
+                    raised: Raised::Tlc,
+                },
+                Err(f) => match Raised::of(&f) {
+                    Some(raised) => Breach::Error {
+                        message: f.to_string(),
+                        raised,
+                    },
+                    None => return Err(f),
+                },
+            };
+            return Ok(Some((k, breach)));
         }
         Ok(None)
     }
@@ -916,7 +948,7 @@ impl<'m, 'p> Search<'m, 'p> {
         let mut next = vec![None; prog.vars.len()];
         m.level.set(0);
         // an error checking an initial state, kept apart from one evaluating Init itself
-        let mut checking: Option<String> = None;
+        let mut checking: Option<(String, Raised)> = None;
         let res = {
             let this = &mut *self;
             let (found, level, checking) = (&mut found, &mut level, &mut checking);
@@ -925,11 +957,13 @@ impl<'m, 'p> Search<'m, 'p> {
                 this.stats.generated += 1;
                 *found = match this.initial(t, level) {
                     Ok(f) => f,
-                    Err(Fault::Eval(why) | Fault::Module(why) | Fault::Assert(why)) => {
-                        *checking = Some(why);
-                        return Ok(false);
-                    }
-                    Err(u) => return Err(u),
+                    Err(f) => match Raised::of(&f) {
+                        Some(raised) => {
+                            *checking = Some((f.to_string(), raised));
+                            return Ok(false);
+                        }
+                        None => return Err(f),
+                    },
                 };
                 this.m.level.set(0);
                 // the limits hold within Init, which may give more states than they allow
@@ -951,8 +985,8 @@ impl<'m, 'p> Search<'m, 'p> {
             }
             Err(u) => return Err(u),
         }
-        if let Some(message) = checking {
-            let at = InitStep::State;
+        if let Some((message, raised)) = checking {
+            let at = InitStep::State(raised);
             return Ok((Verdict::InitError { message, at }, None));
         }
         if let Some(f) = found {
@@ -1074,8 +1108,8 @@ impl<'m, 'p> Search<'m, 'p> {
             },
         };
         // TLC checks a new initial state's invariants, then the PROPERTY's state predicates
-        if let Some((code, why)) = self.invariants(&t, 1)? {
-            return Ok(Some(Failure::Invariant(code, at, why)));
+        if let Some((k, breach)) = self.invariants(&t, 1)? {
+            return Ok(Some(Failure::Invariant(k, at, breach)));
         }
         Ok(self
             .properties(PropertyKind::Initial, None, &t, 1)?
@@ -1149,9 +1183,9 @@ impl<'m, 'p> Search<'m, 'p> {
         // TLC checks the invariants of a state it has not seen, then the PROPERTY's
         // [][A]_v on every step it generates, at the level of the state the step leaves
         if !matches!(at, At::Seen { .. })
-            && let Some((code, why)) = self.invariants(&t, depth)?
+            && let Some((k, breach)) = self.invariants(&t, depth)?
         {
-            return Ok(Some(Failure::Invariant(code, at, why)));
+            return Ok(Some(Failure::Invariant(k, at, breach)));
         }
         Ok(self
             .properties(PropertyKind::Action, Some(s), &t, depth - 1)?
@@ -1165,24 +1199,26 @@ impl<'m, 'p> Search<'m, 'p> {
                 let path = self.path(&At::Kept(i));
                 (Verdict::Deadlock, Some(self.render(&path, Head::Deadlock)))
             }
-            Failure::Invariant(code, at, why) => {
-                let name = self.prog.invariants[((code & !EVAL) - 1) as usize]
-                    .0
-                    .clone();
+            Failure::Invariant(k, at, breach) => {
+                let name = self.prog.invariants[k].0.clone();
                 let path = self.path(&at);
-                if code & EVAL != 0 {
-                    let t = self.render(&path, Head::InvariantError(&name));
-                    (
-                        Verdict::InvariantError {
-                            invariant: name,
-                            message: why,
-                            initial: path.len() == 1,
-                        },
-                        Some(t),
-                    )
-                } else {
-                    let t = self.render(&path, Head::Violated(&name));
-                    (Verdict::Violated { invariant: name }, Some(t))
+                match breach {
+                    Breach::Error { message, raised } => {
+                        let t = self.render(&path, Head::InvariantError(&name));
+                        (
+                            Verdict::InvariantError {
+                                invariant: name,
+                                message,
+                                initial: path.len() == 1,
+                                raised,
+                            },
+                            Some(t),
+                        )
+                    }
+                    Breach::False => {
+                        let t = self.render(&path, Head::Violated(&name));
+                        (Verdict::Violated { invariant: name }, Some(t))
+                    }
                 }
             }
             Failure::Property(kind, k, at) => {

@@ -1014,9 +1014,14 @@ impl Gen<'_> {
                 self.check(cx, format!("{t}.{}", k + 2), *kind);
             }
         }
+        // a product of instances that each yield at most one branch yields at most one
+        let hi = match fold {
+            Fold::Prod(_) if self.irange(&r).is_some_and(|(lo, hi)| lo >= 0 && hi <= 1) => 1,
+            _ => i64::MAX,
+        };
         Ok(match ty {
             "bool" => V::B(self.t(cx, "bool", format!("{t}.0"))),
-            "i64" => self.ti(cx, format!("{t}.0"), Some((0, i64::MAX))),
+            "i64" => self.ti(cx, format!("{t}.0"), Some((0, hi))),
             _ => V::H(self.t(cx, "u32", format!("{t}.0"))),
         })
     }

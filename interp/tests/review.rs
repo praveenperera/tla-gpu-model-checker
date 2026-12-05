@@ -8,7 +8,7 @@ use serde_json::{Value as Json, json};
 
 use warpspec_interp::{
     AfterAssigned, InitCount, InitStep, Limits, MemoryLimit, NextCause, Options, PropertyKind,
-    Report, Stop, Verdict, check,
+    Raised, Report, Stop, Verdict, check,
 };
 
 fn spec(name: &str) -> PathBuf {
@@ -108,6 +108,7 @@ fn assert_evaluates_its_message_on_an_initial_state() {
                     invariant,
                     message,
                     initial,
+                    ..
                 },
             ..
         }) => {
@@ -264,7 +265,17 @@ fn an_init_error_says_whether_init_or_a_state_check_raised_it() {
         r => panic!("{name}: {r:?}"),
     };
     assert_eq!(at("InitPredicateListed"), InitStep::Predicate);
-    assert_eq!(at("InitConstraintListed"), InitStep::State);
+    assert_eq!(at("InitConstraintListed"), InitStep::State(Raised::Tlc));
+    // `x \div 0` in an initial state's invariant is a standard module's error, which keeps
+    // TLC's totals
+    assert!(matches!(
+        run("InitInvErr").map(|r| r.verdict),
+        Ok(Verdict::InvariantError {
+            initial: true,
+            raised: Raised::Module,
+            ..
+        })
+    ));
 }
 
 #[test]
@@ -376,6 +387,7 @@ fn the_finiteness_of_a_difference_of_infinite_sets_is_tlcs_error() {
                     invariant,
                     message,
                     initial: true,
+                    ..
                 },
             ..
         }) => {
@@ -804,6 +816,7 @@ fn a_cardinality_past_tlcs_integers_is_tlcs_overflow() {
                     invariant,
                     message,
                     initial: true,
+                    ..
                 },
             ..
         }) => {
@@ -1271,6 +1284,7 @@ fn inv_error_on_init(name: &str) -> String {
                     invariant,
                     message,
                     initial: true,
+                    ..
                 },
             ..
         }) if invariant == "Inv" => message,
@@ -1461,7 +1475,7 @@ fn the_configured_set_bound_reaches_every_listing_and_intervals_stay_walkable() 
     for name in ["EvalProductBound", "StringProductBound"] {
         let r = run_with(name, name, &bound11).expect("checks");
         assert!(
-            matches!(&r.verdict, Verdict::InvariantError { invariant, initial: true, message }
+            matches!(&r.verdict, Verdict::InvariantError { invariant, initial: true, message, .. }
                 if invariant == "Inv" && message.contains("too many elements (>11)")),
             "{name}: {:?}",
             r.verdict

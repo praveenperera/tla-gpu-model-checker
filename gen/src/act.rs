@@ -98,7 +98,11 @@ impl<'a> Gen<'a> {
         br.used_prime = false;
         let sets = self.rt.sets();
         let m = self.mult(&mut br, env, e)?;
-        if self.rt.sets() > sets && !matches!(m, V::C(CV::Int(0 | 1))) {
+        // a fork of at most one branch, such as an action's `\A` whose instances do not fork,
+        // runs every write before its one successor in TLC too
+        let one_branch =
+            matches!(m, V::C(CV::Int(0 | 1))) || self.irange(&m).is_some_and(|(_, hi)| hi <= 1);
+        if self.rt.sets() > sets && !one_branch {
             self.forked_sets.set(true);
         }
         match m {
@@ -753,6 +757,10 @@ impl<'a> Gen<'a> {
             // [A]_v in an action is A \/ UNCHANGED v: TLC walks A's successors, then the
             // one leaving v unchanged (Tool.java getNextStates, OPCODE_sa)
             Ast::BoxAction(a, v) => {
+                // TLC's split into actions stops at [A]_v, so the action holding it names
+                // both, not the operators A reaches
+                let mut br = br;
+                br.act.fixed = true;
                 let mut out = self.enumerate(a, env, br.clone())?;
                 let mut b = br;
                 let mark = (b.checks.len(), b.err_at.len());
@@ -805,19 +813,23 @@ impl<'a> Gen<'a> {
 
     /// The branches folding the primeless fork `e` leaves, or None to enumerate it instead
     fn enumerate_folded(&self, e: &'a Ast, env: &Env<'a>, br: &Cx) -> R<Option<Vec<Cx>>> {
-        // in Init an unprimed `x \in S` assigns, so only Next folds primeless forks; once
-        // every variable is assigned a primed one is a value too, which an arena model folds
-        // as well, as its runtime sets can be too wide to fork per member. Once Init has
-        // assigned every variable TLC evaluates the rest as a Boolean rather than walking its
-        // branches (Tool.java getInitStates, allAssigned), so a fork there gives one state
         let fork = matches!(e, Ast::Or(_) | Ast::Quant(..) | Ast::Bin("=>", ..))
             || self.is_let_fn_app(env, e);
-        let folds = if br.init {
-            self.all_assigned(br)
-        } else {
-            self.is_primeless(e, env) || (self.interned() && self.all_assigned(br))
-        };
-        if fork && folds {
+        // once Init has assigned every variable TLC evaluates the rest as a Boolean rather
+        // than walking its branches (Tool.java getInitStates, allAssigned), so a fork there
+        // gives one state, and a disjunct after one that holds is never evaluated
+        if fork && br.init && self.all_assigned(br) {
+            return Ok(Some(
+                self.guard_expr(br.clone(), env, e)?.into_iter().collect(),
+            ));
+        }
+        // in Init an unprimed `x \in S` assigns, so only Next folds primeless forks; once
+        // every variable is assigned a primed one is a value too, which an arena model folds
+        // as well, as its runtime sets can be too wide to fork per member
+        if fork
+            && !br.init
+            && (self.is_primeless(e, env) || (self.interned() && self.all_assigned(br)))
+        {
             let rt_snap = self.rt.snap();
             let rt_uses = self.rt.uses();
             let folded = self.count_guard(br.clone(), env, e);

@@ -180,7 +180,7 @@ fn address_space_limit() -> Option<u64> {
     if unsafe { libc::getrlimit(libc::RLIMIT_AS, &mut lim) } != 0 {
         return None;
     }
-    (lim.rlim_cur != libc::RLIM_INFINITY).then_some(lim.rlim_cur as u64)
+    (lim.rlim_cur != libc::RLIM_INFINITY).then_some(lim.rlim_cur)
 }
 
 #[cfg(not(unix))]
@@ -814,20 +814,24 @@ fn verdict(v: warpspec_interp::Verdict, s: &warpspec_interp::Stats) -> Verdict {
 
 /// The totals TLC closes with after the failure `v` stopped the search, counted where it
 /// stopped. TLC prints none for an initial state that violates an invariant, which it
-/// reports as Init finds it, and none after a pass, whose stats are the verdict's. An error
-/// checking an initial state has none the interpreter knows: TLC computes the initial
-/// states again for one it raises as a `FingerprintException` and closes with that count,
-/// and the interpreter cannot tell which errors those are, so it publishes none, as the
-/// compiled pipeline does
+/// reports as Init finds it, and none after a pass, whose stats are the verdict's. TLC's own
+/// error checking an initial state has none the interpreter knows (`Raised::Tlc`): TLC
+/// computes the initial states again for one it raises as a `FingerprintException` and
+/// closes with that count, and the interpreter cannot tell which errors those are, so it
+/// publishes none, as the compiled pipeline does
 fn stopped(v: &warpspec_interp::Verdict, s: &warpspec_interp::Stats) -> Option<StoppedBfs> {
-    use warpspec_interp::Verdict as V;
+    use warpspec_interp::{InitStep, Raised, Verdict as V};
     match v {
         V::Passed | V::Assumption { .. } => None,
         // TLC prints no totals for a violation on an initial state
         V::Violated { .. } | V::PropertyViolated { .. } if s.init.is_none() => None,
-        V::InvariantError { initial: true, .. }
+        V::InvariantError {
+            initial: true,
+            raised: Raised::Tlc,
+            ..
+        }
         | V::InitError {
-            at: warpspec_interp::InitStep::State,
+            at: InitStep::State(Raised::Tlc),
             ..
         } => None,
         _ => Some(StoppedBfs::AtFailure(BfsTotals {

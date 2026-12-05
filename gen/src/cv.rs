@@ -864,7 +864,24 @@ impl CV {
                     if self.is_any() { &xs[0] } else { self }
                 )))
             }
-            CV::Set(xs) => Ok(xs.binary_search(self).is_ok()),
+            CV::Set(xs) => {
+                // TLC compares the value with the members, which stops on one of another kind,
+                // as on `FALSE \in {0, 1}`
+                if let Some((kind, untyped)) = listed_kind(xs)
+                    && clash(top_cv(self), kind) == Some(Clash::Error)
+                {
+                    if untyped {
+                        // which member TLC's search meets first decides whether it stops
+                        return Err(format!(
+                            "membership of {self} in {s}, a set of untyped model values and values it cannot be compared with"
+                        ));
+                    }
+                    return Err(eval_error(format!(
+                        "{self} compared with the members of {s}"
+                    )));
+                }
+                Ok(xs.binary_search(self).is_ok())
+            }
             CV::Sym(sym) => match &**sym {
                 Sym::Any => Ok(true),
                 Sym::Interval(lo, hi) => match self {
@@ -1118,6 +1135,70 @@ impl PartialOrd for CV {
     fn partial_cmp(&self, o: &Self) -> Option<Ordering> {
         Some(self.cmp(o))
     }
+}
+
+/// A value's kind, as TLC's equality tells kinds apart: tuples, records and functions are all
+/// functions to it, and a model value is typed by `model_type`
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Top {
+    Int,
+    Bool,
+    Str,
+    Model(Option<char>),
+    Fcn,
+    Set,
+    /// TLC's `Any`, which compares with no value but a model value
+    Any,
+}
+
+/// The kind of constant `c`
+pub(crate) fn top_cv(c: &CV) -> Top {
+    match c {
+        CV::Int(_) => Top::Int,
+        CV::Bool(_) => Top::Bool,
+        CV::Str(_) => Top::Str,
+        CV::Model(m) => Top::Model(model_type(m)),
+        CV::Tup(_) | CV::Rec(_) | CV::Fun(_) => Top::Fcn,
+        CV::Sym(s) if matches!(**s, Sym::Any) => Top::Any,
+        CV::Set(_) | CV::Sym(_) => Top::Set,
+    }
+}
+
+/// What TLC's `=` makes of two values that it does not compare by value
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Clash {
+    /// an untyped model value is unequal to any value of another kind
+    Unequal,
+    /// TLC stops on comparing any other two kinds, or two differently typed model values
+    Error,
+}
+
+/// What TLC's `=` makes of a value of kind `a` and one of kind `b`: None where it compares
+/// them by value
+pub(crate) fn clash(a: Top, b: Top) -> Option<Clash> {
+    match (a, b) {
+        // `Any = m` is false for any model value, where `a_X = Any` stops on a typed one,
+        // and Any stops on itself
+        (Top::Any, Top::Model(_)) => Some(Clash::Unequal),
+        (Top::Any, _) | (_, Top::Any) => Some(Clash::Error),
+        (Top::Model(None), Top::Model(_)) | (Top::Model(_), Top::Model(None)) => None,
+        (Top::Model(Some(x)), Top::Model(Some(y))) => (x != y).then_some(Clash::Error),
+        (Top::Model(None), _) | (_, Top::Model(None)) => Some(Clash::Unequal),
+        (x, y) => (x != y).then_some(Clash::Error),
+    }
+}
+
+/// The one kind of a listed set's members TLC compares a tested value with, leaving out
+/// untyped model values, which compare with anything, and whether any of those sit among
+/// them. None for an empty set, one of only untyped model values, and one whose members
+/// differ in kind, which TLC could not have built
+pub(crate) fn listed_kind(xs: &[CV]) -> Option<(Top, bool)> {
+    let mut kinds = xs.iter().map(top_cv).filter(|k| *k != Top::Model(None));
+    let kind = kinds.next()?;
+    if kinds.any(|k| k != kind) {
+        return None;
+    }
+    Some((kind, xs.iter().any(|m| top_cv(m) == Top::Model(None))))
 }
 
 /// Set equality where either side may be symbolic but finite

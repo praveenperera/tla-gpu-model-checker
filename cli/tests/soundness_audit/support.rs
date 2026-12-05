@@ -42,6 +42,8 @@ pub enum Tlc<'a> {
     Deadlock(&'a [Value]),
     /// Exit 75, an evaluation error TLC raises too
     Evaluation,
+    /// Exit 75, an evaluation error TLC raises evaluating Init itself
+    InitEvaluation,
     /// Exit 151 with TLC's message
     Config(&'a str),
     /// Exit 1, refused before the search
@@ -232,6 +234,10 @@ pub fn assert_report(at: &str, code: Option<i32>, v: Value, want: &Tlc) -> Value
         Tlc::Evaluation => {
             assert_eq!(code, Some(75), "{at}");
             assert_eq!(v["error"]["kind"], "evaluation", "{at}");
+        }
+        Tlc::InitEvaluation => {
+            assert_eq!(code, Some(75), "{at}");
+            assert_eq!(v["error"]["kind"], "init_evaluation", "{at}");
         }
         Tlc::Config(m) => {
             assert_eq!(code, Some(151), "{at}");

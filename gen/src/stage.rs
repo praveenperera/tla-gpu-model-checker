@@ -10,7 +10,9 @@
 //! Every runtime piece is bound to a fresh `let vN` in the current block, so code size
 //! stays linear in the spec; LLVM removes what a block doesn't use and merges repeats
 
-use crate::cv::{CV, R, Sym, Univ, eval_error, model_type, set_eq};
+use crate::cv::{
+    CV, Clash, R, Sym, Top, Univ, clash, eval_error, listed_kind, model_type, set_eq, top_cv,
+};
 use crate::ty::{Edge, Lay, Layout, Past, Pos, Reach, Ty, clog2};
 use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
@@ -1936,32 +1938,6 @@ fn mixed(ks: impl Iterator<Item = Option<u8>>) -> bool {
     false
 }
 
-/// A value's kind, as TLC's equality tells kinds apart: tuples, records and functions are all
-/// functions to it, and a model value is typed by `model_type`
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Top {
-    Int,
-    Bool,
-    Str,
-    Model(Option<char>),
-    Fcn,
-    Set,
-    /// TLC's `Any`, which compares with no value but a model value
-    Any,
-}
-
-fn top_cv(c: &CV) -> Top {
-    match c {
-        CV::Int(_) => Top::Int,
-        CV::Bool(_) => Top::Bool,
-        CV::Str(_) => Top::Str,
-        CV::Model(m) => Top::Model(model_type(m)),
-        CV::Tup(_) | CV::Rec(_) | CV::Fun(_) => Top::Fcn,
-        CV::Sym(s) if matches!(**s, crate::cv::Sym::Any) => Top::Any,
-        CV::Set(_) | CV::Sym(_) => Top::Set,
-    }
-}
-
 /// The kind of `v`; None for an index into a universe whose members differ in kind, or into
 /// an empty one
 fn top(v: &V) -> Option<Top> {
@@ -2021,28 +1997,6 @@ type Member = (V, V, V);
 
 /// Two records' field sets and fields
 type VarSides = ((V, Vec<(String, V)>), (V, Vec<(String, V)>));
-
-/// What TLC's `=` makes of two values that it does not compare by value
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Clash {
-    /// an untyped model value is unequal to any value of another kind
-    Unequal,
-    /// TLC stops on comparing any other two kinds, or two differently typed model values
-    Error,
-}
-
-fn clash(a: Top, b: Top) -> Option<Clash> {
-    match (a, b) {
-        // `Any = m` is false for any model value, where `a_X = Any` stops on a typed one,
-        // and Any stops on itself
-        (Top::Any, Top::Model(_)) => Some(Clash::Unequal),
-        (Top::Any, _) | (_, Top::Any) => Some(Clash::Error),
-        (Top::Model(None), Top::Model(_)) | (Top::Model(_), Top::Model(None)) => None,
-        (Top::Model(Some(x)), Top::Model(Some(y))) => (x != y).then_some(Clash::Error),
-        (Top::Model(None), _) | (_, Top::Model(None)) => Some(Clash::Unequal),
-        (x, y) => (x != y).then_some(Clash::Error),
-    }
-}
 
 /// The evaluation error TLC raises comparing `a` with `b`
 fn clash_error(a: &V, b: &V) -> String {
@@ -6652,16 +6606,9 @@ impl<'a> Gen<'a> {
     /// of another kind, whether TLC meets one of that kind depends on its search, which is
     /// refused rather than guessed
     fn raise_listed_kind_clash(&self, cx: &mut Cx, x: &V, xs: &[CV]) -> R<()> {
-        let mut kinds = xs.iter().map(top_cv).filter(|k| *k != Top::Model(None));
-        let Some(kind) = kinds.next() else {
-            // empty, or only untyped model values, which compare with anything
+        let Some((kind, untyped)) = listed_kind(xs) else {
             return Ok(());
         };
-        if kinds.any(|k| k != kind) {
-            // a set TLC could not have built, which construction reports
-            return Ok(());
-        }
-        let untyped = xs.iter().any(|m| top_cv(m) == Top::Model(None));
         let clashes = |t: Top| clash(t, kind) == Some(Clash::Error);
         let refuse = || {
             Err(format!(

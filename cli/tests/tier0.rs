@@ -619,6 +619,29 @@ enum Answer {
 
 /// Repros where a tier once answered unlike TLC: each tier gives TLC's exit code, counts or
 /// trace, or refuses
+/// TLC's split into actions stops at `[A]_x`, so the step it violates `Safe` on is named for
+/// Next, the action holding it, on every backend, not for the A inside it
+#[test]
+fn a_square_action_keeps_the_name_of_the_action_holding_it() {
+    let s = "interp/tests/specs/SquareLabel.tla";
+    for backend in ["interp", "jit", "rustc"] {
+        let out = tier0(&[
+            "check",
+            s,
+            "--cpu",
+            "--no-cache",
+            "--json",
+            "--cpu-backend",
+            backend,
+        ])
+        .output()
+        .expect("run warpspec");
+        let v = json(&out);
+        assert_eq!(out.status.code(), Some(12), "{backend}: {v}");
+        assert_eq!(v["trace"][1]["action"], "Next", "{backend}: {v}");
+    }
+}
+
 #[test]
 fn every_tier_gives_tlcs_verdict_or_refuses_on_the_r9_repros() {
     use Answer::{Config, Error, Overflow, Pass, Refused, Violation};
@@ -670,13 +693,13 @@ fn every_tier_gives_tlcs_verdict_or_refuses_on_the_r9_repros() {
             Pass((1, 2, 1)),
             Pass((1, 2, 1)),
         ),
-        // TLC's split into actions stops at `[A]_x`, which the generator does not lower
+        // TLC's split into actions stops at `[A]_x`, so every tier names the step Next
         (
             "SquareLabel",
             &[],
             Violation("Safe", &["0", "1"]),
             Violation("Safe", &["0", "1"]),
-            Refused,
+            Violation("Safe", &["0", "1"]),
         ),
         // a cfg replacement that reaches itself under UNCHANGED, which TLC overflows its
         // stack on (exit 255), stops every tier cleanly
