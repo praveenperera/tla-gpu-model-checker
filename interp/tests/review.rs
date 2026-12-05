@@ -76,8 +76,9 @@ fn a_boxed_property_is_named_as_tlc_names_it() {
 
 #[test]
 fn skipping_liveness_keeps_the_boxed_conjuncts_of_a_mixed_property() {
-    // with liveness on the interpreter leaves `[]Safe /\ <>(x = 1)` to the compiled tier
-    assert!(matches!(run("MixedProp"), Err(Stop::Unsupported(_))));
+    // with liveness on, `[]Safe` fails before the temporal conjunct's verdict, as TLC
+    // reports it (exit 12)
+    assert_eq!(violated(run("MixedProp")), "Safe");
     let opts = Options {
         skip_liveness: true,
         ..Options::default()

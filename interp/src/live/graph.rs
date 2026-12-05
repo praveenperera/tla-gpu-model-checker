@@ -226,7 +226,7 @@ fn enabled<'p>(
 /// `env` with every frame copied and nothing a frame keeps once computed: an atom's frames
 /// were made once, and what they keep for one state is not their value on the next
 fn fresh<'p>(env: &Env<'p>) -> Env<'p> {
-    env.as_ref().map(|f| fresh_frame(f))
+    env.as_ref().map(fresh_frame)
 }
 
 fn fresh_frame<'p>(f: &Rc<Frame<'p>>) -> Rc<Frame<'p>> {
