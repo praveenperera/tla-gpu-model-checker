@@ -110,8 +110,9 @@ pub(crate) fn load_for_tlc(
     load_with(path, library, Some(TLC_TRACE))
 }
 
-/// All on-disk module file paths resolved while loading `path` with `library`, including
-/// modules found before any parse or semantic error
+/// All on-disk module file paths the spec at `path` imports with `library`: a module that is
+/// missing, fails to parse or imports itself is skipped, so the files the spec's other
+/// imports resolve to are still listed
 pub fn resolved_paths(path: &Path, library: &Library) -> Vec<PathBuf> {
     let stem = path
         .file_stem()
@@ -140,6 +141,7 @@ pub fn resolved_paths(path: &Path, library: &Library) -> Vec<PathBuf> {
         by_name: HashMap::new(),
         mods: Vec::new(),
         resolved_files: Vec::new(),
+        skipped: Some(HashSet::new()),
     };
     let _ = spec.load(&stem, path, root_src, None);
     spec.resolved_files
@@ -186,6 +188,7 @@ fn load_with(
         by_name: HashMap::new(),
         mods: Vec::new(),
         resolved_files: Vec::new(),
+        skipped: None,
     };
     spec.load(&stem, path, root_src, extra)
         .map_err(|error| vec![error])
@@ -246,6 +249,10 @@ struct Spec {
     mods: Vec<ModPtr>,
     /// On-disk files resolved during loading, recorded before parsing so broken modules stay listed
     resolved_files: Vec<PathBuf>,
+    /// None loads as SANY does, stopping at the first module it cannot load; Some looks on
+    /// past such a module for every file the spec's other imports resolve to, holding the
+    /// names it could not load, which no context binds
+    skipped: Option<HashSet<Rc<str>>>,
 }
 
 /// What the next pass of `loadSpec`'s loop resolves
@@ -284,14 +291,31 @@ impl Spec {
             };
             let unit = match self.by_name.get(&name) {
                 Some(&unit) => unit,
-                None => self.find_unit(&name, extender)?,
+                None => match self.find_unit(&name, extender) {
+                    Ok(unit) => unit,
+                    Err(e) => match &mut self.skipped {
+                        Some(skipped) => {
+                            skipped.insert(name);
+                            continue;
+                        }
+                        None => return Err(e),
+                    },
+                },
             };
             let referrer = self.mods[extender].unit;
             match next {
                 Next::Extension => self.units[referrer].extendees.push(unit),
                 Next::Instantiation => self.units[referrer].instancees.push(unit),
             }
-            self.non_circularity(unit)?;
+            if let Err(e) = self.non_circularity(unit) {
+                match &mut self.skipped {
+                    Some(skipped) => {
+                        skipped.insert(name);
+                        continue;
+                    }
+                    None => return Err(e),
+                }
+            }
             let unit_root = self.units[unit].root;
             let unit_name = self.units[unit].file.name.clone();
             match next {
@@ -485,7 +509,7 @@ impl Spec {
         if let Some(name) = module
             .extends
             .iter()
-            .find(|name| !module.context.contains_key(*name))
+            .find(|name| !module.context.contains_key(*name) && !self.was_skipped(name))
         {
             return Some((name.clone(), current));
         }
@@ -514,6 +538,7 @@ impl Spec {
         let module = &self.mods[current];
         if let Some(name) = module.instances.iter().find(|name| {
             !module.context.contains_key(*name)
+                && !self.was_skipped(name)
                 && !module
                     .internal_instances
                     .iter()
@@ -531,6 +556,11 @@ impl Spec {
             .collect();
         next.into_iter()
             .find_map(|next| self.unresolved_instantiation(next, visited))
+    }
+
+    /// Whether a look past unloadable modules skipped `name`
+    fn was_skipped(&self, name: &str) -> bool {
+        self.skipped.as_ref().is_some_and(|s| s.contains(name))
     }
 
     /// `getModulesIndirectlyExtending`: `module` and every module that extends it, directly or

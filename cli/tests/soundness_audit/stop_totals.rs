@@ -216,3 +216,120 @@ Inv == x # 1\n\
         }
     }
 }
+
+/// TLC meets a level's failures in the order its one worker builds them, whatever their
+/// invariant codes: A builds x = 1 before B builds x = 2, which fails InvB, listed first. In
+/// TwoInvariants x = 1 fails InvA, and TLC reports InvA with trace x = 0, 1 and closes with
+/// `(generated=2, distinct=2, queue=0, depth=2)` (exit 12); in TwoInvariantKinds x = 1 raises an
+/// Assert in InvA, and TLC reports evaluating InvA failed with the same trace (exit 76). The
+/// search once ranked the level by lowest code and reported InvB, and without a trace closed
+/// with the counts its last level started with, as PlainViolation did
+#[test]
+fn the_first_failure_in_tlc_order_names_the_verdict_with_or_without_a_trace() {
+    let spec = |name: &str, inv_a: &str| {
+        format!(
+            "---- MODULE {name} ----\nEXTENDS Naturals, TLC\nVARIABLE x\nInit == x = 0\nA == x' = 1\nB == x' = 2\nNext == A \\/ B\nInvB == x # 2\nInvA == {inv_a}\n====\n"
+        )
+    };
+    let cfg = "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\nINVARIANTS InvB InvA\n";
+    let plain = "---- MODULE PlainViolation ----\nEXTENDS Naturals\nVARIABLE x\nInit == x = 0\nNext == x' = 1\nInv == x # 1\n====\n";
+    let plain_cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n";
+    let cases = [
+        (
+            "TwoInvariants",
+            spec("TwoInvariants", "x # 1"),
+            cfg,
+            12,
+            "InvA",
+            Some([2, 2, 0, 2]),
+        ),
+        (
+            "TwoInvariantKinds",
+            spec(
+                "TwoInvariantKinds",
+                "IF x = 1 THEN Assert(FALSE, \"first state\") ELSE TRUE",
+            ),
+            cfg,
+            76,
+            "InvA",
+            None,
+        ),
+        (
+            "PlainViolation",
+            plain.to_string(),
+            plain_cfg,
+            12,
+            "Inv",
+            Some([2, 2, 0, 2]),
+        ),
+    ];
+    let modes: [&[&str]; 3] = [
+        &[],
+        &["--compact", "16"],
+        &[
+            "--compact",
+            "16",
+            "--slots",
+            "64",
+            "--spill-ram",
+            "0",
+            "--spill",
+            "SPILL",
+        ],
+    ];
+    for (name, tla, cfg, exit, inv, totals) in &cases {
+        for b in BACKENDS {
+            for mode in modes {
+                for no_trace in [false, true] {
+                    let at = format!("{name} {b} {mode:?} no_trace={no_trace}");
+                    let dir = tempfile::tempdir().expect("a temp dir");
+                    let (p, c) = write_spec(dir.path(), name, tla, cfg);
+                    let spill = dir.path().join("spill");
+                    let mut args = vec![
+                        "check",
+                        arg(&p),
+                        arg(&c),
+                        "--cpu",
+                        "--cpu-backend",
+                        b,
+                        "--json",
+                    ];
+                    for a in mode {
+                        args.push(if *a == "SPILL" { arg(&spill) } else { a });
+                    }
+                    if no_trace {
+                        args.push("--no-trace");
+                    }
+                    let out = run(&args);
+                    let v = json(&out);
+                    assert_eq!(out.status.code(), Some(*exit), "{at}: {v}");
+                    let named = if *exit == 76 {
+                        &v["error"]["invariant"]
+                    } else {
+                        &v["violation"]["property"]
+                    };
+                    assert_eq!(named, *inv, "{at}: {v}");
+                    if no_trace {
+                        assert!(v["trace"].is_null(), "{at}: {v}");
+                    } else {
+                        let xs: Vec<i64> = v["trace"]
+                            .as_array()
+                            .expect("a trace")
+                            .iter()
+                            .map(|s| s["vars"]["x"].as_i64().expect("x"))
+                            .collect();
+                        assert_eq!(xs, [0, 1], "{at}: {v}");
+                    }
+                    if let Some(want) = totals {
+                        let stop = &v["runner"]["stopped_bfs"];
+                        let got: Vec<Value> = ["generated", "distinct", "queue", "depth"]
+                            .iter()
+                            .map(|k| stop[*k].clone())
+                            .collect();
+                        assert_eq!(got, want.map(Value::from), "{at}: {v}");
+                    }
+                }
+            }
+        }
+    }
+}

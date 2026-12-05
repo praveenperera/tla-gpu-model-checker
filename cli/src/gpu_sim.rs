@@ -281,6 +281,7 @@ mod tests {
             int_bits: 64,
             runtime: None,
             pruned: Default::default(),
+            init_property_first: None,
         }
     }
 

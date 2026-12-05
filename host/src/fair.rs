@@ -590,16 +590,18 @@ pub fn run<P: Spec, D: Dev>(
         ctl::NONE => (0, 0),
         _ => crate::liveness::init_atom_errors::<P>(firsts::<P>(0, checks).state),
     };
-    atom_error::<P>(0, pred_err, true)?;
 
     // TLC checks a property's state-predicate conjuncts on the initial states, in their
-    // order, before it explores any
+    // order, before it explores any: a state's error stops it no sooner than an earlier
+    // state's false conjunct
     if let Some(found) = [InitClass::Kept, InitClass::Pruned].into_iter().find_map(property_fails) {
         match found {
             InitProp::Violated(name) => return Ok(report(&tot, violation("initial", name), 0, None)),
             InitProp::Error(code) => atom_error::<P>(0, code, true)?,
         }
     }
+    // the walk above meets every initial predicate's error in order
+    atom_error::<P>(0, pred_err, true)?;
     // where TLC stops computing the initial states, once their invariants and properties are
     // checked, before it evaluates any other atom on them
     crate::generated::init_error::<P>()?;

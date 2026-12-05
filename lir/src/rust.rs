@@ -113,9 +113,12 @@ fn lower_text(src: &str, keep_pruned: bool) -> R<Module> {
         init_constraint_error: m.init_constraint_error.clone(),
         // a model with none, or from an older generator, leaves the constant out
         init_property_first: if m.consts.contains_key("INIT_PROPERTY_FIRST") {
-            u32_of("INIT_PROPERTY_FIRST")?
+            let code = u32_of("INIT_PROPERTY_FIRST")?;
+            crate::meta::InitList::of(code).map_err(|_| {
+                format!("INIT_PROPERTY_FIRST is {code}, which names no list of Init's states")
+            })?
         } else {
-            0
+            None
         },
     };
     // the atoms only the liveness pass reads: outside the subset, they are left out with the

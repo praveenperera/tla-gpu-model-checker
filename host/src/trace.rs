@@ -372,6 +372,8 @@ struct ChunkOut<St> {
     dead: Option<usize>,
     over: Option<usize>,
     pruned: Vec<(u32, usize)>,
+    /// Whether a pruned successor of the chunk's states fails an invariant
+    pruned_inv: bool,
     /// The successors the chunk's states generated, as TLC counts them generated
     generated: u64,
 }
@@ -419,6 +421,7 @@ fn expand<P: Spec>(
                             dead: None,
                             over: None,
                             pruned: Vec::new(),
+                            pruned_inv: false,
                             generated: 0,
                         };
                         let before = sink.generated;
@@ -440,6 +443,7 @@ fn expand<P: Spec>(
                                 if want.contains(&code) && !out.pruned.iter().any(|&(c, _)| c == code) {
                                     out.pruned.push((code, i));
                                 }
+                                out.pruned_inv |= fails_invariant::<P>(code);
                             }
 
                             for t in sink.kids.iter().take_while(|_| !full) {
@@ -540,7 +544,7 @@ impl<P: Spec> GenSink<P::St> for InOrder<'_, P> {
 /// fail with, as for `expand`
 fn expand_in_order<P: Spec>(level: &[(P::St, usize)], seen: &FpSet, cap: usize, scan: bool, want: &[u32], regs: &mut Vec<BTreeMap<i64, i64>>) -> Expanded<P::St> {
     let mut sink = InOrder::<P> { generated: 0, seen, here: FpSet::default(), kids: Vec::new(), parent: 0, overflowed: false, cap, pruned: Vec::new() };
-    let mut out = ChunkOut { kids: Vec::new(), dead: None, over: None, pruned: Vec::new(), generated: 0 };
+    let mut out = ChunkOut { kids: Vec::new(), dead: None, over: None, pruned: Vec::new(), pruned_inv: false, generated: 0 };
     for (i, (s, _)) in level.iter().enumerate() {
         if sink.kids.len() > cap && !scan {
             break;
@@ -563,6 +567,7 @@ fn expand_in_order<P: Spec>(level: &[(P::St, usize)], seen: &FpSet, cap: usize, 
             if want.contains(&code) && !out.pruned.iter().any(|&(c, _)| c == code) {
                 out.pruned.push((code, i));
             }
+            out.pruned_inv |= fails_invariant::<P>(code);
         }
     }
 
@@ -580,30 +585,9 @@ pub fn reconstruct<P: Spec>(target: Target, checks: PrunedChecks, threads: usize
     reconstruct_all::<P>(&[target], checks, threads, limit).pop().expect("one path per target")
 }
 
-/// The paths reconstructed for a set of targets, plus optional ordered BFS stop counts
-struct Reconstructed<St> {
-    paths: Vec<Result<Path<St>>>,
-    stop_at: Option<StopCounts>,
-}
-
-/// `reconstruct`, and for a non-initial `Target::Invariant(code)` also TLC's exact BFS totals
-/// at the first successor in the failing level that fails `code`
-pub fn reconstruct_with_counts<P: Spec>(target: Target, checks: PrunedChecks, threads: usize, limit: u64) -> Result<(Path<P::St>, Option<StopCounts>)> {
-    let want = match target {
-        Target::Invariant(code) => Some(code),
-        _ => None,
-    };
-    let mut rec = reconstruct_all_inner::<P>(&[target], checks, threads, limit, want);
-    Ok((rec.paths.pop().expect("one path per target")?, rec.stop_at))
-}
-
 /// `reconstruct` for each of `targets` in one search, which runs to the depth of the
 /// deepest; a path per target, in order, or why that target has none
 pub fn reconstruct_all<P: Spec>(targets: &[Target], checks: PrunedChecks, threads: usize, limit: u64) -> Vec<Result<Path<P::St>>> {
-    reconstruct_all_inner::<P>(targets, checks, threads, limit, None).paths
-}
-
-fn reconstruct_all_inner<P: Spec>(targets: &[Target], checks: PrunedChecks, threads: usize, limit: u64, stop_for: Option<u32>) -> Reconstructed<P::St> {
     // no progress report shows the stopped search as running while its trace is built
     crate::progress::pause();
     let over = || eyre!("the trace search passed --trace-limit ({limit} states)");
@@ -662,8 +646,6 @@ fn reconstruct_all_inner<P: Spec>(targets: &[Target], checks: PrunedChecks, thre
 
     levels.push(first);
     let mut total = levels[0].len() as u64;
-    let mut generated = P::meta().init_generated;
-    let mut stop_at: Option<StopCounts> = None;
     // why the targets still without an end have none
     let failed: Option<color_eyre::Report> = 'search: {
         if total > limit {
@@ -747,20 +729,6 @@ fn reconstruct_all_inner<P: Spec>(targets: &[Target], checks: PrunedChecks, thre
             }
 
             let pruned_at: Vec<(u32, usize)> = want_pruned.iter().filter_map(|&w| level.chunks.iter().find_map(|o| o.pruned.iter().find(|&&(c, _)| c == w).copied())).collect();
-            if let Some(want) = stop_for
-                && stop_at.is_none()
-            {
-                let has_kept = level.chunks.iter().any(|o| {
-                    o.kids
-                        .iter()
-                        .any(|&(_, fp, code, _)| code == want && !seen.contains(&fp))
-                });
-                let has_pruned = pruned_at.iter().any(|&(c, _)| c == want);
-                if has_kept || has_pruned {
-                    let level_regs = regs.get(d).map(Vec::as_slice).unwrap_or(&[]);
-                    stop_at = level_stop_counts::<P>(&levels[d], &seen, level_regs, d as u64, generated, checks, want);
-                }
-            }
             let want_kept_at = targets.iter().zip(&ends).any(|(t, e)| {
                 matches!(
                     (t, e),
@@ -770,7 +738,6 @@ fn reconstruct_all_inner<P: Spec>(targets: &[Target], checks: PrunedChecks, thre
             });
             let (mut next, mut failing, mut next_fps) = (Vec::new(), Vec::new(), Vec::new());
             for o in level.chunks {
-                generated = generated.saturating_add(o.generated);
                 for (t, fp, code, parent) in o.kids {
                     if seen.insert(fp) {
                         if code != 0 {
@@ -815,7 +782,7 @@ fn reconstruct_all_inner<P: Spec>(targets: &[Target], checks: PrunedChecks, thre
     };
 
     let failed = failed.map(|e| format!("{e}"));
-    let paths = targets
+    targets
         .iter()
         .zip(ends)
         .map(|(&target, end)| match (end, &failed) {
@@ -825,8 +792,7 @@ fn reconstruct_all_inner<P: Spec>(targets: &[Target], checks: PrunedChecks, thre
             (None, Some(why)) => Err(eyre!("{why}")),
             (None, None) => unreachable!("the search ends early only once every target has an end"),
         })
-        .collect();
-    Reconstructed { paths, stop_at }
+        .collect()
 }
 
 /// How the first state the search reaches with a successor that overflows or fails to
@@ -894,10 +860,16 @@ pub fn init_first<P: Spec>(checks: PrunedChecks) -> Option<(u32, InvariantEnd)> 
     None
 }
 
-/// What TLC meets first in the first level where a successor overflows or fails to evaluate:
-/// TLC's one worker takes the level's states in the order the search found them, the order
-/// `expand` keeps, and stops at the first failure it meets in the order each state's slots
-/// build its successors
+/// Whether a pruned successor's check code `code` is an invariant's
+fn fails_invariant<P: Spec>(code: u32) -> bool {
+    matches!(crate::generated::PrunedFail::parse::<P>(code), crate::generated::PrunedFail::Invariant(_))
+}
+
+/// What TLC meets first in the level where a breadth-first search stops: the first level where
+/// a new successor fails an invariant, or one overflows or fails to evaluate. TLC's one
+/// worker takes the level's states in the order the search found them, the order `expand`
+/// keeps, and stops at the first failure it meets in the order each state's slots build its
+/// successors, whereas parallel and GPU searches fold a level by lowest invariant code
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LevelFirst {
     /// A new successor that fails an invariant with `code` at `end`, with the search's
@@ -925,9 +897,10 @@ enum Met {
 /// and what TLC counts up to it
 struct FirstMet<'a, P: Spec> {
     met: Option<Met>,
-    /// When `Some(code)`, only invariant failures matching `code` stop the scan; when `None`,
-    /// any first failure (invariant, fault, or other) stops it
-    want_code: Option<u32>,
+    /// Whether a pruned step failing a PROPERTY conjunct stops the scan unsettled: in a level
+    /// that also overflowed, a wider run settles it, while elsewhere the safety search leaves
+    /// it to the liveness pass, so the scan looks past it
+    weigh_property: bool,
     /// The successors generated before the first failure and with it, as TLC counts them
     generated: u64,
     /// The new successors kept before the first failure, and the failing one where kept
@@ -963,16 +936,14 @@ impl<P: Spec> GenSink<P::St> for FirstMet<'_, P> {
         }
         if new {
             let code = P::invariants_hold(t);
-            if code != 0 && self.want_code.is_none_or(|w| w == code) {
+            if code != 0 {
                 self.meet(Met::KeptInvariant { code, fp });
             }
         }
     }
 
     fn overflow(&mut self) {
-        if self.want_code.is_none() {
-            self.meet(Met::Fault);
-        }
+        self.meet(Met::Fault);
     }
 
     fn pruned(&mut self, code: u32) {
@@ -981,13 +952,10 @@ impl<P: Spec> GenSink<P::St> for FirstMet<'_, P> {
             return;
         }
         match crate::generated::PrunedFail::parse::<P>(code) {
-            crate::generated::PrunedFail::Invariant(code) => {
-                if self.want_code.is_none_or(|w| w == code) {
-                    self.meet(Met::PrunedInvariant { code });
-                }
-            }
-            _ => {
-                if self.want_code.is_none() {
+            crate::generated::PrunedFail::Invariant(code) => self.meet(Met::PrunedInvariant { code }),
+            crate::generated::PrunedFail::Truncated => self.meet(Met::Other),
+            crate::generated::PrunedFail::Property { .. } => {
+                if self.weigh_property {
                     self.meet(Met::Other);
                 }
             }
@@ -995,65 +963,10 @@ impl<P: Spec> GenSink<P::St> for FirstMet<'_, P> {
     }
 }
 
-/// Scans `level` (at depth `d`, with `seen` holding levels `0..=d` and `generated` counting
-/// states before this level) in TLC's order up to the first successor failing `want`, returning
-/// TLC's exact closing totals there
-fn level_stop_counts<P: Spec>(
-    level: &[(P::St, usize)],
-    seen: &FpSet,
-    regs: &[BTreeMap<i64, i64>],
-    d: u64,
-    mut generated: u64,
-    checks: PrunedChecks,
-    want: u32,
-) -> Option<StopCounts> {
-    let mut here = FpSet::default();
-    let mut found = 0u64;
-    for (i, (s, _)) in level.iter().enumerate() {
-        if let Some(r) = regs.get(i) {
-            crate::rt::restore(r);
-        }
-        crate::rt::expand_begin();
-        let mut first = FirstMet::<P> {
-            met: None,
-            want_code: Some(want),
-            generated: 0,
-            new: 0,
-            checks,
-            seen,
-            here: &mut here,
-            spec: std::marker::PhantomData,
-        };
-        P::successors(s, false, &mut first);
-        generated = generated.saturating_add(first.generated);
-        found += first.new;
-        match first.met {
-            Some(Met::KeptInvariant { .. }) => {
-                return Some(StopCounts {
-                    depth: if found > 0 { d + 2 } else { d + 1 },
-                    generated,
-                    distinct: seen.len() as u64 + found,
-                    queue: (level.len() - i - 1) as u64 + found - 1,
-                });
-            }
-            Some(Met::PrunedInvariant { .. }) => {
-                return Some(StopCounts {
-                    depth: if found > 0 { d + 2 } else { d + 1 },
-                    generated,
-                    distinct: seen.len() as u64 + found,
-                    queue: (level.len() - i - 1) as u64 + found,
-                });
-            }
-            _ => {}
-        }
-    }
-    None
-}
-
-/// What TLC meets first in the first level where a successor overflows or fails to evaluate
-/// ([`LevelFirst`]), so a run that stops on an invariant with such a successor beside it
-/// settles with no wider layout unless that is a value outside the encoding. None when the
-/// search never reaches such a level
+/// What TLC meets first in the level where a breadth-first search stops ([`LevelFirst`]),
+/// with its totals there, so a run that stops on an invariant names the failure, endpoint
+/// and counts TLC does whether or not it prints a trace. None when the search never reaches
+/// such a level past the initial one, whose states [`init_first`] checks in Init's order
 pub fn level_first<P: Spec>(threads: usize, checks: PrunedChecks) -> Option<LevelFirst> {
     let in_order = P::meta().runtime.is_some_and(|r| r.one_worker);
     let mut seen = FpSet::default();
@@ -1067,7 +980,9 @@ pub fn level_first<P: Spec>(threads: usize, checks: PrunedChecks) -> Option<Leve
         crate::rt::set_level(d + 1);
         let mut regs = Vec::new();
         let expanded = if in_order { expand_in_order::<P>(&level, &seen, usize::MAX, true, &[], &mut regs) } else { expand::<P>(&level, &seen, threads, usize::MAX, true, &[]) };
-        if expanded.chunks.iter().any(|o| o.over.is_some()) {
+        let over = expanded.chunks.iter().any(|o| o.over.is_some());
+        let fails = expanded.chunks.iter().any(|o| o.kids.iter().any(|&(_, _, code, _)| code != 0) || (checks == PrunedChecks::Checked && o.pruned_inv));
+        if over || fails {
             let mut here = FpSet::default();
             // the new states the level's successors found before the one the search stops on
             let mut found = 0u64;
@@ -1080,7 +995,7 @@ pub fn level_first<P: Spec>(threads: usize, checks: PrunedChecks) -> Option<Leve
                     crate::rt::expand_begin();
                 };
                 restore();
-                let mut first = FirstMet::<P> { met: None, want_code: None, generated: 0, new: 0, checks, seen: &seen, here: &mut here, spec: std::marker::PhantomData };
+                let mut first = FirstMet::<P> { met: None, weigh_property: over, generated: 0, new: 0, checks, seen: &seen, here: &mut here, spec: std::marker::PhantomData };
                 P::successors(s, false, &mut first);
                 generated = generated.saturating_add(first.generated);
                 found += first.new;

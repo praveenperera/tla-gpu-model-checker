@@ -1188,6 +1188,40 @@ pub fn stage(
             replay: None,
         }));
     }
+    // the search folds the level it stopped in to its lowest invariant code, so the trace
+    // kernels name the failing state TLC meets first, with or without its trace; where they
+    // cannot, the CPU runner, in TLC's order, settles it
+    if gpu_trace::folds(&verdict) {
+        let start = std::time::Instant::now();
+        let limit = opts.trace_limit.unwrap_or(DEFAULT_LIMIT);
+        let first = Tracer::new(&model)
+            .map_err(gpu_trace::kernels)
+            .and_then(|mut tracer| gpu_trace::first(&mut tracer, &model.meta, limit));
+        let Ok((first, path, failure)) = first else {
+            report.timings.run_s += start.elapsed().as_secs_f64();
+            describe(report, opts, &Backend::Cpu);
+            return Ok(Stage::Trace(crate::cuda::Found {
+                gpu: crate::eligibility::Gpu::Metal,
+                level: crate::outcome::level_failures(&ran.stderr),
+                verdict,
+                replay: None,
+            }));
+        };
+        if opts.traces(false) {
+            // as for any safety trace, the verdict stands without it
+            match gpu_trace::ready(&layout)
+                .and_then(|layout| gpu_trace::finish(layout, &path, &failure, rs))
+            {
+                Ok(r) => {
+                    report.trace = r.json.get("trace").cloned();
+                    report.trace_text = Some(r.text.trim_end().to_string());
+                }
+                Err(e) => note_to(report, opts, e.note()),
+            }
+        }
+        report.timings.run_s += start.elapsed().as_secs_f64();
+        return Ok(Stage::Done(first));
+    }
     let failed = ran
         .stop
         .as_ref()

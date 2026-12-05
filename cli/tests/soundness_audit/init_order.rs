@@ -310,11 +310,64 @@ P == x # 0\n\
             assert_eq!(code, Some(75), "err {b} {mode:?}: {v}");
             assert_eq!(v["result"], "error", "err {b} {mode:?}: {v}");
         }
+        // TLC's simulator never starts a behavior from a state the CONSTRAINT prunes, so it
+        // checks no PROPERTY there: TLC 2.19's `-simulate num=5 -depth 5 -seed 1` walks its 5
+        // behaviors, 27 states generated, and passes (exit 0), whether P raises or is false
+        for (name, tla) in [
+            ("PrunedPropertyError", err_tla),
+            ("PrunedPropertyFalse", false_tla),
+        ] {
+            let (code, v) = check(name, tla, cfg, b, MODES[5]);
+            assert_eq!(code, Some(0), "sim {name} {b}: {v}");
+            let sim = &v["simulation"];
+            assert_eq!(sim["traces_completed"], 5, "sim {name} {b}: {v}");
+            assert_eq!(sim["states_generated"], 27, "sim {name} {b}: {v}");
+        }
 
         let (code, v) = check("PrunedPropertyFalse", false_tla, cfg, b, &[]);
         assert_eq!(code, Some(13), "false {b}: {v}");
         assert_eq!(v["violation"]["kind"], "initial", "false {b}: {v}");
         assert_eq!(v["violation"]["property"], "P", "false {b}: {v}");
         assert_eq!(xs(&v), [0], "false {b}: {v}");
+    }
+}
+
+/// TLC checks each initial state's invariants and PROPERTY state predicates before the
+/// next's, so the first state that fails either stops it, whatever a later one does. In
+/// InitPropLaterError x = 0 makes P false and x = 1 raises an Assert in P: TLC 2.19 reports P
+/// violated by x = 0 (exit 13), where the search once checked every state's error first (exit
+/// 75). In InitPropThenInv x = 0 fails the PROPERTY Early and x = 1 the invariant Inv: TLC
+/// reports Early on x = 0 (exit 13)
+#[test]
+fn an_initial_property_error_does_not_hide_an_earlier_false_one() {
+    let later = "---- MODULE InitPropLaterError ----\nEXTENDS Naturals, TLC\nVARIABLE x\nInit == x \\in 0..1\nNext == UNCHANGED x\nP == IF x = 0 THEN FALSE ELSE Assert(FALSE, \"later property\")\n====\n";
+    let then_inv = "---- MODULE InitPropThenInv ----\nEXTENDS Naturals\nVARIABLE x\nInit == x \\in 0..1\nNext == UNCHANGED x\nEarly == x # 0\nInv == x # 1\n====\n";
+    let cases = [
+        (
+            "InitPropLaterError",
+            later,
+            "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\nPROPERTY P\n",
+            "P",
+        ),
+        (
+            "InitPropThenInv",
+            then_inv,
+            "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\nPROPERTY Early\nINVARIANT Inv\n",
+            "Early",
+        ),
+    ];
+    for (name, tla, cfg, property) in cases {
+        for b in BACKENDS {
+            for mode in [&[][..], &["--no-trace"][..]] {
+                let at = format!("{name} {b} {mode:?}");
+                let (code, v) = check(name, tla, cfg, b, mode);
+                assert_eq!(code, Some(13), "{at}: {v}");
+                assert_eq!(v["violation"]["kind"], "initial", "{at}: {v}");
+                assert_eq!(v["violation"]["property"], property, "{at}: {v}");
+                if mode.is_empty() {
+                    assert_eq!(xs(&v), [0], "{at}: {v}");
+                }
+            }
+        }
     }
 }

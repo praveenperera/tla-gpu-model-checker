@@ -729,24 +729,27 @@ pub(crate) fn traced<P: Spec>(
         stop.initial = matches!(failure, InvFailure::EvalError(_));
         trace_target = Some(trace::Target::InvariantAt { code, end });
     }
-    // an overflow beside a failed invariant is settled with a wider layout, which may hold
-    // the successor that left the encoding; an error TLC raises fails in every layout, so the
-    // first of the two TLC meets in the level is its verdict
-    if trace_target.is_none() && matches!(stop.cause, Cause::Invariant { .. }) && stop.other & ERR_ENCODING != 0 {
+    // past the initial states, TLC meets the failures of the level a search stops in one at a
+    // time, in the order its one worker builds them, whereas the search folds the level to its
+    // lowest invariant code; so the first failure in TLC's order names the verdict, the state
+    // the trace ends in and the totals together, with or without a trace. An overflow beside a
+    // failed invariant is settled with a wider layout, which may hold the successor that left
+    // the encoding; an error TLC raises fails in every layout, so the first of the two TLC
+    // meets in the level is its verdict
+    if trace_target.is_none() && !stop.initial && matches!(stop.cause, Cause::Invariant { .. }) {
+        let beside = stop.other & ERR_ENCODING != 0;
         match exploring_again::<P, _>(threads, |threads| trace::level_first::<P>(threads, checks)) {
             Some(trace::LevelFirst::Invariant { code, end, at }) => {
                 stop.cause = Cause::Invariant { code, failure: InvFailure::parse::<P>(code)? };
                 stop.other &= !ERR_ENCODING;
-                stop.initial = false;
                 stop.at = Some(at);
                 trace_target = Some(trace::Target::InvariantAt { code, end });
             }
-            Some(trace::LevelFirst::Error) => {
+            Some(trace::LevelFirst::Error) if beside => {
                 stop.cause = Cause::Overflow;
                 stop.other &= !ERR_ENCODING;
-                stop.initial = false;
             }
-            Some(trace::LevelFirst::Unsettled) | None => {}
+            Some(trace::LevelFirst::Error | trace::LevelFirst::Unsettled) | None => {}
         }
     }
     let inv = match stop.cause {
@@ -755,12 +758,9 @@ pub(crate) fn traced<P: Spec>(
     };
     if !t.no_trace {
         let target = trace_target.unwrap_or_else(|| stop.cause.target());
-        let found = exploring_again::<P, _>(threads, |threads| trace::reconstruct_with_counts::<P>(target, checks, threads, t.trace_limit));
+        let found = exploring_again::<P, _>(threads, |threads| trace::reconstruct::<P>(target, checks, threads, t.trace_limit));
         match found {
-            Ok((p, at)) => {
-                if stop.at.is_none() {
-                    stop.at = at;
-                }
+            Ok(p) => {
                 match trace::render::<P>(&p, inv, checks) {
                     Ok(r) => stop.trace = Some(r),
                     Err(e) => eprintln!("no counterexample trace: {e}"),

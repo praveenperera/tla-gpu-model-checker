@@ -893,10 +893,10 @@ pub struct Meta {
     #[serde(default)]
     pub init_constraint_error: String,
     /// Which list holds the first initial state whose PROPERTY conjunct fails, where that
-    /// comes before every invariant failure among Init's states: 1 `init`, 2 `init_pruned`,
-    /// or 0 neither, as the model's `INIT_PROPERTY_FIRST` says
+    /// comes before every invariant failure among Init's states, as the model's
+    /// `INIT_PROPERTY_FIRST` says; None where neither does
     #[serde(default)]
-    pub init_property_first: u32,
+    pub init_property_first: Option<crate::meta::InitList>,
 }
 
 /// The liveness pass a model's PROPERTIES need, as the generator's `live` module gives it

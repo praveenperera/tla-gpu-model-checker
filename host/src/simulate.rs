@@ -586,33 +586,18 @@ pub fn run<P: Spec>(args: &GenArgs, threads: usize, sim: &SimArgs) -> Result<Val
         return finish::<P>(f, traced, summary(&Tally::default(), None));
     }
 
-    // so are the state predicates of the PROPERTIES, as the search checks them (TLC's
-    // simulator does not), the CONSTRAINT's pruned initial states included
+    // so are the state predicates of the PROPERTIES on the kept initial states, as the search
+    // checks them. TLC's simulator never starts a behavior from a state the CONSTRAINT prunes,
+    // so it checks no PROPERTY there, unlike the breadth-first and depth-first searches
     if props && !live.init.is_empty() {
         let mut bits = vec![0; live.state_atoms.div_ceil(64).max(1)];
-        let mut bad = None;
         for s in P::init() {
             bits.fill(0);
             liveness::atom_error::<P>(0, P::live_state(s, true, &mut bits), false)?;
             if let Some(k) = live.init.iter().position(|&(_, a)| !bit(&bits, a)) {
-                bad = Some((k, vec![*s], End::Kept));
-                break;
+                let f = Failure { trace_id: 0, fault: Fault::Property(PropertyKind::Initial, k), states: vec![*s], end: End::Kept, regs: Vec::new() };
+                return finish::<P>(f, traced, summary(&Tally::default(), None));
             }
-        }
-        if bad.is_none() {
-            for (j, &c) in P::meta().init_pruned.iter().enumerate() {
-                if let PrunedFail::Property { k, error } = PrunedFail::parse::<P>(c) {
-                    if error.is_some() {
-                        liveness::atom_error::<P>(0, live.init[k].1 + 1, false)?;
-                    }
-                    bad = Some((k, Vec::new(), End::PrunedInit(j)));
-                    break;
-                }
-            }
-        }
-        if let Some((k, states, end)) = bad {
-            let f = Failure { trace_id: 0, fault: Fault::Property(PropertyKind::Initial, k), states, end, regs: Vec::new() };
-            return finish::<P>(f, traced, summary(&Tally::default(), None));
         }
     }
 

@@ -284,3 +284,57 @@ fn a_meta_record_never_overwrites_an_input_or_the_model() {
         assert_eq!(record["finished"], true);
     }
 }
+
+/// A spec that extends a missing module before an existing one: loading stops at the missing
+/// one, so the imported modules once listed only those found before it, and `--meta-out`
+/// naming the existing module replaced it with the run's failure record. The run is refused
+/// and the module is left byte for byte as it was, whether the missing module comes first,
+/// or the existing one is reached only through an INSTANCE after it
+#[test]
+fn a_meta_record_never_overwrites_a_module_after_a_missing_import() {
+    let library = "---- MODULE ReviewLibrary ----\nStartValue == TRUE\n====\n";
+    let cases = [
+        (
+            "MetaCollision",
+            "---- MODULE MetaCollision ----\nEXTENDS MissingModule, ReviewLibrary\nVARIABLE x\nInit == x = StartValue\nNext == UNCHANGED x\n====\n",
+        ),
+        (
+            "MetaInstance",
+            "---- MODULE MetaInstance ----\nEXTENDS MissingModule\nVARIABLE x\nL == INSTANCE ReviewLibrary\nInit == x = L!StartValue\nNext == UNCHANGED x\n====\n",
+        ),
+    ];
+    for (name, spec) in cases {
+        let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("meta_import_{name}"));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(format!("{name}.tla")), spec).unwrap();
+        std::fs::write(
+            dir.join(format!("{name}.cfg")),
+            "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n",
+        )
+        .unwrap();
+        std::fs::write(dir.join("ReviewLibrary.tla"), library).unwrap();
+        let out = Command::new(env!("CARGO_BIN_EXE_tla-gpu-gen"))
+            .args([
+                &format!("{name}.tla"),
+                &format!("{name}.cfg"),
+                "out.rs",
+                "--meta-out",
+                "ReviewLibrary.tla",
+            ])
+            .current_dir(&dir)
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(1), "{name}: {stderr}");
+        assert!(
+            stderr.contains("--meta-out ReviewLibrary.tla is the same file as imported module"),
+            "{name}: {stderr}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.join("ReviewLibrary.tla")).unwrap(),
+            library,
+            "{name}"
+        );
+    }
+}

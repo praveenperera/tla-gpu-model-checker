@@ -388,10 +388,6 @@ impl Rec {
         self.eb.flush_if_full(mem)
     }
 
-    fn state_bit(&self, s: u32, atom: u32) -> Result<bool> {
-        Ok(self.sb.get(s as usize * self.sbw + atom as usize / 8)? >> (atom % 8) & 1 != 0)
-    }
-
     fn finish(self, mem: &Mem) -> Result<Graph> {
         Ok(Graph { states: self.states.finish(mem)?, sb: self.sb.finish(mem)?, off: self.off.finish(mem)?, dst: self.dst.finish(mem)?, eb: self.eb.finish(mem)?, init: self.init, w: self.w, sbw: self.sbw, ebw: self.ebw })
     }
@@ -712,7 +708,8 @@ fn explore<P: Spec>(
     let (err, inv, aerr) = admit::<P>(&mut g, 0, threads, safety, sw)?;
     tot.distinct = g.states() as u64;
     // the first initial state whose property's state-predicate conjunct fails or raises an
-    // evaluation error, among the states of one list, as TLC checks them before exploring any
+    // evaluation error, among the states of one list in their order, as TLC checks them before
+    // exploring any: a state's error stops it no sooner than an earlier state's false conjunct
     let mut property_fails = |class: InitClass| -> Result<Option<Value>> {
         let violation = |property| Violation {
             status: "property_violated",
@@ -735,19 +732,17 @@ fn explore<P: Spec>(
         };
         match class {
             InitClass::Kept => {
-                let (pred_err, _) = init_atom_errors::<P>(u64::from(aerr));
-                atom_error::<P>(0, pred_err as u32, true)?;
+                let mut bits = vec![0u64; sw];
                 for &s in &g.init {
+                    let state = P::load(&g.states.range(s as usize * P::W, (s as usize + 1) * P::W)?);
+                    bits.fill(0);
+                    let (pred_err, _) = init_atom_errors::<P>(u64::from(P::live_state(&state, true, &mut bits)));
+                    atom_error::<P>(0, pred_err as u32, true)?;
                     for &(name, a) in P::meta().live.init {
-                        if g.state_bit(s, a)? {
+                        if bits[a as usize / 64] >> (a % 64) & 1 != 0 {
                             continue;
                         }
-                        let rendered = if text.is_some() {
-                            let words = g.states.range(s as usize * P::W, (s as usize + 1) * P::W)?;
-                            Some(render_initial_property::<P>(name, &P::load(&words)))
-                        } else {
-                            None
-                        };
+                        let rendered = text.is_some().then(|| render_initial_property::<P>(name, &state));
                         return Ok(Some(finish(name, text.as_deref_mut(), rendered)));
                     }
                 }
@@ -787,7 +782,6 @@ fn explore<P: Spec>(
         check::<P>(err, first_failure(inv, pruned))?;
     }
     let (pred_err, atom_err) = init_atom_errors::<P>(u64::from(aerr));
-    atom_error::<P>(0, pred_err as u32, true)?;
     // TLC checks a property's state-predicate conjuncts on the initial states before it
     // explores any
     if safety {
@@ -797,6 +791,9 @@ fn explore<P: Spec>(
             }
         }
     }
+    // the walk above meets every initial predicate's error in order; a search for the temporal
+    // checks alone still stops on one
+    atom_error::<P>(0, pred_err as u32, true)?;
     // where TLC stops computing the initial states, once their invariants and properties are
     // checked, before it evaluates any other atom on them
     init_error::<P>()?;
