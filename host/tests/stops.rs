@@ -87,19 +87,26 @@ fn invariant_outranks_an_error_in_next_whichever_worker_found_them() {
 
 #[test]
 fn error_in_next_prints_its_trace() {
+    // TraceOverflow's Div divides by zero. The generated model has one overflow outcome on its
+    // hot path, so the run stops as on an encoding overflow; the trace asks the model's
+    // `overflow_fault` which failure it was and words it as TLC's evaluation error
     for (name, mode) in modes("trace_overflow") {
         let (ok, stdout, stderr) = run("trace_overflow", &mode, &[]);
         assert!(!ok, "{name}");
         assert_eq!(error(&stderr).as_deref(), Some("encoding overflow"), "{name}: {stderr}");
-        assert!(stderr.contains("Error: Encoding overflow computing a successor of state 3 with action Div.\nError: The behavior up to this point is:\n"), "{name}: {stderr}");
+        assert!(stderr.contains("Error: Evaluating action Div failed computing a successor of state 3.\nError: The behavior up to this point is:\n"), "{name}: {stderr}");
         let t = trace(&stdout);
-        assert_eq!(t["violation"], serde_json::json!({"kind": "encoding overflow", "name": "Div"}), "{name}");
+        assert_eq!(t["violation"], serde_json::json!({"kind": "evaluation error", "name": "Div"}), "{name}");
         let xs: Vec<i64> = t["trace"].as_array().unwrap().iter().map(|s| s["vars"]["x"].as_i64().unwrap()).collect();
         assert_eq!(xs, [0, 1, 2], "{name}");
 
+        // without a trace the stop still names the failure's kind, but no action, which only
+        // the trace search finds
         let (ok, stdout, _) = run("trace_overflow", &mode, &["--no-trace"]);
         assert!(!ok, "{name}");
-        assert!(trace(&stdout).is_null(), "{name}: {stdout}");
+        let t = trace(&stdout);
+        assert!(t["trace"].is_null(), "{name}: {stdout}");
+        assert_eq!(t["violation"], serde_json::json!({"kind": "evaluation error", "name": null}), "{name}: {stdout}");
     }
 }
 
