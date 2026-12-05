@@ -76,9 +76,15 @@ impl<'a> Budget<'a> {
         Ok(())
     }
 
+    /// TLC's `ValueVec` starts at capacity 10 and checks `TLCGlobals.setBound` (`-maxSetSize`)
+    /// only when growing past its current capacity, so `new ValueVec()` accepts up to
+    /// `max(10, max_set_size)` elements before failing with `(>max_set_size)`
+    pub const TLC_VALUE_VEC_INITIAL: u64 = 10;
+
     #[inline]
     pub fn check_set_size(&self, n: u64) -> R<()> {
-        if n > self.max_set_size {
+        let cap = self.max_set_size.max(Self::TLC_VALUE_VEC_INITIAL);
+        if n > cap {
             return Err(Fault::eval(format!(
                 "Attempted to construct a set with too many elements (>{}).",
                 self.max_set_size
@@ -288,10 +294,24 @@ impl Value {
         Self::set_with(xs, Budget::DEFAULT, false)
     }
 
-    /// A set from members in any order, sorted and deduplicated in TLC's order under `budget`.
-    /// When `strict_cmp` is true (a nonempty union that TLC eagerly compares), a comparison
-    /// failure stays a TLC evaluation error; otherwise it becomes `MaybeEval`
-    pub(crate) fn set_with(mut xs: Vec<Value>, budget: Budget<'_>, strict_cmp: bool) -> R<Value> {
+    /// A set from members in any order, sorted and deduplicated in TLC's order under `budget`,
+    /// checked against TLC's `ValueVec` bound (`max(10, max_set_size)`). When `strict_cmp` is
+    /// true (a nonempty union that TLC eagerly compares), a comparison failure stays a TLC
+    /// evaluation error; otherwise it becomes `MaybeEval`
+    pub(crate) fn set_with(xs: Vec<Value>, budget: Budget<'_>, strict_cmp: bool) -> R<Value> {
+        let len = xs.len() as u64;
+        budget.check_set_size(len)?;
+        Self::set_unsized(xs, budget, strict_cmp)
+    }
+
+    /// A set from members in any order, sorted and deduplicated in TLC's order under `budget`,
+    /// without a `ValueVec` growth check (for literal `{e1, ..., en}` which TLC pre-allocates
+    /// with `new ValueVec(alen)`, and sets whose `ValueVec` pushes were already checked)
+    pub(crate) fn set_unsized(
+        mut xs: Vec<Value>,
+        budget: Budget<'_>,
+        strict_cmp: bool,
+    ) -> R<Value> {
         for x in &mut xs {
             budget.tick()?;
             normalize_in_place_with(x, budget)?;
@@ -302,19 +322,12 @@ impl Value {
         } else {
             unsorted(r, "a set")?;
         }
-        budget.check_set_size(xs.len() as u64)?;
         Ok(Value::Set(Rc::from(xs)))
     }
 
     /// A set from members already sorted and deduplicated
     pub(crate) fn set_sorted(xs: Vec<Value>) -> Value {
         Value::Set(Rc::from(xs))
-    }
-
-    /// A set from members already sorted and deduplicated, checked against `budget.max_set_size`
-    pub(crate) fn set_sorted_with(xs: Vec<Value>, budget: Budget<'_>) -> R<Value> {
-        budget.check_set_size(xs.len() as u64)?;
-        Ok(Value::Set(Rc::from(xs)))
     }
 
     /// A sequence or tuple
@@ -355,11 +368,22 @@ impl Value {
         self.members_with(Budget::DEFAULT)
     }
 
-    /// The members of a set, listed under `budget`
+    /// The members of a set, listed under `budget` (enforcing TLC's `ValueVec` set bound, as
+    /// `toSetEnum` does)
     pub(crate) fn members_with(&self, budget: Budget<'_>) -> R<Rc<[Value]>> {
+        self.members_inner(budget, true)
+    }
+
+    /// The members of a set for lazy iteration (`.elements()` in TLC), which does not grow a
+    /// `ValueVec` and therefore does not trigger `-maxSetSize`
+    pub(crate) fn members_for_enum(&self, budget: Budget<'_>) -> R<Rc<[Value]>> {
+        self.members_inner(budget, false)
+    }
+
+    fn members_inner(&self, budget: Budget<'_>, check_bound: bool) -> R<Rc<[Value]>> {
         match self {
             Value::Set(xs) => Ok(xs.clone()),
-            Value::Lazy(l) => match materialize_with(l, budget)? {
+            Value::Lazy(l) => match materialize_inner(l, budget, check_bound)? {
                 Value::Set(xs) => Ok(xs),
                 _ => unreachable!("a lazy set lists to a set"),
             },
@@ -1057,8 +1081,22 @@ fn unlisted_eq(a: &Value, b: &Value) -> Fault {
     ))
 }
 
+/// Whether TLC holds `v` as a `Reducible` set (`SetEnumValue` or `IntervalValue`)
+pub(crate) fn is_reducible(v: &Value) -> bool {
+    matches!(v, Value::Set(_)) || matches!(v, Value::Lazy(l) if matches!(&**l, Lazy::Interval(..)))
+}
+
+/// Whether `v` is an empty `Reducible` set (`{}` or `a..b` with `b < a`)
+pub(crate) fn is_empty_reducible(v: &Value) -> bool {
+    match v {
+        Value::Set(xs) => xs.is_empty(),
+        Value::Lazy(l) => matches!(&**l, Lazy::Interval(a, b) if b < a),
+        _ => false,
+    }
+}
+
 /// Whether TLC keeps `l` non-enumerable: infinite sets, `Seq(S)` (which TLC never enumerates
-/// even when `S` is empty), and set unions or differences built over them
+/// even when `S` is empty), and set unions or differences built over them or a non-set
 pub fn is_unlisted(l: &Lazy) -> bool {
     let unlisted = |v: &Value| matches!(v, Value::Lazy(l) if is_unlisted(l));
     match l {
@@ -1070,7 +1108,8 @@ pub fn is_unlisted(l: &Lazy) -> bool {
             fs.iter().any(|(_, s)| unlisted(s)) && !fs.iter().any(|(_, s)| is_empty(s))
         }
         Lazy::Product(ss) => ss.iter().any(unlisted) && !ss.iter().any(is_empty),
-        Lazy::Cup(..) | Lazy::Diff(..) => true,
+        Lazy::Cup(a, b) => !a.is_set() || !b.is_set() || unlisted(a) || unlisted(b),
+        Lazy::Diff(..) => true,
     }
 }
 
@@ -1168,12 +1207,12 @@ fn is_empty(v: &Value) -> bool {
             Lazy::Product(ss) => ss.iter().any(is_empty),
             Lazy::RecSet(fs) => fs.iter().any(|(_, s)| is_empty(s)),
             Lazy::FunSet(d, r) => nonempty(d) && is_empty(r),
+            Lazy::Cup(a, b) => is_empty(a) && is_empty(b),
             Lazy::Nat
             | Lazy::Int
             | Lazy::Strings
             | Lazy::Subset(_)
             | Lazy::Seq(_)
-            | Lazy::Cup(..)
             | Lazy::Diff(..) => false,
         },
         _ => false,
@@ -1372,11 +1411,18 @@ pub fn tlc_size(v: &Value) -> R<u64> {
             }
             Ok(n)
         }
-        Lazy::Nat | Lazy::Int | Lazy::Strings | Lazy::Seq(_) | Lazy::Cup(..) | Lazy::Diff(..) => {
-            Err(Fault::eval(format!(
-                "Attempted to compute the number of elements in {v}, which TLC cannot list"
-            )))
+        Lazy::Cup(..) => {
+            if is_unlisted(l) {
+                Err(Fault::eval(format!(
+                    "Attempted to compute the number of elements in {v}, which TLC cannot list"
+                )))
+            } else {
+                Ok(materialize(l)?.members()?.len() as u64)
+            }
         }
+        Lazy::Nat | Lazy::Int | Lazy::Strings | Lazy::Seq(_) | Lazy::Diff(..) => Err(Fault::eval(
+            format!("Attempted to compute the number of elements in {v}, which TLC cannot list"),
+        )),
         Lazy::Subset(s) => match tlc_size(s)? {
             n if n >= 31 => Err(over()),
             n => Ok(1 << n),
@@ -1466,6 +1512,7 @@ pub fn tlc_is_empty(v: &Value) -> R<bool> {
             }
             Ok(false)
         }
+        Lazy::Cup(a, b) if !is_unlisted(l) => Ok(tlc_is_empty(a)? && tlc_is_empty(b)?),
         // TLC asks a union or difference for its first member, which may list a side
         // that is infinite or may not, depending on how TLC built it
         Lazy::Cup(..) | Lazy::Diff(..) => Err(Fault::maybe_eval(format!(
@@ -1639,9 +1686,14 @@ fn normalize_in_place_with(v: &mut Value, budget: Budget<'_>) -> R<()> {
 pub fn lazy_len(l: &Lazy) -> R<Option<u64>> {
     Ok(match l {
         Lazy::Interval(a, b) => Some(interval_len(*a, *b)),
-        Lazy::Nat | Lazy::Int | Lazy::Strings | Lazy::Seq(_) | Lazy::Cup(..) | Lazy::Diff(..) => {
-            None
+        Lazy::Cup(..) => {
+            if is_unlisted(l) {
+                None
+            } else {
+                Some(materialize(l)?.members()?.len() as u64)
+            }
         }
+        Lazy::Nat | Lazy::Int | Lazy::Strings | Lazy::Seq(_) | Lazy::Diff(..) => None,
         Lazy::Subset(s) => match set_len(s)? {
             Some(n) if n < 63 => Some(1u64 << n),
             _ => None,
@@ -1694,7 +1746,7 @@ pub fn lazy_len(l: &Lazy) -> R<Option<u64>> {
 /// order written until then: a comparison that fails sorting may be one TLC never makes
 fn unsorted(r: R<()>, what: &str) -> R<()> {
     r.map_err(|f| match f {
-        Fault::Eval(why) | Fault::Assert(why) => Fault::maybe_eval(format!(
+        Fault::Eval(why) | Fault::Module(why) | Fault::Assert(why) => Fault::maybe_eval(format!(
             "sorting {what}, which TLC sorts only when it must: {why}"
         )),
         u => u,
@@ -1741,11 +1793,52 @@ pub fn materialize(l: &Lazy) -> R<Value> {
     materialize_with(l, Budget::DEFAULT)
 }
 
-/// [`materialize`] checking `budget` while listing
+/// [`materialize`] checking `budget` while listing (enforcing TLC's `ValueVec` set bound)
 pub(crate) fn materialize_with(l: &Lazy, budget: Budget<'_>) -> R<Value> {
+    materialize_inner(l, budget, true)
+}
+
+fn materialize_inner(l: &Lazy, budget: Budget<'_>, check_bound: bool) -> R<Value> {
+    if let Lazy::Cup(a, b) = l {
+        if !a.is_set() || !b.is_set() {
+            // TLC's SetCupValue.Enumerator fails when either side is not enumerable
+            let _ = a.members_for_enum(budget)?;
+            let _ = b.members_for_enum(budget)?;
+        }
+        if is_unlisted(l) {
+            let mut s = String::new();
+            l.write_unlisted(&mut s);
+            return Err(Fault::unsupported(format!(
+                "listing the non-enumerable or very large set {s}"
+            )));
+        }
+        let ma = a.members_for_enum(budget)?;
+        let mb = b.members_for_enum(budget)?;
+        let total = (ma.len() as u64).saturating_add(mb.len() as u64);
+        if check_bound {
+            budget.check_set_size(total)?;
+        }
+        if total > LIST_LIMIT {
+            return Err(Fault::unsupported(format!(
+                "listing a set of {total} members, more than the interpreter lists"
+            )));
+        }
+        let mut xs = Vec::with_capacity(total as usize);
+        for x in ma.iter() {
+            budget.tick()?;
+            xs.push(x.clone());
+        }
+        for x in mb.iter() {
+            budget.tick()?;
+            xs.push(x.clone());
+        }
+        return Value::set_unsized(xs, budget, false);
+    }
     match lazy_len(l)? {
         Some(n) => {
-            if !matches!(l, Lazy::Interval(..)) {
+            // TLC's IntervalValue.toSetEnum and SubsetValue.toSetEnum pre-allocate their
+            // exact size, bypassing ValueVec.ensureCapacity and therefore -maxSetSize
+            if check_bound && !matches!(l, Lazy::Interval(..) | Lazy::Subset(_)) {
                 budget.check_set_size(n)?;
             }
             if n > LIST_LIMIT {
@@ -1773,7 +1866,7 @@ pub(crate) fn materialize_with(l: &Lazy, budget: Budget<'_>) -> R<Value> {
             Ok(Value::set_sorted(out))
         }
         Lazy::Subset(s) => {
-            let base = s.members_with(budget)?;
+            let base = s.members_for_enum(budget)?;
             let n = 1u64 << base.len();
             let mut out = Vec::with_capacity(n as usize);
             for i in 0..n {
@@ -1784,11 +1877,11 @@ pub(crate) fn materialize_with(l: &Lazy, budget: Budget<'_>) -> R<Value> {
         }
         // the one function on an empty domain, whatever the range
         Lazy::FunSet(d, _) if is_empty(d) => {
-            Value::set_with(vec![fun_sorted(Vec::new())], budget, false)
+            Value::set_unsized(vec![fun_sorted(Vec::new())], budget, false)
         }
         Lazy::FunSet(d, r) if nonempty(d) && is_empty(r) => Ok(Value::empty_set()),
         Lazy::FunSet(d, r) => {
-            let (dom, rng) = (d.members_with(budget)?, r.members_with(budget)?);
+            let (dom, rng) = (d.members_for_enum(budget)?, r.members_for_enum(budget)?);
             let mut out = Vec::new();
             let mut idx = vec![0usize; dom.len()];
             if !dom.is_empty() && rng.is_empty() {
@@ -1806,7 +1899,7 @@ pub(crate) fn materialize_with(l: &Lazy, budget: Budget<'_>) -> R<Value> {
                 let mut j = dom.len();
                 loop {
                     if j == 0 {
-                        return Value::set_with(out, budget, false);
+                        return Value::set_unsized(out, budget, false);
                     }
                     j -= 1;
                     idx[j] += 1;
@@ -1820,7 +1913,7 @@ pub(crate) fn materialize_with(l: &Lazy, budget: Budget<'_>) -> R<Value> {
         Lazy::RecSet(fs) => {
             let mut sets: Vec<Rc<[Value]>> = Vec::with_capacity(fs.len());
             for (_, s) in fs {
-                let m = s.members_with(budget)?;
+                let m = s.members_for_enum(budget)?;
                 if m.is_empty() {
                     return Ok(Value::empty_set());
                 }
@@ -1841,7 +1934,7 @@ pub(crate) fn materialize_with(l: &Lazy, budget: Budget<'_>) -> R<Value> {
                 let mut j = fs.len();
                 loop {
                     if j == 0 {
-                        return Value::set_with(out, budget, false);
+                        return Value::set_unsized(out, budget, false);
                     }
                     j -= 1;
                     idx[j] += 1;
@@ -1855,7 +1948,7 @@ pub(crate) fn materialize_with(l: &Lazy, budget: Budget<'_>) -> R<Value> {
         Lazy::Product(ss) => {
             let mut sets: Vec<Rc<[Value]>> = Vec::with_capacity(ss.len());
             for s in ss {
-                let m = s.members_with(budget)?;
+                let m = s.members_for_enum(budget)?;
                 if m.is_empty() {
                     return Ok(Value::empty_set());
                 }
@@ -1871,7 +1964,7 @@ pub(crate) fn materialize_with(l: &Lazy, budget: Budget<'_>) -> R<Value> {
                 let mut j = ss.len();
                 loop {
                     if j == 0 {
-                        return Value::set_with(out, budget, false);
+                        return Value::set_unsized(out, budget, false);
                     }
                     j -= 1;
                     idx[j] += 1;
@@ -1927,6 +2020,18 @@ fn lazy_member(x: &Value, l: &Lazy, s: &Value) -> R<bool> {
             )))
         }
     };
+    // Nat, Int, STRING and Seq(S) are UserObj module sets whose member() throws EvalException
+    // directly (exit 255 in Next), whereas composite set values wrap inner exceptions in
+    // FingerprintException (exit 75 in Next)
+    let wrong_module = || -> R<bool> {
+        if untyped(x) {
+            Ok(false)
+        } else {
+            Err(Fault::module(format!(
+                "Attempted to check if the value {x} is in {s}, which TLC cannot decide"
+            )))
+        }
+    };
     match l {
         Lazy::Interval(a, b) => match x {
             Value::Int(i) => Ok(a <= i && i <= b),
@@ -1939,22 +2044,22 @@ fn lazy_member(x: &Value, l: &Lazy, s: &Value) -> R<bool> {
         },
         Lazy::Nat => match x {
             Value::Int(i) => Ok(*i >= 0),
-            _ => wrong(),
+            _ => wrong_module(),
         },
         Lazy::Int => match x {
             Value::Int(_) => Ok(true),
-            _ => wrong(),
+            _ => wrong_module(),
         },
         Lazy::Strings => match x {
             Value::Str(_) => Ok(true),
-            _ => wrong(),
+            _ => wrong_module(),
         },
         Lazy::Subset(base) => {
             if !x.is_set() {
                 return wrong();
             }
-            for m in x.members()?.iter() {
-                if !member(m, base)? {
+            for m in x.members_for_enum(Budget::DEFAULT)?.iter() {
+                if !member(m, base).map_err(Fault::demote_module)? {
                     return Ok(false);
                 }
             }
@@ -1964,11 +2069,11 @@ fn lazy_member(x: &Value, l: &Lazy, s: &Value) -> R<bool> {
             if !x.is_fcn() {
                 return wrong();
             }
-            if !eq(&x.domain()?, d)? {
+            if !eq(&x.domain()?, d).map_err(Fault::demote_module)? {
                 return Ok(false);
             }
             for (_, v) in x.graph().unwrap_or_default() {
-                if !member(&v, r)? {
+                if !member(&v, r).map_err(Fault::demote_module)? {
                     return Ok(false);
                 }
             }
@@ -1989,7 +2094,7 @@ fn lazy_member(x: &Value, l: &Lazy, s: &Value) -> R<bool> {
                     matched.push((v, s));
                 }
                 for (v, s) in matched {
-                    if !member(v, s)? {
+                    if !member(v, s).map_err(Fault::demote_module)? {
                         return Ok(false);
                     }
                 }
@@ -2002,15 +2107,17 @@ fn lazy_member(x: &Value, l: &Lazy, s: &Value) -> R<bool> {
             ))),
             _ => wrong(),
         },
-        Lazy::Cup(a, b) => Ok(member(x, a)? || member(x, b)?),
-        Lazy::Diff(a, b) => Ok(member(x, a)? && !member(x, b)?),
+        Lazy::Cup(a, b) => Ok(member(x, a).map_err(Fault::demote_module)?
+            || member(x, b).map_err(Fault::demote_module)?),
+        Lazy::Diff(a, b) => Ok(member(x, a).map_err(Fault::demote_module)?
+            && !member(x, b).map_err(Fault::demote_module)?),
         Lazy::Product(ss) => match x {
             Value::Seq(xs) => {
                 if xs.len() != ss.len() {
                     return Ok(false);
                 }
                 for (v, s) in xs.iter().zip(ss) {
-                    if !member(v, s)? {
+                    if !member(v, s).map_err(Fault::demote_module)? {
                         return Ok(false);
                     }
                 }
@@ -2033,16 +2140,17 @@ fn lazy_member(x: &Value, l: &Lazy, s: &Value) -> R<bool> {
                 Ok(true)
             }
             // a function or record here has no tuple form, as Seq only holds its sequences
-            // as tuples: TLC stops
-            _ if x.is_fcn() => Err(Fault::eval(format!(
+            // as tuples: TLC's SeqSet.member throws EvalException
+            _ if x.is_fcn() => Err(Fault::module(format!(
                 "Attempted to check if the value:\n{x}\nis an element of {s}."
             ))),
-            _ => wrong(),
+            _ => wrong_module(),
         },
     }
 }
 
-/// `a \subseteq b`
+/// `a \subseteq b`, enumerating `a` first so an empty `a` accepts any `b` as TLC's
+/// `EnumerableValue.isSubsetEq` does
 pub fn subseteq(a: &Value, b: &Value) -> R<bool> {
     if let (Value::Lazy(x), Value::Lazy(y)) = (a, b) {
         match (&**x, &**y) {
@@ -2052,14 +2160,18 @@ pub fn subseteq(a: &Value, b: &Value) -> R<bool> {
             _ => {}
         }
     }
-    if !b.is_set() {
-        return Err(Fault::eval(format!(
-            "Attempted to check if {a} is a subset of {} {b}, which is not a set",
-            b.describe()
-        )));
+    if let Value::Lazy(l) = a
+        && let Lazy::Interval(p, q) = **l
+    {
+        for i in p..=q {
+            if !member(&Value::Int(i), b).map_err(Fault::demote_module)? {
+                return Ok(false);
+            }
+        }
+        return Ok(true);
     }
-    for x in a.members()?.iter() {
-        if !member(x, b)? {
+    for x in a.members_for_enum(Budget::DEFAULT)?.iter() {
+        if !member(x, b).map_err(Fault::demote_module)? {
             return Ok(false);
         }
     }

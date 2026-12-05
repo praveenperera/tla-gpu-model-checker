@@ -603,11 +603,14 @@ fn verdict(v: warpspec_interp::Verdict, s: &warpspec_interp::Stats) -> Verdict {
             ..
         } => Verdict::Error(EvalError::InitInvariant(invariant)),
         V::InvariantError { invariant, .. } => Verdict::Error(EvalError::Invariant(invariant)),
-        // TLC exits 14 for a false Assert computing a successor and 75 for another error
+        // TLC exits 14 for a false Assert computing a successor, 255 for a standard-module
+        // EvalException (e.g. `\div` by 0 in Next or VIEW), and 75 for another error
         V::NextError { action, cause, .. } => Verdict::Error(EvalError::Next {
             action,
             raised: if cause.assert() {
                 Raised::Assert
+            } else if cause.module() {
+                Raised::Module
             } else {
                 Raised::Error
             },

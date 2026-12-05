@@ -244,7 +244,7 @@ impl Report {
                         ..
                     } => ("assert", None),
                     EvalError::Next {
-                        raised: Raised::Error,
+                        raised: Raised::Error | Raised::Module,
                         ..
                     } => ("next_evaluation", None),
                     EvalError::ActionProperty {
@@ -252,7 +252,7 @@ impl Report {
                         ..
                     } => ("action_property_assert", None),
                     EvalError::ActionProperty {
-                        raised: Raised::Error,
+                        raised: Raised::Error | Raised::Module,
                         ..
                     } => ("action_property_evaluation", None),
                     EvalError::Init(_) => ("init_evaluation", None),
@@ -721,7 +721,7 @@ fn found_line(f: &Found) -> String {
                 Raised::Assert => format!(
                     "The first argument of Assert evaluated to FALSE computing a successor{with} in"
                 ),
-                Raised::Error => format!("Evaluating a successor{with} failed in"),
+                Raised::Error | Raised::Module => format!("Evaluating a successor{with} failed in"),
             }
         }
         Failure::Deadlock => "Deadlock reached in".to_string(),
@@ -964,12 +964,12 @@ pub fn describe(v: &Verdict) -> String {
             let with = action.as_ref().map(|a| format!(" with action {a}")).unwrap_or_default();
             match raised {
                 Raised::Assert => format!("Error: The first argument of Assert evaluated to FALSE computing a successor{with}."),
-                Raised::Error => format!("Error: Evaluating Next failed computing a successor{with}."),
+                Raised::Error | Raised::Module => format!("Error: Evaluating Next failed computing a successor{with}."),
             }
         }
         Verdict::Error(EvalError::ActionProperty { property, raised }) => match raised {
             Raised::Assert => format!("Error: Evaluating action property {property} failed: the first argument of Assert evaluated to FALSE."),
-            Raised::Error => format!("Error: Evaluating action property {property} failed."),
+            Raised::Error | Raised::Module => format!("Error: Evaluating action property {property} failed."),
         },
         Verdict::Error(EvalError::Init(m)) => format!("Error: {m}."),
         Verdict::Error(EvalError::EncodingOverflow(OverflowSite::Next { action: Some(a), .. })) => format!("Error: Encoding overflow computing a successor with action {a}: a value fell outside the state encoding, or evaluating the action or the cfg's VIEW failed."),
@@ -1021,11 +1021,11 @@ pub fn eval_hint(
         ),
         (
             EvalError::Next {
-                raised: Raised::Error,
+                raised: Raised::Error | Raised::Module,
                 ..
             }
             | EvalError::ActionProperty {
-                raised: Raised::Error,
+                raised: Raised::Error | Raised::Module,
                 ..
             },
             _,

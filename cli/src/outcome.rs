@@ -259,9 +259,11 @@ pub enum OverflowAt {
 /// Which error an evaluation raised, which TLC gives exit codes apart
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Raised {
-    /// An Assert whose first argument is FALSE
+    /// An Assert whose first argument is FALSE (TLC exit 14)
     Assert,
-    /// Any other error TLC raises, such as a function applied outside its domain
+    /// A standard-module `EvalException` such as `\div` by 0 or 32-bit overflow (TLC exit 255)
+    Module,
+    /// Any other error TLC raises, such as a function applied outside its domain (TLC exit 75)
     Error,
 }
 
@@ -355,7 +357,7 @@ impl Failure {
                 ..
             } => "assert",
             Self::Next {
-                raised: Raised::Error,
+                raised: Raised::Error | Raised::Module,
                 ..
             } => "next_evaluation",
             Self::Deadlock => "deadlock",
@@ -595,9 +597,14 @@ impl Verdict {
                 OverflowAt::Next { .. } => 255,
             },
             Self::Error(EvalError::NumberTooBig { .. }) => 255,
+            // TLC's exit for a standard-module EvalException computing a successor or its VIEW
+            Self::Error(EvalError::Next {
+                raised: Raised::Module,
+                ..
+            }) => 255,
             // TLC's generic error exit, for any other error evaluating a [][A]_v conjunct
             Self::Error(EvalError::ActionProperty {
-                raised: Raised::Error,
+                raised: Raised::Error | Raised::Module,
                 ..
             }) => 255,
             Self::Stopped(s) => s.kind.exit_code(),
@@ -1190,7 +1197,7 @@ fn traces_error(raw: Option<&Value>, e: &EvalError) -> bool {
             field("kind")
                 == Some(match raised {
                     Raised::Assert => "assert",
-                    Raised::Error => "evaluation error",
+                    Raised::Error | Raised::Module => "evaluation error",
                 })
         }
         EvalError::ActionProperty { property, .. } => {

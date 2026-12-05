@@ -5118,10 +5118,16 @@ impl<'a> Gen<'a> {
         }
     }
 
-    /// Rejects a constructed enumerated set past `self.max_set_size`, as TLC's `-maxSetSize`
-    /// (`TLCGlobals.setBound`) does
+    /// TLC's `ValueVec` starts at capacity 10 and checks `TLCGlobals.setBound` (`-maxSetSize`)
+    /// only when growing past its current capacity, so `new ValueVec()` accepts up to
+    /// `max(10, self.max_set_size)` elements before failing with `(>max_set_size)`
+    fn value_vec_bound(&self) -> u64 {
+        self.max_set_size.max(10)
+    }
+
+    /// Rejects a constructed enumerated set past TLC's `ValueVec` bound (`max(10, max_set_size)`)
     fn check_set_size(&self, n: usize) -> R<()> {
-        if (n as u64) > self.max_set_size {
+        if (n as u64) > self.value_vec_bound() {
             return Err(crate::cv::eval_error(format!(
                 "Attempted to construct a set with too many elements (>{}).",
                 self.max_set_size
@@ -5156,7 +5162,7 @@ impl<'a> Gen<'a> {
                         return Ok(CV::Set(vec![]));
                     }
                     let n = (hi as i128 - lo as i128 + 1) as u128;
-                    if n > self.max_set_size as u128 {
+                    if n > self.value_vec_bound() as u128 {
                         return Err(over());
                     }
                     Ok(CV::Set((lo..=hi).map(CV::Int).collect()))
@@ -5189,7 +5195,7 @@ impl<'a> Gen<'a> {
                     } else {
                         0
                     };
-                    if left_n + right_n > self.max_set_size as u128 {
+                    if left_n + right_n > self.value_vec_bound() as u128 {
                         return Err(over());
                     }
                     let mut out = Vec::with_capacity((left_n + right_n) as usize);
@@ -5213,7 +5219,7 @@ impl<'a> Gen<'a> {
                     }
                     let total = (hi as i128 - lo as i128 + 1) as u128;
                     let keep = total - removed.len() as u128;
-                    if keep > self.max_set_size as u128 {
+                    if keep > self.value_vec_bound() as u128 {
                         return Err(over());
                     }
                     Ok(CV::Set(
@@ -5460,6 +5466,22 @@ impl<'a> Gen<'a> {
             }
             _ => (a, b),
         };
+        // TLC's empty Reducible short-circuits before inspecting the other operand, so
+        // `{} \ x = {}`, `(x \cap {}) = {}`, `{} \cup x = x`, and `x \cup {} = x` pass even
+        // when `x` is not a set
+        let is_const_empty = |v: &V| match v {
+            V::C(CV::Set(xs)) => xs.is_empty(),
+            V::C(CV::Sym(s)) if matches!(**s, Sym::Interval(lo, hi) if hi < lo) => true,
+            _ => false,
+        };
+        match op {
+            "\\" if is_const_empty(&a) => return Ok(V::C(CV::Set(vec![]))),
+            "\\cap" if is_const_empty(&a) || is_const_empty(&b) => {
+                return Ok(V::C(CV::Set(vec![])));
+            }
+            "\\cup" if is_const_empty(&a) => return Ok(b),
+            _ => {}
+        }
         if let (V::C(x), V::C(y)) = (&a, &b) {
             if matches!(x, CV::Sym(s) if matches!(**s, Sym::Interval(..)))
                 || matches!(y, CV::Sym(s) if matches!(**s, Sym::Interval(..)))
@@ -6082,6 +6104,8 @@ impl<'a> Gen<'a> {
                     .collect(),
             )))
         } else if picked.iter().all(|(v, g)| is_const(v) && is_const(g)) {
+            // TLC's SetOfAll pushes every image into `new ValueVec()` before deduplicating
+            self.check_set_size(members as usize)?;
             let res = CV::set(
                 picked
                     .into_iter()
@@ -6089,9 +6113,6 @@ impl<'a> Gen<'a> {
                     .map(|(v, _)| if let C(c) = v { c } else { unreachable!() })
                     .collect(),
             );
-            if let CV::Set(ref xs) = res {
-                self.check_set_size(xs.len())?;
-            }
             C(res)
         } else if picked.iter().all(|(v, _)| is_const(v)) {
             // constant images of runtime members: a bitset over the images
@@ -6435,14 +6456,19 @@ impl<'a> Gen<'a> {
             Sym::Cup(ss) => {
                 let mut acc = C(CV::Bool(false));
                 for s in ss {
-                    let inside = self.mem(cx, x, &C(s.clone()))?;
+                    if matches!(acc, C(CV::Bool(true))) {
+                        break;
+                    }
+                    let not_acc = self.not(cx, acc.clone())?;
+                    let inside =
+                        self.test_reached(cx, &not_acc, |cx| self.mem(cx, x, &C(s.clone())))?;
                     acc = self.or(cx, acc, inside)?;
                 }
                 acc
             }
             Sym::Diff(a, b) => {
                 let inside = self.mem(cx, x, &C(a.clone()))?;
-                let out = self.mem(cx, x, &C(b.clone()))?;
+                let out = self.test_reached(cx, &inside, |cx| self.mem(cx, x, &C(b.clone())))?;
                 let out = self.not(cx, out)?;
                 self.and(cx, inside, out)?
             }
@@ -12703,11 +12729,8 @@ impl<'a> Gen<'a> {
                 for x in xs {
                     vs.push(self.ev(cx, env, x)?);
                 }
-                let res = norm(V::Elems(vs));
-                if let V::C(CV::Set(ref elems)) = res {
-                    self.check_set_size(elems.len())?;
-                }
-                res
+                // TLC's SetEnumerate allocates `new ValueVec(alen)` and never grows it
+                norm(V::Elems(vs))
             }
             Ast::SetFilter(b, pred) => {
                 if let Some(v) = self.subset_filter(cx, env, b, pred)? {
@@ -13839,7 +13862,7 @@ impl<'a> Gen<'a> {
             }
         }
         if let (C(CV::Int(lo)), C(CV::Int(hi))) = (x, y) {
-            if hi >= lo && (*hi as i128 - *lo as i128 + 1) > self.max_set_size as i128 {
+            if hi >= lo && (*hi as i128 - *lo as i128 + 1) > self.value_vec_bound() as i128 {
                 return Ok(C(CV::Sym(Box::new(Sym::Interval(*lo, *hi)))));
             }
             return Ok(C(CV::set((*lo..=*hi).map(CV::Int).collect())));

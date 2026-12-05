@@ -2994,8 +2994,8 @@ fn check_strict_string(v: &CV) -> R<()> {
         Ok(n)
     };
     match &**sym {
-        Sym::Nat | Sym::Int | Sym::Str | Sym::Interval(..) => Ok(()),
-        Sym::Any => Err("ToString of Any".to_string()),
+        // TLC's AnySet.toString writes "ANY" without enumerating, like Nat, Int and STRING
+        Sym::Nat | Sym::Int | Sym::Str | Sym::Any | Sym::Interval(..) => Ok(()),
         Sym::Seq(e) => check_strict_string(e),
         // TLC lists a union or difference to write it, which fails on an infinite side
         Sym::Cup(xs) => {

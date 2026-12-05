@@ -1272,3 +1272,95 @@ fn stopped_bfs_holds_only_tlcs_totals_at_the_failure() {
         }
     }
 }
+
+/// Division by zero in Next or VIEW exits 255 in tier 0 (matching TLC's module EvalException),
+/// and an incomplete successor counts once in `stopped_bfs.generated` without entering the
+/// distinct set or the queue
+#[test]
+fn tier0_successor_fault_exit_codes_and_incomplete_counts_match_tlc() {
+    let totals = |b: &serde_json::Value| {
+        let n = |k: &str| b[k].as_u64();
+        (n("generated"), n("distinct"), n("queue"), n("depth"))
+    };
+    let trace_x = |v: &serde_json::Value| -> Vec<String> {
+        v["trace"]
+            .as_array()
+            .expect("a trace")
+            .iter()
+            .map(|t| t["tla"]["x"].as_str().expect("x").to_owned())
+            .collect()
+    };
+
+    // DivNext under interp: TLC exits 255, traces x = 0, closes with 1 generated, 1 distinct, 0 queue
+    let out = tier0(&[
+        "check",
+        "interp/tests/specs/DivNext.tla",
+        "--cpu",
+        "--no-cache",
+        "--json",
+        "--cpu-backend",
+        "interp",
+    ])
+    .output()
+    .expect("run warpspec");
+    let v = json(&out);
+    assert_eq!(out.status.code(), Some(255), "{v}");
+    assert_eq!(trace_x(&v), ["0"], "{v}");
+    assert_eq!(
+        totals(&v["stopped_bfs"]),
+        (Some(1), Some(1), Some(0), Some(1)),
+        "{v}"
+    );
+
+    // DivInView under interp, cold auto fallback, and forced promotion fallback: exit 255, 2/1/0
+    for (backend, env) in [
+        ("interp", None),
+        ("auto", None),
+        ("auto", Some(("WARPSPEC_TIER0_MAX_STATES", "0"))),
+    ] {
+        let mut cmd = tier0(&[
+            "check",
+            "interp/tests/specs/DivInView.tla",
+            "--cpu",
+            "--no-cache",
+            "--json",
+            "--cpu-backend",
+            backend,
+        ]);
+        if let Some((k, val)) = env {
+            cmd.env(k, val);
+        }
+        let out = cmd.output().expect("run warpspec");
+        let v = json(&out);
+        assert_eq!(out.status.code(), Some(255), "{backend} {env:?}: {v}");
+        assert_eq!(trace_x(&v), ["0"], "{backend} {env:?}: {v}");
+        assert_eq!(
+            totals(&v["stopped_bfs"]),
+            (Some(2), Some(1), Some(0), Some(1)),
+            "{backend} {env:?}: {v}"
+        );
+    }
+
+    // IncompleteNext under interp and auto fallback: exit 75, trace x=0 -> x=null, 2/1/0
+    for backend in ["interp", "auto"] {
+        let out = tier0(&[
+            "check",
+            "interp/tests/specs/IncompleteNext.tla",
+            "--cpu",
+            "--no-cache",
+            "--json",
+            "--cpu-backend",
+            backend,
+        ])
+        .output()
+        .expect("run warpspec");
+        let v = json(&out);
+        assert_eq!(out.status.code(), Some(75), "{backend}: {v}");
+        assert_eq!(trace_x(&v), ["0", "null"], "{backend}: {v}");
+        assert_eq!(
+            totals(&v["stopped_bfs"]),
+            (Some(2), Some(1), Some(0), Some(1)),
+            "{backend}: {v}"
+        );
+    }
+}

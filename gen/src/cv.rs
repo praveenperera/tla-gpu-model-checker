@@ -378,25 +378,48 @@ impl CV {
         (b.len() < usize::BITS as usize && xs.len() == 1 << b.len()).then_some(b)
     }
 
-    /// The union of two constant sets, kept described when either is infinite
+    /// The union of two constant sets, kept described when either is infinite, in TLC's
+    /// `SetCupValue` order (the first `Reducible` operand — `Set` or `Interval` — comes first,
+    /// then the other; otherwise `a` then `b`)
     pub fn cup(a: CV, b: CV) -> R<CV> {
         if let (Ok(x), Ok(y)) = (a.elems(), b.elems()) {
             return Ok(CV::set(x.into_iter().chain(y).collect()));
         }
+        let reducible = |v: &CV| {
+            matches!(v, CV::Set(_)) || matches!(v, CV::Sym(s) if matches!(**s, Sym::Interval(..)))
+        };
+        let ordered = if !reducible(&a) && reducible(&b) {
+            [b, a]
+        } else {
+            [a, b]
+        };
         let mut parts = Vec::new();
-        for s in [a, b] {
+        for s in ordered {
             match s {
                 CV::Sym(sym) => match *sym {
-                    Sym::Cup(xs) => parts.extend(xs),
-                    sym => parts.push(CV::Sym(Box::new(sym))),
+                    Sym::Cup(xs) => {
+                        for x in xs {
+                            if !parts.contains(&x) {
+                                parts.push(x);
+                            }
+                        }
+                    }
+                    sym => {
+                        let v = CV::Sym(Box::new(sym));
+                        if !parts.contains(&v) {
+                            parts.push(v);
+                        }
+                    }
                 },
                 CV::Set(ref xs) if xs.is_empty() => {}
-                CV::Set(_) => parts.push(s),
+                CV::Set(_) => {
+                    if !parts.contains(&s) {
+                        parts.push(s);
+                    }
+                }
                 _ => return Err(format!("union of a non-set {s}")),
             }
         }
-        parts.sort();
-        parts.dedup();
         if parts.len() == 1 {
             return Ok(parts.pop().unwrap());
         }

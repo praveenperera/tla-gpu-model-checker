@@ -2366,4 +2366,82 @@ fn tool_trace_includes_action_call_and_honors_max_set_size() {
             && t == "2 states generated, 1 distinct states found, 0 states left on queue."),
         "{f:#?}"
     );
+    // -maxSetSize 2: TLC's ValueVec starts at capacity 10 so 8-element comprehensions and
+    // 4-element unions pass across every backend, while 11-element comprehensions exit 75
+    for (spec_path, want_code, want_stats) in [
+        (
+            "interp/tests/specs/WideSetsMap8",
+            0,
+            Some("16 states generated, 8 distinct states found, 0 states left on queue."),
+        ),
+        (
+            "interp/tests/specs/WideSetsCup4",
+            0,
+            Some("2 states generated, 1 distinct states found, 0 states left on queue."),
+        ),
+        ("interp/tests/specs/WideSetsMap11", 75, None),
+    ] {
+        for backend in ["auto", "interp", "jit"] {
+            let out = Command::new(env!("CARGO_BIN_EXE_warpspec"))
+                .arg("tlc")
+                .args(["-tool", "-workers", "1", "-maxSetSize", "2", spec_path])
+                .env("WARPSPEC_CPU_BACKEND", backend)
+                .env("WARPSPEC_GEN", generator())
+                .env("WARPSPEC_CACHE_DIR", cache_dir())
+                .env("WARPSPEC_NO_GPU", "1")
+                .current_dir(repo())
+                .output()
+                .expect("run warpspec tlc");
+            let text = stdout(&out);
+            assert_eq!(
+                out.status.code(),
+                Some(want_code),
+                "{spec_path} ({backend}): {text}"
+            );
+            if let Some(stats) = want_stats {
+                let f = frames(&text);
+                assert!(
+                    f.iter().any(|(c, _, t)| *c == 2199 && t == stats),
+                    "{spec_path} ({backend}): {f:#?}"
+                );
+            }
+        }
+    }
+    // IncompleteNext and DivInView report TLC's exact exit code and closing totals in `warpspec tlc`
+    for (spec_path, want_code, want_stats) in [
+        (
+            "interp/tests/specs/IncompleteNext",
+            75,
+            "2 states generated, 1 distinct states found, 0 states left on queue.",
+        ),
+        (
+            "interp/tests/specs/DivInView",
+            255,
+            "2 states generated, 1 distinct states found, 0 states left on queue.",
+        ),
+    ] {
+        for backend in ["auto", "interp"] {
+            let out = Command::new(env!("CARGO_BIN_EXE_warpspec"))
+                .arg("tlc")
+                .args(["-tool", "-workers", "1", spec_path])
+                .env("WARPSPEC_CPU_BACKEND", backend)
+                .env("WARPSPEC_GEN", generator())
+                .env("WARPSPEC_CACHE_DIR", cache_dir())
+                .env("WARPSPEC_NO_GPU", "1")
+                .current_dir(repo())
+                .output()
+                .expect("run warpspec tlc");
+            let text = stdout(&out);
+            assert_eq!(
+                out.status.code(),
+                Some(want_code),
+                "{spec_path} ({backend}): {text}"
+            );
+            let f = frames(&text);
+            assert!(
+                f.iter().any(|(c, _, t)| *c == 2199 && t == want_stats),
+                "{spec_path} ({backend}): {f:#?}"
+            );
+        }
+    }
 }

@@ -505,7 +505,8 @@ impl<'p> Machine<'p> {
                     budget.tick()?;
                     vs.push(self.eval(x, env, cx)?);
                 }
-                Value::set_with(vs, budget, false)
+                // TLC's SetEnumerate allocates `new ValueVec(alen)` and never grows it
+                Value::set_unsized(vs, budget, false)
             }
             Expr::SetFilter(b, body) => {
                 let set = self.eval(&b.set, env, cx)?;
@@ -522,7 +523,7 @@ impl<'p> Machine<'p> {
                     }
                 }
                 // a subset of a sorted set stays sorted
-                Value::set_sorted_with(out, budget)
+                Ok(Value::set_sorted(out))
             }
             Expr::SetMap(body, binds) => {
                 let sets = self.bind_sets(binds, env, cx)?;
@@ -531,9 +532,11 @@ impl<'p> Machine<'p> {
                 self.each_binding(binds, &sets, env, &mut |env| {
                     budget.tick()?;
                     out.push(self.eval(body, env, cx)?);
+                    // TLC's SetOfAll pushes every image into `new ValueVec()` before dedup
+                    budget.check_set_size(out.len() as u64)?;
                     Ok(true)
                 })?;
-                Value::set_with(out, budget, false)
+                Value::set_unsized(out, budget, false)
             }
             Expr::FuncCons(binds, body) => {
                 let sets = self.bind_sets(binds, env, cx)?;
@@ -1104,7 +1107,7 @@ impl<'p> Machine<'p> {
 /// there may be one TLC never meets, so the interpreter cannot report it as TLC would
 fn lazily<T>(r: R<T>, what: &str) -> R<T> {
     r.map_err(|f| match f {
-        Fault::Eval(why) | Fault::Assert(why) => Fault::unsupported(format!(
+        Fault::Eval(why) | Fault::Module(why) | Fault::Assert(why) => Fault::unsupported(format!(
             "an error in {what}, which TLC evaluates only where it is used: {why}"
         )),
         u => u,
@@ -1183,6 +1186,9 @@ pub(crate) enum Members {
     /// `SUBSET` of a listed set, each subset made when it is reached, so a search that stops
     /// at a limit never lists them all
     Subset(Rc<[Value]>, usize),
+    /// A lazy union `a \cup b` whose sides are enumerated in order without deduplicating, as
+    /// TLC's `SetCupValue.Enumerator` does
+    Pair(Box<Members>, Box<Members>),
     Listed(Rc<[Value]>),
 }
 
@@ -1199,22 +1205,28 @@ impl Members {
                     return Ok(Self::Interval(*a, len));
                 }
                 Lazy::Subset(s) => {
-                    let base = s.members_with(budget)?;
+                    let base = s.members_for_enum(budget)?;
                     // a larger one is refused as listing it would be
                     if base.len() < 63 && 1u64 << base.len() <= value::LIST_LIMIT {
                         let len = 1usize << base.len();
                         return Ok(Self::Subset(base, len));
                     }
                 }
+                Lazy::Cup(a, b) => {
+                    let ma = Self::of_with(a, budget)?;
+                    let mb = Self::of_with(b, budget)?;
+                    return Ok(Self::Pair(Box::new(ma), Box::new(mb)));
+                }
                 _ => {}
             }
         }
-        Ok(Self::Listed(set.members_with(budget)?))
+        Ok(Self::Listed(set.members_for_enum(budget)?))
     }
 
     pub(crate) fn len(&self) -> usize {
         match self {
             Self::Interval(_, n) | Self::Subset(_, n) => *n,
+            Self::Pair(a, b) => a.len().saturating_add(b.len()),
             Self::Listed(xs) => xs.len(),
         }
     }
@@ -1223,6 +1235,10 @@ impl Members {
         match self {
             Self::Interval(a, _) => Value::Int(a + i as i64),
             Self::Subset(base, _) => value::subset_at(base, i as u64),
+            Self::Pair(a, b) => {
+                let n = a.len();
+                if i < n { a.get(i) } else { b.get(i - n) }
+            }
             Self::Listed(xs) => xs[i].clone(),
         }
     }

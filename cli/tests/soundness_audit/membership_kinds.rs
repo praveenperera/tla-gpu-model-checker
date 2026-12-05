@@ -27,4 +27,20 @@ fn a_value_of_another_kind_is_tlcs_error_on_every_run() {
         compact: Tlc::Passed((2, 4, 1)),
     };
     assert_every_run("EmptyIntervalKind", &[], &compiled_answers);
+    // TLC puts the Reducible operand first in `Nat \cup {"hello"}`, so `0 \in` and `\cap {0}`
+    // fail with TLC's comparison error (exit 75), while `"hello" \in` and `0 \in (Nat \cup STRING)`
+    // pass on every backend and under forced promotion
+    let tier0_only_eval = Expect {
+        tier0: Tlc::Evaluation,
+        compiled: Tlc::Refused,
+        compact: Tlc::Refused,
+    };
+    assert_every_run("UnionBlocks", &[], &tier0_only_eval);
+    assert_promoted("UnionBlocks", &Tlc::Evaluation);
+    assert_every_run("UnionBlocksIn", &[], &Expect::everywhere(Tlc::Evaluation));
+    assert_promoted("UnionBlocksIn", &Tlc::Evaluation);
+    for module in ["UnionBlocksHi", "UnionBlocksNatStr"] {
+        assert_every_run(module, &[], &Expect::everywhere(Tlc::Passed((1, 2, 1))));
+        assert_promoted(module, &Tlc::Passed((1, 2, 1)));
+    }
 }

@@ -1873,7 +1873,7 @@ fn failure(
                 ),
                 EvalError::ActionProperty {
                     property,
-                    raised: Raised::Error,
+                    raised: Raised::Error | Raised::Module,
                 } => error(
                     2113,
                     format!("Evaluating action property {property} failed."),

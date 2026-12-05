@@ -95,6 +95,9 @@ pub enum Verdict {
 pub enum NextCause {
     /// An error evaluating Next (TLC's exit 75), traced up to the state it was expanding
     Eval,
+    /// A standard-module `EvalException` evaluating Next or VIEW on a successor (TLC's exit
+    /// 255), traced up to the state it was expanding
+    Module,
     /// A false Assert evaluating Next (exit 14), traced up to the state it was expanding
     Assert,
     /// A successor Next left with a variable unassigned (exit 75), traced up to that
@@ -112,6 +115,11 @@ impl NextCause {
     /// Whether a false Assert raised it, which TLC exits 14 for rather than 75
     pub fn assert(self) -> bool {
         matches!(self, Self::Assert | Self::ConstraintAssert)
+    }
+
+    /// Whether a standard-module `EvalException` raised it, which TLC exits 255 for
+    pub fn module(self) -> bool {
+        matches!(self, Self::Module)
     }
 }
 
@@ -285,7 +293,7 @@ fn stop(f: Fault) -> Stop {
     match f {
         Fault::MaybeEval(w) => Stop::MaybeEval(w),
         Fault::Unsupported(w) => Stop::Unsupported(w),
-        Fault::Eval(w) | Fault::Assert(w) => {
+        Fault::Eval(w) | Fault::Module(w) | Fault::Assert(w) => {
             Stop::MaybeEval(format!("an evaluation error outside a state: {w}"))
         }
     }
@@ -304,7 +312,7 @@ fn constant_checks(m: &Machine<'_>, prog: &Program, kind: CheckKind) -> Result<(
                 )));
             }
             // a value that is no Boolean is TLC's evaluation error on the first state
-            Ok(_) | Err(Fault::Eval(_) | Fault::Assert(_)) => continue,
+            Ok(_) | Err(Fault::Eval(_) | Fault::Module(_) | Fault::Assert(_)) => continue,
             Err(u) => return Err(stop(u)),
         }
     }
@@ -333,7 +341,7 @@ fn run_with(m: &Machine<'_>, prog: &Program, limits: Limits) -> Result<Found, St
             SpecConstant::Def(n, op) => match m.call_global(*op, &[], &None, &Ctx::CONSTANT) {
                 Ok(Value::Bool(true)) => continue,
                 Ok(Value::Bool(false)) => n,
-                Ok(_) | Err(Fault::Eval(_) | Fault::Assert(_)) => {
+                Ok(_) | Err(Fault::Eval(_) | Fault::Module(_) | Fault::Assert(_)) => {
                     return Err(Stop::Unsupported(format!(
                         "the SPECIFICATION's conjunct {n}, a constant TLC does not read as \
                          TRUE or FALSE"
@@ -361,7 +369,9 @@ fn run_with(m: &Machine<'_>, prog: &Program, limits: Limits) -> Result<Found, St
                 v.write_tla(&mut s);
                 format!("ASSUME at {at}: its value {s} is not a Boolean")
             }
-            Err(Fault::Eval(why) | Fault::Assert(why)) => format!("ASSUME at {at}: {why}"),
+            Err(Fault::Eval(why) | Fault::Module(why) | Fault::Assert(why)) => {
+                format!("ASSUME at {at}: {why}")
+            }
             Err(u) => return Err(stop(u)),
         };
         return Ok((Verdict::Assumption { message }, Stats::default(), None));
@@ -625,7 +635,9 @@ impl<'m, 'p> Search<'m, 'p> {
                         ),
                     )));
                 }
-                Err(Fault::Eval(why) | Fault::Assert(why)) => return Ok(Some((code | EVAL, why))),
+                Err(Fault::Eval(why) | Fault::Module(why) | Fault::Assert(why)) => {
+                    return Ok(Some((code | EVAL, why)));
+                }
                 Err(u) => return Err(u),
             }
         }
@@ -652,7 +664,7 @@ impl<'m, 'p> Search<'m, 'p> {
             match self.m.eval(e, &None, &cx) {
                 Ok(Value::Bool(true)) => {}
                 Ok(Value::Bool(false)) => return Ok(Some(k)),
-                Ok(_) | Err(Fault::Eval(_) | Fault::Assert(_)) => {
+                Ok(_) | Err(Fault::Eval(_) | Fault::Module(_) | Fault::Assert(_)) => {
                     return Err(Fault::unsupported(format!(
                         "an error evaluating the PROPERTY {name}, which TLC words its own way"
                     )));
@@ -779,7 +791,7 @@ impl<'m, 'p> Search<'m, 'p> {
         self.stats.queue = level.len() as u64;
         match res {
             Ok(()) => {}
-            Err(Fault::Eval(message) | Fault::Assert(message)) => {
+            Err(Fault::Eval(message) | Fault::Module(message) | Fault::Assert(message)) => {
                 return Ok((Verdict::InitError { message }, None));
             }
             Err(u) => return Err(u),
@@ -822,6 +834,12 @@ impl<'m, 'p> Search<'m, 'p> {
                     let mut sink = Sink::new(&mut emit);
                     enumerate_named(m, &prog.next, &None, &s, &mut buf, &start, &mut sink)
                 };
+                // TLC's Worker.addElement increments statesGenerated before checking whether
+                // every variable is assigned, so an incomplete successor counts once in
+                // generated without entering the distinct set or the queue
+                if matches!(&res, Err(f) if f.partial.is_some()) {
+                    count += 1;
+                }
                 self.stats.generated += count;
                 // TLC's queue holds the rest of this level and the successors kept so far,
                 // never a successor that failed, which it queues only once it passes
@@ -839,6 +857,7 @@ impl<'m, 'p> Search<'m, 'p> {
                         (Fault::MaybeEval(w), _) => return Err(Fault::MaybeEval(w)),
                         (Fault::Eval(why), Some(_)) => (why, NextCause::Incomplete),
                         (Fault::Eval(why), None) => (why, NextCause::Eval),
+                        (Fault::Module(why), _) => (why, NextCause::Module),
                         (Fault::Assert(why), _) => (why, NextCause::Assert),
                     };
                     let successor = f.partial.map(|p| (Rc::from(p.vars), p.label));
@@ -934,7 +953,7 @@ impl<'m, 'p> Search<'m, 'p> {
             Ok(InModel::Pruned) => false,
             Ok(InModel::NotBoolean(why)) => return broken(why, NextCause::ConstraintNotBoolean),
             Err(Fault::Assert(why)) => return broken(why, NextCause::ConstraintAssert),
-            Err(Fault::Eval(why)) => {
+            Err(Fault::Eval(why) | Fault::Module(why)) => {
                 return Err(Fault::unsupported(format!(
                     "an error evaluating a CONSTRAINT or ACTION_CONSTRAINT on a successor, \
                      whose exit code TLC takes from the kind of error: {why}"
