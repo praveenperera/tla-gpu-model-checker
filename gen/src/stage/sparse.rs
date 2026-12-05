@@ -613,6 +613,12 @@ impl Gen<'_> {
                 }
                 acc
             }
+            // a set held lazily may be any set, so whether it fits is not "no"
+            (_, X(_)) => {
+                return Err(format!(
+                    "a lazily held set {v:?} tested against a sparse set of {t:?}"
+                ));
+            }
             _ => C(CV::Bool(false)),
         })
     }
@@ -720,6 +726,7 @@ impl Gen<'_> {
         let V::Sparse(t, n, _) = s else {
             unreachable!()
         };
+        let x = &self.sp_member(cx, x.clone())?;
         // TLC compares `x` with the members and stops on a Boolean, integer or string
         // compared with a value of another of those kinds, so `TRUE \in s` for a nonempty
         // set of integers is its error rather than FALSE, as is a record whose field clashes
@@ -1038,10 +1045,33 @@ impl Gen<'_> {
         })
     }
 
+    /// A member `x` a sparse set packs: a lazy set form, such as `S \ T` of a product, is
+    /// listed, as TLC lists it when it normalizes the set holding it
+    fn sp_member(&self, cx: &mut Cx, x: V) -> R<V> {
+        match x {
+            V::X(_) => self.materialize(cx, &x),
+            x => Ok(x),
+        }
+    }
+
+    /// `v` as an operand whose members a sparse set packs: a literal's members each as
+    /// `sp_member` gives them
+    fn sp_operand(&self, cx: &mut Cx, v: V) -> R<V> {
+        let V::Elems(xs) = v else {
+            return Ok(v);
+        };
+        let xs = xs
+            .into_iter()
+            .map(|x| self.sp_member(cx, x))
+            .collect::<R<_>>()?;
+        Ok(V::Elems(xs))
+    }
+
     /// `a op b` for \cup, \cap and \ where an operand is a sparse set
     pub(super) fn sp_set_op(&self, cx: &mut Cx, op: &str, a: V, b: V) -> R<V> {
         match op {
             "\\cup" => {
+                let (a, b) = (self.sp_operand(cx, a)?, self.sp_operand(cx, b)?);
                 let t = self.sp_join(&[&a, &b])?;
                 let mut items = self.sp_items(cx, &a, &t)?;
                 items.extend(self.sp_items(cx, &b, &t)?);
@@ -1354,6 +1384,8 @@ impl Gen<'_> {
 
     /// `IF c THEN a ELSE b` where an arm is a sparse set
     pub(super) fn sp_select(&self, cx: &mut Cx, cs: &str, a: &V, b: &V) -> R<V> {
+        let a = &Self::under(cx, cs, true, |cx| self.sp_operand(cx, a.clone()))?;
+        let b = &Self::under(cx, cs, false, |cx| self.sp_operand(cx, b.clone()))?;
         let t = self.sp_join(&[a, b])?;
         let cap = self.sp_room(a)?.max(self.sp_room(b)?).min(MAX_ITEMS);
         let x = Self::under(cx, cs, true, |cx| {
@@ -1395,6 +1427,16 @@ impl Gen<'_> {
     /// The set of runtime values `picked` gives, each with the condition that it is in the
     /// set, as a sparse set over their joined type
     pub(super) fn sp_from_values(&self, cx: &mut Cx, picked: Vec<(V, V)>) -> R<V> {
+        let picked = picked
+            .into_iter()
+            .map(|(v, g)| {
+                let v = match &g {
+                    V::B(c) => Self::under(cx, c, true, |cx| self.sp_member(cx, v))?,
+                    _ => self.sp_member(cx, v)?,
+                };
+                Ok((v, g))
+            })
+            .collect::<R<Vec<_>>>()?;
         let elems = V::Elems(picked.iter().map(|(v, _)| v.clone()).collect());
         let t = self.sp_join(&[&elems])?;
         let mut items = Vec::new();

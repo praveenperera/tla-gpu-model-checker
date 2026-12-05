@@ -144,3 +144,33 @@ Inv == IF v = 0 THEN TRUE ELSE {1} \in f",
         });
     }
 }
+
+/// A lazy difference of a product stored into a set of sets too wide for a bitset, and
+/// tested against it first: the sparse set that packs it lists the difference, as TLC lists
+/// it normalizing the set. A sparse set once read a set it held lazily as no member, so the
+/// guard `S \notin groups` passed where TLC finds `S` and stutters, generating states TLC
+/// does not. TLC 2.19: 22 distinct, 37 generated, depth 3, and with SYMMETRY 7, 17, 3
+#[test]
+fn a_lazy_difference_is_listed_into_a_sparse_set() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let tla = "---- MODULE LazyDiffSparse ----\nEXTENDS Naturals, FiniteSets, TLC\nCONSTANT P\nVARIABLE groups\nCells == P \\X (1..5)\nInit == groups = {}\nNext == /\\ Cardinality(groups) < 2\n        /\\ \\E p \\in P, k \\in 1..2 :\n              LET S == Cells \\ {<<p, k>>, <<p, (k % 5) + 1>>}\n              IN /\\ S \\notin groups\n                 /\\ groups' = groups \\cup {S}\nTypeOK == groups \\subseteq SUBSET Cells\nPerms == Permutations(P)\n====\n";
+    let cfg =
+        "CONSTANT P = {p1, p2, p3}\nINIT Init\nNEXT Next\nINVARIANT TypeOK\nCHECK_DEADLOCK FALSE\n";
+    for (name, cfg, want) in [
+        ("LazyDiffSparse", cfg.to_string(), (22, 37, 3)),
+        (
+            "LazyDiffSparseSym",
+            format!("{cfg}SYMMETRY Perms\n"),
+            (7, 17, 3),
+        ),
+    ] {
+        let tla = tla.replace("MODULE LazyDiffSparse", &format!("MODULE {name}"));
+        check_all_modes(dir.path(), name, &tla, &cfg, |at, code, v| {
+            holds(at, code, v, want);
+            assert!(
+                !v["notes"].to_string().contains("held as handles"),
+                "{at}: {v}"
+            );
+        });
+    }
+}
