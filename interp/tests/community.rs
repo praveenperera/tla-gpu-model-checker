@@ -108,6 +108,34 @@ fn a_record_tlc_prints_as_written_is_refused() {
 }
 
 #[test]
+fn a_record_written_in_tlcs_order_prints_as_tlc_prints_it() {
+    let r = run("CommunityRecordInOrder", EffectPolicy::Decline).expect("tier 0 checks it");
+    assert_eq!(r.verdict, Verdict::Passed);
+    let ab = r#""[a |-> 2, b |-> 1]""#;
+    let json = r#""{\"a\":2,\"b\":1}""#;
+    let set = r#""{[a |-> 2, b |-> 1]}""#;
+    assert_eq!(
+        printed(&r),
+        [
+            r#"<<"a", "b">>"#,
+            ab,
+            ab,
+            json,
+            json,
+            set,
+            r#""<<[a |-> 2, b |-> 1]>>""#,
+            r#""[a |-> 2, b |-> 3]""#,
+            ab,
+            set,
+            ab,
+            r#""[a |-> 1, b |-> 1]""#,
+            // the invariant's, on the one state
+            ab,
+        ]
+    );
+}
+
+#[test]
 fn each_family_raises_the_error_tlc_raises() {
     // TLC stops on each with an evaluation error in the ASSUME (exit 10)
     let cases = [
