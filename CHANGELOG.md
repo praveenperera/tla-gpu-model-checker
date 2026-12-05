@@ -48,6 +48,7 @@
 - A spec's own `Range`, `FoldSet`, `Len` and similar definitions are evaluated instead of warpspec's, and a modified local copy of a standard module is refused.
 - An `INVARIANT` or `PROPERTY` that SANY finds constant only because an operator ignores its argument is checked on states, as TLC does.
 - Comparing sets of functions or records, and the keys of `@@`, raises TLC's error where TLC does.
+- `\in` and EXCEPT stop with TLC's error where TLC cannot compare the values, such as `1 \in {"a"}` or a record tested against a product, instead of reading FALSE. A function chosen by `IF` or `CASE`, or built with several bounds, is applied at the key alone, so an error at a key the spec never reads no longer stops the run.
 - Prints and file writes in constant definitions and `ASSUME`s happen exactly once under the default backend, and an `ASSUME` that calls a Java operator warpspec cannot compute stops as unsupported (exit 1) instead of failing as false.
 - Spec text that spells a generated helper's name no longer breaks the build, and deeply nested expressions no longer overflow the JIT's stack.
 

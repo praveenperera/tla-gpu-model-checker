@@ -1,0 +1,145 @@
+//! A function constructor applied at one key: TLC evaluates its body at that key alone, also
+//! where an IF or CASE arm chooses the constructor or it has several bounds, so an error at
+//! a key it never reaches (here a division by zero at `i = 1`) is no error. The generator
+//! once built the whole function in those two forms and stopped (exit 75) where TLC passes
+
+use std::path::Path;
+
+use serde_json::{Value, json};
+
+use crate::harness::{counts, json, run};
+use crate::support::{BACKENDS, arg, write_spec};
+
+/// The exit code and report of checking `Inv` over `VARIABLE v` with `init` and `next`, on
+/// `backend`
+fn check(
+    dir: &Path,
+    name: &str,
+    init: &str,
+    next: &str,
+    defs: &str,
+    backend: &str,
+) -> (Option<i32>, Value) {
+    let tla = format!(
+        "---- MODULE {name} ----\nEXTENDS Naturals, TLC\nVARIABLE v\nInit == {init}\nNext == {next}\n{defs}\n====\n"
+    );
+    let (spec, conf) = write_spec(dir, name, &tla, "INIT Init\nNEXT Next\nINVARIANT Inv\n");
+    let out = run(&[
+        "check",
+        arg(&spec),
+        arg(&conf),
+        "--cpu",
+        "--cpu-backend",
+        backend,
+        "--json",
+    ]);
+    (out.status.code(), json(&out))
+}
+
+/// TLC 2.19: no error, with the counts given (distinct, generated, depth)
+#[test]
+fn a_constructor_chosen_or_with_several_bounds_is_applied_at_the_key() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let cases = [
+        // the two cases of issue #57
+        (
+            "ByIf",
+            r"v \in BOOLEAN",
+            r"Inv == (IF v THEN [i \in {0, 1} |-> 1 \div (1 - i)] ELSE [i \in {0, 1} |-> 1])[0] = 1",
+            (2, 4, 1),
+        ),
+        (
+            "TwoBounds",
+            r"v \in 0..1",
+            r"Inv == [i \in {0, 1}, j \in {0} |-> v \div (1 - i)][0, 0] = v",
+            (2, 4, 1),
+        ),
+        // a CASE named by a definition, a tuple bound, and a key known only at run time
+        (
+            "ByCase",
+            r"v \in 0..2",
+            "F == CASE v = 0 -> [i \\in {0, 1} |-> 1 \\div (1 - i)]\n          [] v = 1 -> [i \\in {0, 1} |-> 2]\n          [] OTHER -> [i \\in {0, 1} |-> 3]\nInv == F[0] >= 1",
+            (3, 6, 1),
+        ),
+        (
+            "TupleBound",
+            r"v \in 0..1",
+            r"Inv == [<<i, j>> \in {0, 1} \X {0} |-> v \div (1 - i)][<<0, 0>>] = v",
+            (2, 4, 1),
+        ),
+        (
+            "RuntimeKey",
+            r"v \in 0..1",
+            r"Inv == [i \in {0, 1}, j \in {0, 1} |-> 1 \div (1 - i + j)][v, v] = 1",
+            (2, 4, 1),
+        ),
+    ];
+    for b in BACKENDS {
+        for (name, init, defs, want) in cases {
+            let (code, v) = check(dir.path(), name, init, "UNCHANGED v", defs, b);
+            assert_eq!(code, Some(0), "{name} {b}: {v}");
+            assert_eq!(v["result"], "ok", "{name} {b}: {v}");
+            assert_eq!(counts(&v), want, "{name} {b}: {v}");
+        }
+    }
+}
+
+/// TLC stops (exit 75) where the key it applies reaches the error, or lies outside the
+/// domain: at the arm the IF takes where v is TRUE, and at the second bound's key 1
+#[test]
+fn an_error_at_the_applied_key_is_still_raised() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let cases = [
+        (
+            "TakenArm",
+            r"v \in BOOLEAN",
+            r"Inv == (IF v THEN [i \in {0, 1} |-> 1 \div i] ELSE [i \in {0, 1} |-> 1])[0] = 1",
+            "TRUE",
+        ),
+        (
+            "OutsideBound",
+            r"v \in 0..1",
+            r"Inv == [i \in {0, 1}, j \in {0} |-> v][v, 1] = v",
+            "0",
+        ),
+    ];
+    for b in BACKENDS {
+        for (name, init, defs, state) in cases {
+            let (code, v) = check(dir.path(), name, init, "UNCHANGED v", defs, b);
+            assert_eq!(code, Some(75), "{name} {b}: {v}");
+            assert_eq!(v["error"]["invariant"], "Inv", "{name} {b}: {v}");
+            assert_eq!(v["trace"][0]["tla"]["v"], json!(state), "{name} {b}: {v}");
+        }
+    }
+}
+
+/// TLC evaluates the key once, and the body at the key alone, so the registers a key or a
+/// body sets are set once, for that key: TLC 2.19 passes both (exit 0)
+#[test]
+fn a_key_and_a_body_run_their_effects_once() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let cases = [
+        (
+            "KeyOnce",
+            "v = 0",
+            r"(v = 0 /\ v' = [i \in 0..100, j \in {0} |-> i][IF TLCSet(1, TLCGet(1) + 1) THEN TLCGet(1) ELSE 0, 0]) \/ UNCHANGED v",
+            "ASSUME TLCSet(1, 0)\nInv == v < 2",
+            (2, 4, 2),
+        ),
+        (
+            "BodyOnce",
+            r"v \in 0..100",
+            "UNCHANGED v",
+            r"Inv == [i \in 0..100 |-> IF TLCSet(1, i) THEN i ELSE 0][v] = v /\ TLCGet(1) = v",
+            (101, 202, 1),
+        ),
+    ];
+    for b in BACKENDS {
+        for (name, init, next, defs, want) in cases {
+            let (code, v) = check(dir.path(), name, init, next, defs, b);
+            assert_eq!(code, Some(0), "{name} {b}: {v}");
+            assert_eq!(v["result"], "ok", "{name} {b}: {v}");
+            assert_eq!(counts(&v), want, "{name} {b}: {v}");
+        }
+    }
+}

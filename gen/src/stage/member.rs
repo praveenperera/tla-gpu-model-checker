@@ -1,0 +1,791 @@
+//! TLA+'s `x \in S` as TLC evaluates it. TLC stops on comparing `x` with a member of `S` of
+//! a kind it cannot compare, such as an integer with a string, also inside tuples, records
+//! and sets, and on testing a value against a described set it has no shape for, such as a
+//! record against a product. `Gen::mem` raises these errors wherever TLC does; `Gen::holds`
+//! is the same test without them, for the generator's own case splits, such as which member
+//! of a universe a value is, which TLC never makes
+//!
+//! TLC searches a listed set's members in an order the generator does not always know: the
+//! order a literal lists them in, or the order it sorts them in. Where every member TLC may
+//! compare `x` with stops it, TLC stops whatever the order; where none does, it never stops.
+//! Anything between depends on that order, and the run stops as one it cannot reproduce
+
+use super::{
+    Clash, Cx, Gen, IntDomain, Kind, TlcOrder, Top, V, Why, bv, clash, clash_error, cv_tlc_eq,
+    holds_map, overflow, top, top_cv,
+};
+use crate::cv::{CV, EVAL_ERROR, R, Sym, eval_error, model_type};
+
+/// Whether `x` is an untyped model value, which TLC finds outside any set of another kind
+/// rather than stopping
+fn untyped(x: &CV) -> bool {
+    matches!(x, CV::Model(m) if model_type(m).is_none())
+}
+
+/// The components of `x` as TLC converts it to a tuple: a tuple, or a function on 1..n.
+/// None for anything else, which TLC cannot test against a product or `Seq(S)`
+fn tuple_items(x: &CV) -> Option<Vec<CV>> {
+    match x {
+        CV::Tup(xs) => Some(xs.clone()),
+        CV::Fun(kv)
+            if kv
+                .iter()
+                .enumerate()
+                .all(|(i, (k, _))| *k == CV::Int(i as i64 + 1)) =>
+        {
+            Some(kv.iter().map(|(_, v)| v.clone()).collect())
+        }
+        _ => None,
+    }
+}
+
+/// The fields of `x` as TLC converts it to a record: a record, or a function on strings,
+/// the empty function being the empty record. None for anything else
+fn record_fields(x: &CV) -> Option<Vec<(String, CV)>> {
+    let mut fs = match x {
+        CV::Rec(fs) => fs.clone(),
+        CV::Tup(xs) if xs.is_empty() => Vec::new(),
+        CV::Fun(kv) => kv
+            .iter()
+            .map(|(k, v)| match k {
+                CV::Str(s) => Some((s.clone(), v.clone())),
+                _ => None,
+            })
+            .collect::<Option<Vec<_>>>()?,
+        _ => return None,
+    };
+    fs.sort_by(|a, b| a.0.cmp(&b.0));
+    Some(fs)
+}
+
+/// The kinds a constant holds all the way down, where TLC compares any two values of one
+/// shape without stopping: scalars, and sets, tuples and records of such shapes. Model
+/// values, functions and described sets have none, as do sets mixing shapes
+#[derive(Clone, PartialEq, Eq)]
+enum Shape {
+    Int,
+    Bool,
+    Str,
+    /// a set and the shape its members share, none for the empty set
+    Set(Option<Box<Shape>>),
+    Tup(Vec<Shape>),
+    Rec(Vec<(String, Shape)>),
+}
+
+impl Shape {
+    fn of(c: &CV) -> Option<Shape> {
+        Some(match c {
+            CV::Int(_) => Shape::Int,
+            CV::Bool(_) => Shape::Bool,
+            CV::Str(_) => Shape::Str,
+            CV::Set(xs) => Shape::Set(Shape::common(xs)?.map(Box::new)),
+            CV::Tup(xs) => Shape::Tup(xs.iter().map(Shape::of).collect::<Option<_>>()?),
+            CV::Rec(fs) => Shape::Rec(
+                fs.iter()
+                    .map(|(f, v)| Some((f.clone(), Shape::of(v)?)))
+                    .collect::<Option<_>>()?,
+            ),
+            CV::Model(_) | CV::Fun(_) | CV::Sym(_) => return None,
+        })
+    }
+
+    /// The shape every one of `xs` has, `Some(None)` for no members
+    fn common(xs: &[CV]) -> Option<Option<Shape>> {
+        let mut acc: Option<Shape> = None;
+        for x in xs {
+            let s = Shape::of(x)?;
+            acc = Some(match acc {
+                None => s,
+                Some(a) => a.join(s)?,
+            });
+        }
+        Some(acc)
+    }
+
+    /// The one shape two values have, where an empty set takes any set's member shape
+    fn join(self, o: Shape) -> Option<Shape> {
+        match (self, o) {
+            (Shape::Set(None), s @ Shape::Set(_)) | (s @ Shape::Set(_), Shape::Set(None)) => {
+                Some(s)
+            }
+            (Shape::Set(Some(a)), Shape::Set(Some(b))) => {
+                Some(Shape::Set(Some(Box::new(a.join(*b)?))))
+            }
+            (Shape::Tup(a), Shape::Tup(b)) if a.len() == b.len() => Some(Shape::Tup(
+                a.into_iter()
+                    .zip(b)
+                    .map(|(p, q)| p.join(q))
+                    .collect::<Option<_>>()?,
+            )),
+            (Shape::Rec(a), Shape::Rec(b))
+                if a.len() == b.len() && a.iter().zip(&b).all(|(p, q)| p.0 == q.0) =>
+            {
+                Some(Shape::Rec(
+                    a.into_iter()
+                        .zip(b)
+                        .map(|((f, p), (_, q))| Some((f, p.join(q)?)))
+                        .collect::<Option<_>>()?,
+                ))
+            }
+            (a, b) => (a == b).then_some(a),
+        }
+    }
+}
+
+/// A set prepared for testing many values against it, as `\subseteq` and SUBSET do: the
+/// shape a listed set's members share, found once, so a value of that shape is searched
+/// for in the sorted members, as no comparison with any of them stops TLC
+pub(crate) struct Members<'c> {
+    s: &'c CV,
+    shape: std::cell::OnceCell<Option<Option<Shape>>>,
+}
+
+impl<'c> Members<'c> {
+    pub(crate) fn new(s: &'c CV) -> Self {
+        Members {
+            s,
+            shape: std::cell::OnceCell::new(),
+        }
+    }
+
+    /// TLC's `x \in s`, as `cv_tlc_mem` gives it
+    pub(crate) fn test(&self, x: &CV, ord: &TlcOrder) -> R<Option<bool>> {
+        match self.s {
+            CV::Set(xs) if !(untyped(x) && self.s.powerset_base().is_some()) => {
+                let shape = || {
+                    self.shape
+                        .get_or_init(|| Shape::common(xs))
+                        .as_ref()
+                        .map(|s| s.as_ref())
+                };
+                listed_mem(x, xs, shape, ord)
+            }
+            s => cv_tlc_mem(x, s, ord),
+        }
+    }
+}
+
+/// TLC's `x \in s` of two constants: `Some` of its value, None where whether TLC stops
+/// depends on the order it searches a listed set in, and an evaluation error where TLC
+/// stops whatever the order
+pub(crate) fn cv_tlc_mem(x: &CV, s: &CV, ord: &TlcOrder) -> R<Option<bool>> {
+    match s {
+        // a small SUBSET is listed, and TLC stops testing a model value against a SUBSET
+        // where it finds it outside a literal of the same sets
+        CV::Set(_) if untyped(x) && s.powerset_base().is_some() => Ok(None),
+        CV::Set(xs) => listed_mem(x, xs, || None, ord),
+        CV::Sym(sym) => sym_mem(x, s, sym, ord),
+        _ => x.member(s).map(Some),
+    }
+}
+
+/// Each `(v, s)` in order, stopping at the first `v` outside its `s`, as TLC tests the
+/// components of a tuple, a record or a function against a described set
+fn all_in<'c>(
+    pairs: impl IntoIterator<Item = (&'c CV, &'c CV)>,
+    ord: &TlcOrder,
+) -> R<Option<bool>> {
+    for (v, s) in pairs {
+        match cv_tlc_mem(v, s, ord)? {
+            Some(true) => {}
+            other => return Ok(other),
+        }
+    }
+    Ok(Some(true))
+}
+
+/// Each of `items` in order against the one set `s`, stopping at the first outside
+fn all_in_set<'c>(
+    items: impl IntoIterator<Item = &'c CV>,
+    s: &CV,
+    ord: &TlcOrder,
+) -> R<Option<bool>> {
+    let m = Members::new(s);
+    for v in items {
+        match m.test(v, ord)? {
+            Some(true) => {}
+            other => return Ok(other),
+        }
+    }
+    Ok(Some(true))
+}
+
+/// `x` against a listed set's members `xs`, which TLC compares with `x` until one equals it
+fn listed_mem<'s>(
+    x: &CV,
+    xs: &[CV],
+    shape: impl FnOnce() -> Option<Option<&'s Shape>>,
+    ord: &TlcOrder,
+) -> R<Option<bool>> {
+    let (Some(lo), Some(hi)) = (xs.first(), xs.last()) else {
+        return Ok(Some(false));
+    };
+    // a set sorts by kind first, so one whose ends are scalars of one kind holds only those
+    let (k, kx) = (top_cv(lo), top_cv(x));
+    if k == top_cv(hi) && matches!(k, Top::Int | Top::Bool | Top::Str) {
+        match clash(kx, k) {
+            None => return Ok(Some(xs.binary_search(x).is_ok())),
+            Some(Clash::Unequal) => return Ok(Some(false)),
+            Some(Clash::Error) => {
+                return Err(clash_error(&V::C(lo.clone()), &V::C(x.clone())));
+            }
+        }
+    }
+    // the sorted search records a pair of sets whose order TLC decides apart from this one,
+    // which the comparisons below do not see
+    let found = xs.binary_search(x).is_ok();
+    // members of one shape with x compare without stopping, so the search is TLC's answer
+    if let Some(common) = shape()
+        && let Some(sx) = Shape::of(x)
+        && common.is_none_or(|c| c.clone().join(sx).is_some())
+    {
+        return Ok(Some(found));
+    }
+    let (mut all, mut any, mut found, mut first) = (true, false, false, None);
+    for e in xs {
+        // TLC asks the member (`e.equals(x)`) searching a literal, and x (`x.compareTo(e)`)
+        // searching a sorted set
+        let (lin, bin) = (cv_tlc_eq(e, x, ord), cv_tlc_eq(x, e, ord));
+        for r in [&lin, &bin] {
+            if let Err(m) = r
+                && !m.starts_with(EVAL_ERROR)
+            {
+                return Err(m.clone());
+            }
+        }
+        all &= lin.is_err() && bin.is_err();
+        any |= lin.is_err() || bin.is_err();
+        found |= lin == Ok(true) || bin == Ok(true);
+        if first.is_none()
+            && let Err(m) = lin
+        {
+            first = Some(m);
+        }
+    }
+    match first {
+        Some(m) if all => Err(m),
+        _ if any => Ok(None),
+        _ => Ok(Some(found)),
+    }
+}
+
+/// `x` against a described set, as TLC's set of that kind tests it
+fn sym_mem(x: &CV, s: &CV, sym: &Sym, ord: &TlcOrder) -> R<Option<bool>> {
+    let shapeless = |what: &str| -> R<Option<bool>> {
+        if untyped(x) {
+            Ok(Some(false))
+        } else {
+            Err(eval_error(format!(
+                "Attempted to check if the {what} {x} is an element of {s}"
+            )))
+        }
+    };
+    match sym {
+        Sym::Seq(e) => match tuple_items(x) {
+            Some(items) => all_in_set(&items, e, ord),
+            None => shapeless("non-sequence"),
+        },
+        Sym::Product(ss) => match tuple_items(x) {
+            Some(items) if items.len() == ss.len() => all_in(items.iter().zip(ss), ord),
+            Some(_) => Ok(Some(false)),
+            None => shapeless("non-tuple"),
+        },
+        Sym::RecSet(fs) => {
+            let Some(rf) = record_fields(x) else {
+                return shapeless("non-record");
+            };
+            let mut sorted = fs.clone();
+            sorted.sort_by(|a, b| a.0.cmp(&b.0));
+            if rf.len() != sorted.len() || rf.iter().zip(&sorted).any(|((a, _), (b, _))| a != b) {
+                return Ok(Some(false));
+            }
+            all_in(
+                rf.iter().map(|(_, v)| v).zip(sorted.iter().map(|(_, s)| s)),
+                ord,
+            )
+        }
+        Sym::FuncSet(d, c) => {
+            let Some(g) = x.graph() else {
+                return x.outside_fn_set().map(Some);
+            };
+            // TLC compares the domains first, which stops as any comparison of sets may
+            let dom = CV::set(g.iter().map(|(k, _)| k.clone()).collect());
+            if !cv_tlc_eq(d, &dom, ord)? {
+                return Ok(Some(false));
+            }
+            all_in_set(g.iter().map(|(_, v)| v), c, ord)
+        }
+        // TLC stops on anything but a set, a model value included
+        Sym::Subset(b) => match x {
+            CV::Set(xs) => all_in_set(xs, b, ord),
+            CV::Sym(_) => all_in_set(&x.elems()?, b, ord),
+            _ => Err(eval_error(format!(
+                "Attempted to check if the non-enumerable value {x} is an element of {s}"
+            ))),
+        },
+        Sym::Cup(ss) => {
+            for s in ss {
+                match cv_tlc_mem(x, s, ord)? {
+                    Some(false) => {}
+                    other => return Ok(other),
+                }
+            }
+            Ok(Some(false))
+        }
+        Sym::Diff(a, b) => match cv_tlc_mem(x, a, ord)? {
+            Some(true) => Ok(cv_tlc_mem(x, b, ord)?.map(|o| !o)),
+            other => Ok(other),
+        },
+        // TLC tests these for an integer or a string, and stops on any other value but an
+        // untyped model value
+        Sym::Nat | Sym::Int => match x {
+            CV::Int(_) => x.member(s).map(Some),
+            _ => shapeless("value"),
+        },
+        Sym::Str => match x {
+            CV::Str(_) => Ok(Some(true)),
+            _ => shapeless("value"),
+        },
+        Sym::Perms(_) | Sym::Any => x.member(s).map(Some),
+    }
+}
+
+/// Whether TLC compares runtime `x` with constant `e` without stopping, in either
+/// direction, whatever `x` holds, decided from their shapes alone; false where it cannot
+/// tell, which `Gen::pair_stops` then stages. `tx` is `top(x)`, found once for a set's
+/// many members, as it scans an enum's universe
+fn surely_comparable(x: &V, tx: Option<Top>, e: &CV, ord: &TlcOrder) -> bool {
+    let scalar = |t: Top| matches!(t, Top::Int | Top::Bool | Top::Str | Top::Model(_));
+    match (x, e) {
+        (V::C(c), _) => cv_tlc_eq(c, e, ord).is_ok() && cv_tlc_eq(e, c, ord).is_ok(),
+        (V::Rec(fs), CV::Rec(gs)) if fs.len() == gs.len() => {
+            // TLC compares the names first, and the values only of records of one shape
+            fs.iter().zip(gs).any(|((a, _), (b, _))| a != b)
+                || fs
+                    .iter()
+                    .zip(gs)
+                    .all(|((_, v), (_, c))| surely_comparable(v, top(v), c, ord))
+        }
+        (V::Rec(_), CV::Rec(_)) => true,
+        (V::Tup(xs), CV::Tup(ys)) if xs.len() == ys.len() => xs
+            .iter()
+            .zip(ys)
+            .all(|(v, c)| surely_comparable(v, top(v), c, ord)),
+        (V::Tup(_), CV::Tup(_)) => true,
+        _ => match (tx, top_cv(e)) {
+            (Some(a), b) => match clash(a, b) {
+                Some(Clash::Unequal) => true,
+                Some(Clash::Error) => false,
+                None => scalar(a),
+            },
+            (None, _) => false,
+        },
+    }
+}
+
+impl<'a> Gen<'a> {
+    /// `x \in s` without the errors TLC raises testing it, for a case split of the
+    /// generator's own, such as which of a universe's members a value is
+    pub(crate) fn holds(&self, cx: &mut Cx, x: &V, s: &V) -> R<V> {
+        let was = self.quiet_mem.replace(true);
+        let r = self.mem(cx, x, s);
+        self.quiet_mem.set(was);
+        r
+    }
+
+    /// Whether membership tests raise TLC's errors, outside `holds`
+    pub(crate) fn raising(&self) -> bool {
+        !self.quiet_mem.get()
+    }
+
+    /// TLC's `x \in s` of two constants, its errors raised: an evaluation error where TLC
+    /// stops, and a check that stops the run where its stopping depends on its order
+    pub(crate) fn cv_mem(&self, cx: &mut Cx, x: &CV, s: &CV) -> R<bool> {
+        self.cv_mem_in(cx, x, &Members::new(s))
+    }
+
+    /// `cv_mem` against a set prepared for many tests
+    pub(crate) fn cv_mem_in(&self, cx: &mut Cx, x: &CV, m: &Members) -> R<bool> {
+        if !self.raising() {
+            return x.member(m.s);
+        }
+        match m.test(x, &self.order)? {
+            Some(b) => Ok(b),
+            None => {
+                self.check(
+                    cx,
+                    "false".into(),
+                    overflow(Why::Value, "\\in", "a set TLC may search in either order"),
+                );
+                x.member(m.s)
+            }
+        }
+    }
+
+    /// Whether TLC stops comparing `x` with member `e`: in both directions and in either,
+    /// as TLC compares the two one way searching a literal and the other searching a sorted
+    /// set
+    fn pair_stops(&self, cx: &mut Cx, x: &V, tx: Option<Top>, e: &V) -> R<(V, V)> {
+        let no = || V::C(CV::Bool(false));
+        let yes = || V::C(CV::Bool(true));
+        let scalar = |t: Top| matches!(t, Top::Int | Top::Bool | Top::Str | Top::Model(_));
+        match e {
+            V::C(c) if surely_comparable(x, tx, c, &self.order) => return Ok((no(), no())),
+            V::C(c) if let V::C(xc) = x => {
+                let lin = cv_tlc_eq(c, xc, &self.order);
+                let bin = cv_tlc_eq(xc, c, &self.order);
+                for r in [&lin, &bin] {
+                    if let Err(m) = r
+                        && !m.starts_with(EVAL_ERROR)
+                    {
+                        return Err(m.clone());
+                    }
+                }
+                let both = V::C(CV::Bool(lin.is_err() && bin.is_err()));
+                return Ok((both, V::C(CV::Bool(lin.is_err() || bin.is_err()))));
+            }
+            _ => {}
+        }
+        if let (Some(a), Some(b)) = (tx, top(e)) {
+            match clash(a, b) {
+                Some(Clash::Error) => return Ok((yes(), yes())),
+                Some(Clash::Unequal) => return Ok((no(), no())),
+                None if scalar(a) => return Ok((no(), no())),
+                None => {}
+            }
+        }
+        let lin = self.tri(cx, e, x)?.err;
+        let bin = self.tri(cx, x, e)?.err;
+        let both = self.and(cx, lin.clone(), bin.clone())?;
+        let either = self.or(cx, lin, bin)?;
+        Ok((both, either))
+    }
+
+    /// TLC's errors testing runtime `x` against a listed set: `items` pairs each member
+    /// with whether the set holds it. An evaluation error where TLC stops however it
+    /// searches the set, checks where that holds at run time, and a check that stops the
+    /// run where whether TLC stops depends on its order
+    pub(crate) fn listed_stops(&self, cx: &mut Cx, x: &V, items: &[(V, V)]) -> R<()> {
+        use V::C;
+        if !self.raising() {
+            return Ok(());
+        }
+        let (mut all, mut any, mut some) =
+            (C(CV::Bool(true)), C(CV::Bool(false)), C(CV::Bool(false)));
+        let mut first = None;
+        let tx = top(x);
+        for (held, e) in items {
+            if matches!(held, C(CV::Bool(false))) {
+                continue;
+            }
+            let (both, either) = self.pair_stops(cx, x, tx, e)?;
+            if first.is_none() && matches!(both, C(CV::Bool(true))) {
+                first = Some(clash_error(e, x));
+            }
+            some = self.or(cx, some, held.clone())?;
+            let absent = self.not(cx, held.clone())?;
+            let stops = self.or(cx, absent, both)?;
+            all = self.and(cx, all, stops)?;
+            let hit = self.and(cx, held.clone(), either)?;
+            any = self.or(cx, any, hit)?;
+            if matches!(all, C(CV::Bool(false))) && matches!(any, C(CV::Bool(true))) {
+                break;
+            }
+        }
+        let all = self.and(cx, all, some)?;
+        match &all {
+            C(CV::Bool(true)) => {
+                return Err(first.unwrap_or_else(|| clash_error(x, x)));
+            }
+            C(_) => {}
+            a => {
+                let ok = self.not(cx, a.clone())?;
+                self.check(cx, bv(&ok)?, Kind::Error);
+            }
+        }
+        let rest = self.not(cx, all)?;
+        let odd = self.and(cx, any, rest)?;
+        if !matches!(odd, C(CV::Bool(false))) {
+            let ok = self.not(cx, odd)?;
+            self.check(
+                cx,
+                bv(&ok)?,
+                overflow(Why::Value, "\\in", "a set TLC may search in either order"),
+            );
+        }
+        Ok(())
+    }
+
+    /// TLC's errors testing runtime `x` against the members `list` of a listed set, where
+    /// `held(i)` holds when the set holds `list[i]`
+    pub(crate) fn listed_set_stops(
+        &self,
+        cx: &mut Cx,
+        x: &V,
+        list: &[CV],
+        held: impl Fn(&Self, &mut Cx, usize) -> V,
+    ) -> R<()> {
+        use V::C;
+        let (Some(lo), Some(hi)) = (list.first(), list.last()) else {
+            return Ok(());
+        };
+        if !self.raising() || holds_map(x) {
+            return Ok(());
+        }
+        // a set sorts by kind first, so one whose ends are scalars of one kind holds only
+        // those, which x clashes with all or none of
+        let k = top_cv(lo);
+        if k == top_cv(hi)
+            && matches!(k, Top::Int | Top::Bool | Top::Str)
+            && let Some(a) = top(x)
+        {
+            if clash(a, k) != Some(Clash::Error) {
+                return Ok(());
+            }
+            let mut some = C(CV::Bool(false));
+            for i in 0..list.len() {
+                let h = held(self, cx, i);
+                some = self.or(cx, some, h)?;
+                if matches!(some, C(CV::Bool(true))) {
+                    break;
+                }
+            }
+            return match some {
+                C(CV::Bool(true)) => Err(clash_error(&C(lo.clone()), x)),
+                C(_) => Ok(()),
+                v => {
+                    let ok = self.not(cx, v)?;
+                    self.check(cx, bv(&ok)?, Kind::Error);
+                    Ok(())
+                }
+            };
+        }
+        let mut items = Vec::with_capacity(list.len());
+        for (i, e) in list.iter().enumerate() {
+            items.push((held(self, cx, i), C(e.clone())));
+        }
+        self.listed_stops(cx, x, &items)
+    }
+
+    /// Whether testing `x \subseteq y` member by member may stop TLC, which the generator
+    /// cannot tell from the kinds of their members alone
+    pub(crate) fn subset_may_stop(&self, x: &V, y: &V) -> bool {
+        if !self.raising() {
+            return false;
+        }
+        // a set sorts by kind first, so one whose ends are scalars of one kind holds only those
+        let kind = |xs: &[CV]| -> Option<Option<Top>> {
+            let (lo, hi) = (xs.first()?, xs.last()?);
+            let k = top_cv(lo);
+            Some((k == top_cv(hi) && matches!(k, Top::Int | Top::Bool | Top::Str)).then_some(k))
+        };
+        let of = |v: &V| -> Option<Option<Option<Top>>> {
+            Some(match v {
+                V::C(c) => kind(&c.elems().ok()?),
+                V::Set(u, _) => kind(&u.list),
+                V::Elems(xs) => {
+                    let first = xs.first().map(top)?;
+                    Some(
+                        (xs.iter().all(|v| top(v) == first)
+                            && matches!(first, Some(Top::Int | Top::Bool | Top::Str)))
+                        .then_some(first)
+                        .flatten(),
+                    )
+                }
+                _ => return None,
+            })
+        };
+        match (of(x), of(y)) {
+            // no member on one side, so nothing is compared
+            (Some(None), _) | (_, Some(None)) => false,
+            (Some(Some(Some(a))), Some(Some(Some(b)))) => clash(a, b) == Some(Clash::Error),
+            _ => true,
+        }
+    }
+
+    /// TLC's errors testing that every value of `members` held (each with whether it is) is
+    /// in `y`, as `\subseteq` and SUBSET test a set. TLC tests them in its order and stops at
+    /// the first outside, so a member that stops TLC is its error where no held member is
+    /// plainly outside, and where one is, whether TLC reaches the stop depends on that order
+    pub(crate) fn subset_stops(&self, cx: &mut Cx, members: &[(CV, V)], y: &V) -> R<()> {
+        use V::C;
+        if !self.raising() {
+            return Ok(());
+        }
+        let (mut stop, mut out) = (C(CV::Bool(false)), C(CV::Bool(false)));
+        let mut first = None;
+        let prepared = match y {
+            C(yc) => Some(Members::new(yc)),
+            _ => None,
+        };
+        for (e, held) in members {
+            if matches!(held, C(CV::Bool(false))) {
+                continue;
+            }
+            let (inside, err) = match &prepared {
+                Some(m) => match m.test(e, &self.order) {
+                    Ok(Some(b)) => (C(CV::Bool(b)), C(CV::Bool(false))),
+                    Ok(None) => (C(CV::Bool(false)), C(CV::Bool(true))),
+                    Err(m) if m.starts_with(EVAL_ERROR) => {
+                        first.get_or_insert(m);
+                        (C(CV::Bool(false)), C(CV::Bool(true)))
+                    }
+                    Err(m) => return Err(m),
+                },
+                _ => {
+                    let ev = C(e.clone());
+                    let (v, err) = self.errors_apart(cx, |cx| match self.mem(cx, &ev, y) {
+                        Ok(v) => Ok(Some(v)),
+                        Err(m) if m.starts_with(EVAL_ERROR) => Ok(None),
+                        Err(m) => Err(m),
+                    })?;
+                    match v {
+                        Some(v) => (v, err),
+                        None => (C(CV::Bool(false)), C(CV::Bool(true))),
+                    }
+                }
+            };
+            let here = self.and(cx, held.clone(), err.clone())?;
+            stop = self.or(cx, stop, here)?;
+            let ok = self.or(cx, inside, err)?;
+            let outside = self.not(cx, ok)?;
+            let outside = self.and(cx, held.clone(), outside)?;
+            out = self.or(cx, out, outside)?;
+        }
+        let none_out = self.not(cx, out.clone())?;
+        let raised = self.and(cx, stop.clone(), none_out)?;
+        match &raised {
+            C(CV::Bool(true)) => {
+                return Err(first.unwrap_or_else(|| {
+                    eval_error(format!(
+                        "TLC stops testing the members of a set against {y:?}"
+                    ))
+                }));
+            }
+            C(_) => {}
+            r => {
+                let ok = self.not(cx, r.clone())?;
+                self.check(cx, bv(&ok)?, Kind::Error);
+            }
+        }
+        let odd = self.and(cx, stop, out)?;
+        if !matches!(odd, C(CV::Bool(false))) {
+            let ok = self.not(cx, odd)?;
+            self.check(
+                cx,
+                bv(&ok)?,
+                overflow(
+                    Why::Value,
+                    "\\subseteq",
+                    "members TLC may test in either order",
+                ),
+            );
+        }
+        Ok(())
+    }
+
+    /// TLC's stop looking up EXCEPT key `key`, where it is an untyped model value, in a
+    /// function whose domain `dom` is a run of consecutive integers built as `how` says. TLC
+    /// stops on such a key in a function built on an interval `a..b`, and finds it outside
+    /// the same integers built any other way, such as `{0, 1}`; where the generator does not
+    /// know which, the run stops as one it cannot reproduce
+    pub(crate) fn interval_stops<'c>(
+        &self,
+        cx: &mut Cx,
+        key: &V,
+        dom: impl Iterator<Item = &'c CV>,
+        how: IntDomain,
+    ) -> R<()> {
+        let kind = match how {
+            IntDomain::Listed => return Ok(()),
+            IntDomain::Interval => Kind::Error,
+            IntDomain::Unknown => overflow(
+                Why::Value,
+                "EXCEPT",
+                "a key a function built on an interval takes for an integer",
+            ),
+        };
+        let ints: Option<Vec<i64>> = dom
+            .map(|d| match d {
+                CV::Int(i) => Some(*i),
+                _ => None,
+            })
+            .collect();
+        let Some(ints) = ints.filter(|is| !is.is_empty()) else {
+            return Ok(());
+        };
+        let (lo, hi) = (ints.iter().min().copied(), ints.iter().max().copied());
+        let (Some(lo), Some(hi)) = (lo, hi) else {
+            return Ok(());
+        };
+        if hi.checked_sub(lo).and_then(|w| usize::try_from(w).ok()) != Some(ints.len() - 1) {
+            return Ok(());
+        }
+        let models: Vec<CV> = match key {
+            V::C(c) => vec![c.clone()],
+            k => match top(k) {
+                Some(Top::Model(None)) | None => super::possible(self, k).unwrap_or_default(),
+                _ => Vec::new(),
+            },
+        };
+        let mut hit = V::C(CV::Bool(false));
+        for m in models.into_iter().filter(untyped) {
+            let h = self.holds(cx, key, &V::C(CV::Set(vec![m])))?;
+            hit = self.or(cx, hit, h)?;
+        }
+        let ok = self.not(cx, hit)?;
+        if !matches!(ok, V::C(CV::Bool(true))) {
+            self.check(cx, bv(&ok)?, kind);
+        }
+        Ok(())
+    }
+
+    /// Runtime `x`, which holds no value of the shape a described set tests for, against
+    /// that set: outside it, and TLC's error where it is reached, unless membership is quiet
+    /// or `x` is an untyped model value, which TLC finds outside any such set
+    pub(crate) fn shapeless(&self, cx: &mut Cx, x: &V) -> V {
+        if self.raising() && !matches!(x, V::C(c) if untyped(c)) {
+            self.check(cx, "false".into(), Kind::Error);
+        }
+        V::C(CV::Bool(false))
+    }
+
+    /// Runtime `x`, an index into the members of universe `u`, against described set `s`:
+    /// in it where the member it holds is, with TLC's error where testing that member
+    /// stops TLC and a stop where whether it does depends on TLC's order
+    pub(crate) fn enum_mem(&self, cx: &mut Cx, x: &V, u: &[CV], s: &CV) -> R<V> {
+        let (mut inside, mut stop, mut odd) = (Vec::new(), Vec::new(), Vec::new());
+        let m = Members::new(s);
+        for v in u {
+            let r = if self.raising() {
+                m.test(v, &self.order)
+            } else {
+                v.member(s).map(Some)
+            };
+            match r {
+                Ok(Some(true)) => inside.push(v.clone()),
+                Ok(Some(false)) => {}
+                Ok(None) => odd.push(v.clone()),
+                Err(m) if m.starts_with(EVAL_ERROR) => stop.push(v.clone()),
+                Err(m) => return Err(m),
+            }
+        }
+        for (vs, kind) in [
+            (stop, Kind::Error),
+            (
+                odd,
+                overflow(Why::Value, "\\in", "a set TLC may search in either order"),
+            ),
+        ] {
+            if vs.is_empty() {
+                continue;
+            }
+            let hit = self.holds(cx, x, &V::C(CV::listed(vs)))?;
+            let ok = self.not(cx, hit)?;
+            if !matches!(ok, V::C(CV::Bool(true))) {
+                self.check(cx, bv(&ok)?, kind);
+            }
+        }
+        self.holds(cx, x, &V::C(CV::listed(inside)))
+    }
+}

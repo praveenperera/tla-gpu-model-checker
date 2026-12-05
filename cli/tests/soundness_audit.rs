@@ -25,3 +25,9 @@ mod maps;
 
 #[path = "soundness_audit/same_level.rs"]
 mod same_level;
+
+#[path = "soundness_audit/membership.rs"]
+mod membership;
+
+#[path = "soundness_audit/lazy_apply.rs"]
+mod lazy_apply;

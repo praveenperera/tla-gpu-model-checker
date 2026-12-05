@@ -54,7 +54,7 @@ impl<'a> Gen<'a> {
     /// `f[k]` for a function over a runtime domain
     pub(super) fn rtfun_apply(&self, cx: &mut Cx, f: &V, k: &V) -> R<V> {
         let V::RtFun(dom, es) = f else { unreachable!() };
-        let inside = self.mem(cx, k, dom)?;
+        let inside = self.holds(cx, k, dom)?;
         match &inside {
             V::C(CV::Bool(true)) => {}
             V::C(CV::Bool(false)) => {
@@ -139,7 +139,7 @@ impl<'a> Gen<'a> {
             // the other function is applied only at a member of both domains, so a constant
             // function is never applied, at generation time, outside its own
             let reach = self.and(cx, same.clone(), g.clone())?;
-            let inside = self.mem(cx, key, &od)?;
+            let inside = self.holds(cx, key, &od)?;
             let reach = self.and(cx, reach, inside)?;
             let w = match &reach {
                 V::C(CV::Bool(false)) => continue,
