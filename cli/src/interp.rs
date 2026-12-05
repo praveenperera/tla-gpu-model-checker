@@ -122,9 +122,13 @@ fn unfit(opts: &CheckOptions) -> Option<&'static str> {
         "--build-only"
     } else if opts.generator.all_init {
         "--all-init"
-    } else if opts.slots.is_some() && opts.compact.is_some() {
-        // the slots size the compact set's per-level table, which tier 0 has no counterpart of
-        "--slots with --compact"
+    } else if opts.compact.is_some() {
+        // tier 0 keeps every state it finds in memory, so it would pass a search the compact
+        // set's capacity stops, and could not refuse its bounds as the compiled tier does
+        "--compact"
+    } else if opts.spill.is_some() {
+        // nor does it spill anything to disk
+        "--spill"
     } else {
         return None;
     })
@@ -373,6 +377,7 @@ fn run(
         skip_liveness: opts.generator.skip_liveness,
         no_deadlock: opts.no_deadlock,
         slots: opts.slots,
+        after_assigned: opts.generator.after_assigned,
     };
     let res = warpspec_interp::check(&inputs.spec, &inputs.cfg, &iopts, limits);
     let seconds = start.elapsed().as_secs_f64();

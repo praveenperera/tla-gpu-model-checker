@@ -646,6 +646,9 @@ pub struct Gen<'a> {
     /// reached, so one no guard precedes is checked as the model runs instead of stopping
     /// generation
     pub tlc_ints: bool,
+    /// `--walk-assigned`: Next keeps walking its conjuncts as an action once every variable
+    /// is assigned, as TLC does under -nowarning, rather than evaluate them as a Boolean
+    pub walk_assigned: bool,
 }
 
 /// TLC's text for an operation whose result leaves its 32-bit integers, as its

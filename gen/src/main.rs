@@ -97,6 +97,10 @@ struct Args {
     /// check (`warpspec conform`) can match any state Init allows
     #[arg(long)]
     all_init: bool,
+    /// Walk Next's conjuncts as an action after every variable is assigned, as TLC does
+    /// under -nowarning, rather than evaluate them as a Boolean, as it does by default
+    #[arg(long)]
+    walk_assigned: bool,
     /// Also lower the model to MSL for the Metal backend: writes this .metal file and its
     /// metadata beside it as .json, unless the lowering refuses the model, which
     /// --gpu-eligibility then says why
@@ -2830,6 +2834,7 @@ fn new_gen<'a>(
         sparse: Default::default(),
         startup: Vec::new(),
         tlc_ints: false,
+        walk_assigned: false,
     }
 }
 
@@ -2867,6 +2872,7 @@ fn compile_staged(
         const_eval::Builtins::new(builtins_config(args, &cfg, &scoped_values)?, order),
     );
     g.tlc_ints = args.tlc_ints;
+    g.walk_assigned = args.walk_assigned;
     check_constants(&modules, &g.defs, &cfg)?;
     if let Some(n) = modules.iter().find_map(|m| let_register_write(m, &g.defs)) {
         bail!(

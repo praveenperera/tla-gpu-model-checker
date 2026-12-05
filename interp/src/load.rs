@@ -92,6 +92,8 @@ pub struct Program {
     pub(crate) check_deadlock: bool,
     /// The most distinct states the search keeps (`--slots`)
     pub(crate) slots: Option<u64>,
+    /// What Next does with its conjuncts once every variable is assigned
+    pub(crate) after_assigned: AfterAssigned,
     /// Why each PROPERTY is checked as it is, as the generator words it
     pub(crate) notes: Vec<String>,
 }
@@ -179,6 +181,21 @@ pub struct Options {
     /// Keep at most this many distinct states, as a fixed fingerprint table of this many
     /// slots does, stopping with [`Stop::TableFull`] past it (`--slots`)
     pub slots: Option<u64>,
+    /// What Next does with its conjuncts once every variable is assigned
+    pub after_assigned: AfterAssigned,
+}
+
+/// What TLC's successor walk does with the conjuncts left once every variable is assigned,
+/// which its `-nowarning` flag decides (Tool.java `getNextStates0`, `TLCGlobals.warn`)
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum AfterAssigned {
+    /// Evaluates each as a Boolean, as TLC does by default: a disjunction or `\E` there
+    /// yields one successor, and a disjunct after one that holds is never evaluated
+    #[default]
+    Test,
+    /// Keeps walking them as an action, as TLC does under `-nowarning`: each disjunct that
+    /// holds yields a successor of its own
+    Walk,
 }
 
 /// A load's result: a refusal, or an error in the spec or cfg as TLC reports it
@@ -1273,6 +1290,7 @@ impl<'a> Loader<'a> {
             startup,
             check_deadlock: cfg.check_deadlock() && !opts.no_deadlock,
             slots: opts.slots,
+            after_assigned: opts.after_assigned,
             notes,
         })
     }

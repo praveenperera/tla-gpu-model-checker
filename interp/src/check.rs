@@ -386,6 +386,18 @@ fn permutations(m: &Machine<'_>, e: &Expr) -> R<Vec<HashMap<Atom, Value>>> {
                 }
             }
         }
+        // TLC takes a member that merges or leaves its domain as given, and then finds
+        // orbits that are not ones, so only a bijection of the domain onto itself is taken
+        let image: HashSet<&Value> = map.values().collect();
+        let onto = map.values().all(|v| match v {
+            Value::Model(b) => map.contains_key(b),
+            _ => false,
+        });
+        if image.len() != map.len() || !onto {
+            return Err(Fault::unsupported(format!(
+                "a SYMMETRY member, {p}, that is not a permutation of its domain"
+            )));
+        }
         out.push(map);
     }
     group(out, &|| m.past_deadline())

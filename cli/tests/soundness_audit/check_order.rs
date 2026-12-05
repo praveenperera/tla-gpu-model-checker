@@ -21,14 +21,15 @@ fn the_constraint_runs_on_a_repeated_initial_state() {
 }
 
 #[test]
-fn next_runs_its_later_branches_before_the_invariant_of_each_successor() {
-    // Next's second TLCSet runs once the first successor's invariant has read the register
-    // (TLC: exit 0, 5 generated, 3 distinct), which the generator refuses, as the slot that
-    // folds the primeless fork runs both TLCSets before its one successor is checked
+fn next_tests_its_later_branches_once_every_variable_is_assigned() {
+    // once x' is assigned TLC evaluates Next's TLCSet disjunction as a Boolean, so only the
+    // first runs, and the register is 2, not 3, at the first x = 2 (TLC: exit 12 on
+    // 0 -> 1 -> 2; under -nowarning it walks both, exit 0, 5 generated, 3 distinct)
+    let climb = [json!({ "x": 0 }), json!({ "x": 1 }), json!({ "x": 2 })];
     let want = Expect {
-        compiled: Tlc::Refused,
-        compact: Tlc::Refused,
-        ..Expect::everywhere(Tlc::Passed((3, 5, 3)))
+        // --compact and --spill check a register writer's invariants out of TLC's order
+        compact: Tlc::Stopped("runner"),
+        ..Expect::everywhere(Tlc::Violated("Inv", &climb))
     };
     assert_every_run("AfterAssigned", &[], &want);
 }

@@ -6,7 +6,9 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Value as Json, json};
 
-use warpspec_interp::{Limits, NextCause, Options, PropertyKind, Report, Stop, Verdict, check};
+use warpspec_interp::{
+    AfterAssigned, Limits, NextCause, Options, PropertyKind, Report, Stop, Verdict, check,
+};
 
 fn spec(name: &str) -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(format!("tests/specs/{name}.tla"))
@@ -222,31 +224,91 @@ fn an_unused_action_argument_is_never_evaluated() {
     assert_eq!(violated(run("LabelUnusedPass")), "Inv");
 }
 
+/// `name`'s distinct, generated and depth under `after`, which must pass
+fn passed_after(name: &str, after: AfterAssigned) -> (u64, u64, u64) {
+    let opts = Options {
+        after_assigned: after,
+        ..Options::default()
+    };
+    let r = run_with(name, name, &opts).unwrap_or_else(|e| panic!("{name} checks: {e:?}"));
+    assert_eq!(r.verdict, Verdict::Passed, "{name} under {after:?}");
+    (r.stats.distinct, r.stats.generated, r.stats.depth)
+}
+
+/// The values of `x` along a report's trace
+fn trace_xs(r: &Report) -> Vec<Json> {
+    let trace = r.trace.as_ref().expect("a trace");
+    trace.json["trace"]
+        .as_array()
+        .expect("trace states")
+        .iter()
+        .map(|t| t["vars"]["x"].clone())
+        .collect()
+}
+
 #[test]
-fn next_walks_its_branches_after_every_variable_is_assigned() {
-    // unlike Init, TLC keeps walking Next's disjunctions once x' is assigned: `x' = x /\
-    // (TRUE \/ TRUE)` generates 2 successors (TLC: 3 generated, 1 distinct, depth 1)
-    assert_eq!(passed("NextAfterPlain"), (1, 3, 1));
-    // each TLCSet disjunct runs, and Inv reads the register as TLC checks each new
-    // successor, 3 at the first x = 2 (TLC: exit 0, 5 generated, 3 distinct, depth 3)
-    assert_eq!(passed("AfterAssigned"), (3, 5, 3));
-    // the second branch leaves the register at 2, so x = 1 steps to x = 2 (TLC: exit 12 on
-    // 0 -> 1 -> 2)
-    let r = run("NextEffectsPass").expect("NextEffectsPass checks");
+fn next_tests_the_rest_as_a_boolean_once_every_variable_is_assigned() {
+    use AfterAssigned::{Test, Walk};
+    // by default TLC evaluates what is left of Next as a Boolean once x' is assigned, and
+    // under -nowarning keeps walking it (TLC 2026.11.28: default, then -nowarning, each
+    // distinct, generated and depth)
+    for (name, test, walk) in [
+        ("NextAfterPlain", (1, 2, 1), (1, 3, 1)),
+        ("PlainOr", (1, 2, 1), (1, 3, 1)),
+        // the \A instances after the first are conjuncts too
+        ("CompletesForAll", (1, 2, 1), (1, 7, 1)),
+    ] {
+        assert_eq!(passed_after(name, Test), test, "{name}");
+        assert_eq!(passed_after(name, Walk), walk, "{name} under -nowarning");
+    }
+    // a disjunct after one that holds is never evaluated, so the Assert in it never fails
+    // (TLC: exit 0, 2 generated); walked, the second disjunct raises it (exit 14)
+    assert_eq!(passed_after("UniversalErr", Test), (1, 2, 1));
+    let walked = run_with(
+        "UniversalErr",
+        "UniversalErr",
+        &Options {
+            after_assigned: Walk,
+            ..Options::default()
+        },
+    );
+    assert!(
+        matches!(&walked, Ok(r) if matches!(
+            r.verdict,
+            Verdict::NextError {
+                cause: NextCause::Assert,
+                ..
+            }
+        )),
+        "{walked:?}"
+    );
+    // only the first TLCSet disjunct runs, so x = 1 steps back to x = 1 (TLC: exit 0, 3
+    // generated, 2 distinct); walked, the second leaves the register at 2 and x = 1 steps to
+    // x = 2 (exit 12 on 0 -> 1 -> 2)
+    assert_eq!(passed_after("NextEffectsPass", Test), (2, 3, 2));
+    let walk = Options {
+        after_assigned: Walk,
+        ..Options::default()
+    };
+    let r = run_with("NextEffectsPass", "NextEffectsPass", &walk).expect("NextEffectsPass checks");
     assert_eq!(
         r.verdict,
         Verdict::Violated {
             invariant: "Inv".into()
         }
     );
-    let trace = r.trace.expect("a trace");
-    let xs: Vec<&Json> = trace.json["trace"]
-        .as_array()
-        .expect("trace states")
-        .iter()
-        .map(|t| &t["vars"]["x"])
-        .collect();
-    assert_eq!(xs, [&json!(0), &json!(1), &json!(2)]);
+    assert_eq!(trace_xs(&r), [json!(0), json!(1), json!(2)]);
+    // one TLCSet per step leaves the register at 2 at x = 2 (TLC: exit 12 on 0 -> 1 -> 2);
+    // walked, each runs and Inv reads 3 at the first x = 2 (exit 0, 5 generated, 3 distinct)
+    let r = run("AfterAssigned").expect("AfterAssigned checks");
+    assert_eq!(
+        r.verdict,
+        Verdict::Violated {
+            invariant: "Inv".into()
+        }
+    );
+    assert_eq!(trace_xs(&r), [json!(0), json!(1), json!(2)]);
+    assert_eq!(passed_after("AfterAssigned", Walk), (3, 5, 3));
 }
 
 #[test]
@@ -766,4 +828,31 @@ fn properties_are_checked_in_the_cfgs_order() {
     // reports A, and P for the inline `[](x = 1)` (exit 12)
     assert_eq!(violated(run("PropOrderNamed")), "A");
     assert_eq!(violated(run("PropOrder")), "P");
+}
+
+#[test]
+fn a_square_action_keeps_the_name_of_the_action_holding_it() {
+    // TLC's split into actions stops at `[A]_x`, so the step is Next's, not A's (TLC: exit 12,
+    // State 2 <Next ...>)
+    let r = run("SquareLabel").expect("SquareLabel checks");
+    assert_eq!(
+        r.verdict,
+        Verdict::Violated {
+            invariant: "Safe".into()
+        }
+    );
+    assert_eq!(trace_xs(&r), [json!(0), json!(1)]);
+    let trace = r.trace.expect("a trace");
+    assert_eq!(trace.json["trace"][1]["action"], "Next");
+}
+
+#[test]
+fn a_cyclic_definition_under_unchanged_is_refused() {
+    // `C <- Ref` with `Ref == C` reaches itself under UNCHANGED, which TLC overflows its stack
+    // on (exit 255); the interpreter stops at its depth limit rather than abort
+    assert!(
+        matches!(run("RecursiveUnchanged"), Err(Stop::Unsupported(ref m)) if m.contains("recursed")),
+        "{:?}",
+        run("RecursiveUnchanged")
+    );
 }

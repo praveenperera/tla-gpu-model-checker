@@ -33,7 +33,7 @@ mod value;
 use std::path::{Path, PathBuf};
 
 pub use check::{Limits, NextCause, PropertyKind, Report, Stats, Stop, Trace, Verdict};
-pub use load::Options;
+pub use load::{AfterAssigned, Options};
 
 /// Loads and checks the spec `spec` under the cfg `cfg`, on a thread of its own with a stack
 /// deep enough for recursive definitions

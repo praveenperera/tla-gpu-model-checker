@@ -626,22 +626,63 @@ fn every_tier_gives_tlcs_verdict_or_refuses_on_the_r9_repros() {
     let skip: &[&str] = &["--skip-liveness"];
     // (module, extra flags, interp, auto, jit), confirmed with TLC 2026.12.01
     let cases: &[(&str, &[&str], Answer, Answer, Answer)] = &[
-        // Next walks its later disjuncts after every variable is assigned, which the JIT
-        // cannot order against the invariants that read its registers
+        // once every variable is assigned TLC evaluates the rest of Next as a Boolean, so a
+        // fork there yields one successor and only the disjuncts up to one that holds run
         (
             "AfterAssigned",
             &[],
-            Pass((3, 5, 3)),
-            Pass((3, 5, 3)),
-            Refused,
+            Violation("Inv", &["0", "1", "2"]),
+            Violation("Inv", &["0", "1", "2"]),
+            Violation("Inv", &["0", "1", "2"]),
         ),
         (
             "NextEffectsPass",
             &[],
-            Violation("Inv", &["0", "1", "2"]),
-            Violation("Inv", &["0", "1", "2"]),
-            Violation("Inv", &["0", "1", "2"]),
+            Pass((2, 3, 2)),
+            Pass((2, 3, 2)),
+            Pass((2, 3, 2)),
         ),
+        (
+            "NextAfterPlain",
+            &[],
+            Pass((1, 2, 1)),
+            Pass((1, 2, 1)),
+            Pass((1, 2, 1)),
+        ),
+        (
+            "PlainOr",
+            &[],
+            Pass((1, 2, 1)),
+            Pass((1, 2, 1)),
+            Pass((1, 2, 1)),
+        ),
+        (
+            "CompletesForAll",
+            &[],
+            Pass((1, 2, 1)),
+            Pass((1, 2, 1)),
+            Pass((1, 2, 1)),
+        ),
+        (
+            "UniversalErr",
+            &[],
+            Pass((1, 2, 1)),
+            Pass((1, 2, 1)),
+            Pass((1, 2, 1)),
+        ),
+        // TLC's split into actions stops at `[A]_x`, which the generator does not lower
+        (
+            "SquareLabel",
+            &[],
+            Violation("Safe", &["0", "1"]),
+            Violation("Safe", &["0", "1"]),
+            Refused,
+        ),
+        // a cfg replacement that reaches itself under UNCHANGED, which TLC overflows its
+        // stack on (exit 255), stops every tier cleanly
+        ("RecursiveUnchanged", &[], Refused, Refused, Refused),
+        // a SYMMETRY member that merges a and b, which TLC takes as given (exit 12 on a -> b)
+        ("NotPerm", &[], Refused, Refused, Refused),
         // a box under a quantifier, an operator's argument or a LET, which --skip-liveness
         // cannot split into TLC's invariants
         (
@@ -868,4 +909,83 @@ fn every_tier_gives_tlcs_verdict_or_refuses_on_the_r9_repros() {
         assert_eq!(out.status.code(), Some(0), "{backend}: {v}");
         assert_eq!(counts(&v), (1, 2, 1), "{backend}: {v}");
     }
+}
+
+/// Tier 0 keeps every state in memory, so a cold check with `--compact` or `--spill` goes to
+/// the compiled tier, which holds the search to the capacity and refuses the bounds it
+/// refuses, and `--cpu-backend interp` refuses them
+#[test]
+fn storage_flags_skip_tier_0() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let spill = dir.path().join("spill");
+    let spill = spill.to_str().expect("utf-8 temp dir");
+    let s = "interp/tests/specs/SpillCapacity.tla";
+    // the report's result and error kind, and the distinct states when it passes
+    type Want<'a> = (&'a str, Option<&'a str>, Option<u64>);
+    // 1000 states of `x' = (x + 1) % 1000`
+    let cases: &[(&[&str], Want)] = &[
+        (&["--compact", "16"], ("stopped", Some("capacity"), None)),
+        (&["--compact", "1"], ("stopped", Some("runner"), None)),
+        (
+            &["--compact", "1024", "--spill", spill, "--spill-ram", "0"],
+            ("ok", None, Some(1000)),
+        ),
+    ];
+    for (flags, (result, kind, distinct)) in cases {
+        for backend in ["auto", "jit"] {
+            let mut args = vec![
+                "check",
+                s,
+                "--cpu",
+                "--no-cache",
+                "--json",
+                "--int-bits",
+                "12",
+            ];
+            args.extend(["--cpu-backend", backend]);
+            args.extend(*flags);
+            let out = tier0(&args).output().expect("run warpspec");
+            let v = json(&out);
+            let at = format!("{backend} {flags:?}: {v}");
+            assert_eq!(v["result"], *result, "{at}");
+            assert_eq!(v["error"]["kind"].as_str(), *kind, "{at}");
+            assert_eq!(v["stats"]["distinct"].as_u64(), *distinct, "{at}");
+            assert!(v["tier0"].is_null(), "{at}");
+        }
+        let mut args = vec![
+            "check",
+            s,
+            "--cpu",
+            "--no-cache",
+            "--json",
+            "--int-bits",
+            "12",
+        ];
+        args.extend(["--cpu-backend", "interp"]);
+        args.extend(*flags);
+        let out = tier0(&args).output().expect("run warpspec");
+        let v = json(&out);
+        assert_eq!(out.status.code(), Some(1), "interp {flags:?}: {v}");
+        assert_eq!(v["error"]["kind"], "usage", "interp {flags:?}: {v}");
+        assert_eq!(
+            v["error"]["message"], "--cpu-backend interp does not support --compact",
+            "interp {flags:?}: {v}"
+        );
+    }
+}
+
+/// With neither `--cpu` nor `--gpu`, a cold check of a small model is answered on tier 0
+/// before any GPU is chosen, as docs/cli.md says, even where a GPU could run the model
+#[test]
+fn a_cold_default_check_runs_tier_0_first() {
+    let s = "interp/tests/specs/SpillCapacity.tla";
+    let out = tier0(&["check", s, "--no-cache", "--json", "--int-bits", "12"])
+        .output()
+        .expect("run warpspec");
+    let v = json(&out);
+    assert_eq!(out.status.code(), Some(0), "{v}");
+    assert_eq!(outcome(&v), "checked", "{v}");
+    assert_eq!(v["backend"], "cpu", "{v}");
+    assert_eq!(v["cpu_backend"], "interp", "{v}");
+    assert_eq!(v["stats"]["distinct"], 1000, "{v}");
 }

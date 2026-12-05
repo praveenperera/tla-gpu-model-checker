@@ -477,6 +477,13 @@ impl<'a> Gen<'a> {
     pub fn enumerate(&self, e: &'a Ast, env: &Env<'a>, br: Cx) -> R<Vec<Cx>> {
         // every arm with locals of its own is a method, so a recursive action's frames stay
         // small even unoptimized, where each local keeps its own stack slot
+        //
+        // once every variable is assigned TLC evaluates the rest of Next as a Boolean, so a
+        // fork there yields one successor and a disjunct after one that holds is never
+        // evaluated; under -nowarning it keeps walking (Tool.java getNextStates0)
+        if !br.init && !br.witness && !self.walk_assigned && self.all_assigned(&br) {
+            return self.guard_expr(br, env, e).map(|b| b.into_iter().collect());
+        }
         if let Some(folded) = self.enumerate_folded(e, env, &br)? {
             return Ok(folded);
         }

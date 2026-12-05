@@ -133,7 +133,7 @@ impl<'a> Expect<'a> {
 }
 
 /// `warpspec check --cpu --json` of the fixture `module` with `args`
-fn check_fixture_with(module: &str, args: &[String]) -> (Option<i32>, Value) {
+pub fn check_fixture_with(module: &str, args: &[String]) -> (Option<i32>, Value) {
     let (s, c) = (
         format!("{TIER0_SPECS}/{module}.tla"),
         format!("{TIER0_SPECS}/{module}.cfg"),
@@ -174,7 +174,7 @@ pub fn assert_every_run(module: &str, extra: &[&str], want: &Expect) {
     }
 }
 
-fn assert_report(at: &str, code: Option<i32>, v: Value, want: &Tlc) -> Value {
+pub fn assert_report(at: &str, code: Option<i32>, v: Value, want: &Tlc) -> Value {
     let at = format!("{at}: {v}");
     let states = || -> Vec<Value> {
         v["trace"]

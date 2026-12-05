@@ -2176,3 +2176,56 @@ fn symmetry_liveness_is_tlcs_unless_asked_to_be_sound() {
         "{f:#?}"
     );
 }
+
+#[test]
+fn nowarning_walks_next_after_every_variable_is_assigned() {
+    // TLC's -nowarning also turns off its Boolean test of what is left of Next once every
+    // variable is assigned (Tool.java getNextStates0, TLCGlobals.warn), so `x' = x /\ (x = 0
+    // \/ x = 0)` generates 2 successors under it and 1 without (TLC 2026.11.28: 3 and 2
+    // generated)
+    let spec = repo().join("interp/tests/specs/PlainOr");
+    let spec = spec.to_str().expect("a UTF-8 path");
+    for backend in ["interp", "jit", "rustc"] {
+        for (flags, generated) in [(&[][..], 2), (&["-nowarning"][..], 3)] {
+            let out = Command::new(env!("CARGO_BIN_EXE_warpspec"))
+                .arg("tlc")
+                .args(flags)
+                .arg(spec)
+                .env("WARPSPEC_CPU_BACKEND", backend)
+                .env("WARPSPEC_GEN", generator())
+                .env("WARPSPEC_CACHE_DIR", cache_dir())
+                .env("WARPSPEC_NO_GPU", "1")
+                .current_dir(repo())
+                .output()
+                .expect("run warpspec tlc");
+            let text = stdout(&out);
+            assert_eq!(out.status.code(), Some(0), "{backend} {flags:?}: {text}");
+            assert!(
+                text.contains(&format!(
+                    "{generated} states generated, 1 distinct states found"
+                )),
+                "{backend} {flags:?}: {text}"
+            );
+        }
+    }
+    let Some(jar) = tlc_jar() else {
+        return;
+    };
+    let work = tempfile::tempdir().expect("a work directory");
+    for (flags, generated) in [(&[][..], 2), (&["-nowarning"][..], 3)] {
+        let mut args = flags.to_vec();
+        args.push(spec);
+        let theirs = stdout(&tlc_from(
+            jar.as_os_str(),
+            work.path(),
+            &work.path().join(format!("meta{generated}")),
+            &args,
+        ));
+        assert!(
+            theirs.contains(&format!(
+                "{generated} states generated, 1 distinct states found"
+            )),
+            "TLC {flags:?}: {theirs}"
+        );
+    }
+}

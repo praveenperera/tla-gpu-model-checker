@@ -19,7 +19,7 @@ warpspec check Spec.tla [Spec.cfg]
 
 The cfg defaults to the `.cfg` beside the spec. `CommunityModules`, `TLCExt` and `Randomization` are built in, and `--lib DIR` adds a directory of extra modules. The front end is a pure-Rust port of SANY ([syntax.md](syntax.md)), so a spec SANY rejects is reported with SANY's message and location, and no Java is needed.
 
-Without `--cpu` or `--gpu`, a check runs on the GPU when there is one and the model can run there, and on the CPU otherwise, with a note listing what kept it off the GPU.
+Without `--cpu` or `--gpu`, a cold check first runs on the CPU on tier 0 ([below](#tier-0-and-the-cpu-backends)), which answers a small model itself. A check tier 0 promotes, or a model already in the cache, runs on the GPU when there is one and the model can run there, and on the CPU's Cranelift JIT otherwise, with a note listing what kept it off the GPU. `--gpu` goes straight to the GPU, with no tier 0.
 
 ### What a check needs
 
@@ -34,7 +34,7 @@ Without `--cpu` or `--gpu`, a check runs on the GPU when there is one and the mo
 
 A cold CPU check (no model for the spec in the cache, or `--no-cache`) first runs on tier 0, a TLA+ interpreter in `warpspec`'s own process, with no generator or compiler, as TLC does: TLC's search order, counts, verdicts and messages. A search past `WARPSPEC_TIER0_MAX_STATES` distinct states (default 50,000) or `WARPSPEC_TIER0_MAX_MS` milliseconds (default 100) is promoted to the compiled model, as is a spec the interpreter declines, such as one with liveness `PROPERTIES`; a model already in the cache skips tier 0. Tier 0 also checks, with no limit, a spec the generator refuses for a type it cannot bound (a variable over `Nat` or `Seq(S)`, records of different shapes) or whose compiled search stops with an encoding overflow.
 
-The default backend never runs cargo or rustc. A model the Cranelift JIT cannot run (a `VIEW`, a state wider than 64 words, liveness atoms the lowering cannot translate) goes to tier 0, and one tier 0 refuses too stops (exit 1) with a hint to pass `--cpu-backend rustc`. `--cpu-backend interp` runs tier 0 alone, `WARPSPEC_TIER0=off` turns it off, and `--gpu`, `--simulate`, `--dfid`, `--continue`, `--checkpoint`, `--build-only`, `--coverage`, `--dump-dot` and `--slots` with `--compact` never run it; `--slots` alone is a fixed table on tier 0 too. `--json` reports it in `tier0` (`checked`, `promoted`, `declined`, `fallback` or `refused`) and `cpu_backend`, and the summary's first line names the tier. See [Tier 0](architecture.md#tier-0-the-interpreter).
+The default backend never runs cargo or rustc. A model the Cranelift JIT cannot run (a `VIEW`, a state wider than 64 words, liveness atoms the lowering cannot translate) goes to tier 0, and one tier 0 refuses too stops (exit 1) with a hint to pass `--cpu-backend rustc`. `--cpu-backend interp` runs tier 0 alone, `WARPSPEC_TIER0=off` turns it off, and `--gpu`, `--simulate`, `--dfid`, `--continue`, `--checkpoint`, `--build-only`, `--coverage`, `--dump-dot`, `--compact` and `--spill` never run it (tier 0 keeps every state in memory, so it could not hold a search to the compact set's capacity or spill it), and `--cpu-backend interp` refuses them; `--slots` alone is a fixed table on tier 0 too. `--json` reports it in `tier0` (`checked`, `promoted`, `declined`, `fallback` or `refused`) and `cpu_backend`, and the summary's first line names the tier. See [Tier 0](architecture.md#tier-0-the-interpreter).
 
 ### What runs where
 
@@ -61,7 +61,7 @@ Invariant, deadlock and `[][A]_v` violations print a shortest counterexample, an
 | Flag | |
 |---|---|
 | `--cpu`, `--gpu` | Pick the CPU, or the GPU (Metal on macOS, otherwise NVIDIA GPU 0); `--gpu` stops with the reasons when the model cannot run there |
-| `--cpu-backend auto\|jit\|interp\|rustc` | What checks a CPU check's model (`WARPSPEC_CPU_BACKEND`); `auto` runs a cold check on tier 0 and the rest on the Cranelift JIT ([Tier 0](#tier-0-and-the-cpu-backends)), `interp` runs tier 0 alone, and only `rustc` compiles with rustc. `cranelift` is another name for `jit` |
+| `--cpu-backend auto\|jit\|interp\|rustc` | What checks a CPU check's model (`WARPSPEC_CPU_BACKEND`); `auto` runs a cold check on tier 0 and the rest on the GPU when one can run it, else on the Cranelift JIT ([Tier 0](#tier-0-and-the-cpu-backends)), `interp` runs tier 0 alone, and only `rustc` compiles with rustc. `cranelift` is another name for `jit` |
 | `--threads N\|auto` | CPU threads (default: one per core) |
 | `--simulate` | Walk random behaviors instead of every state, as TLC's `-simulate` does, with `--num-traces N` (or `--traces`, default 10000), `--depth N` (default 100) and `--seed N`; runs on the GPU when the model can, else on the CPU. `--replay N` with `--seed` walks behavior `N` alone |
 | `--dfid MAX_DEPTH` | Depth-first iterative deepening over behaviors of at most `MAX_DEPTH` states, as TLC's `-dfid` does (CPU) |

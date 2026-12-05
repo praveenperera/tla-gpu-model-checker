@@ -18,6 +18,7 @@ use crate::eval::{
     push,
 };
 use crate::ir::{Expr, OpId};
+use crate::load::AfterAssigned;
 use crate::value::{self, Value};
 
 /// The action a successor comes from, as TLC splits Next into actions: the innermost
@@ -430,15 +431,14 @@ impl<'m, 'p, 's, 'k> Enum<'m, 'p, 's, 'k> {
 
     fn step(&mut self, e: &'p Expr, env: &Env<'p>, k: Option<&Cont<'_, 'p>>, act: &Act) -> R<bool> {
         let _g = self.m.enter()?;
-        // once Init has assigned every variable TLC's getInitStates evaluates the rest as a
-        // Boolean rather than walking its branches, so `x = 0 /\ (TRUE \/ TRUE)` gives one
-        // initial state (with no variables TLC gives no initial state at all); Next keeps
-        // walking, so `x' = x /\ (TRUE \/ TRUE)` generates two successors and a TLCSet in each
-        // of two later disjuncts runs once per branch
-        if (self.init || self.witness)
-            && !self.next.is_empty()
-            && self.next.iter().all(Option::is_some)
-        {
+        // once every variable is assigned TLC evaluates the rest as a Boolean rather than
+        // walking its branches, so `x = 0 /\ (TRUE \/ TRUE)` gives one initial state and
+        // `x' = x /\ (TRUE \/ TRUE)` one successor, and a disjunct after one that holds is
+        // never evaluated (with no variables TLC gives no initial state at all). Under
+        // -nowarning Next keeps walking, so that action generates two successors
+        // (Tool.java getInitStates and getNextStates0, allAssigned)
+        let tests = self.init || self.witness || self.m.prog.after_assigned == AfterAssigned::Test;
+        if tests && !self.next.is_empty() && self.next.iter().all(Option::is_some) {
             return self.guard(e, env, k, act);
         }
         match e {
@@ -628,16 +628,18 @@ impl<'m, 'p, 's, 'k> Enum<'m, 'p, 's, 'k> {
             Expr::Unchanged(x) => {
                 let act = act.fix();
                 let mut parts = Vec::new();
-                self.flatten_unchanged(x, env, &mut parts);
+                self.flatten_unchanged(x, env, &mut parts)?;
                 self.unchanged(&parts, k, &act)
             }
+            // TLC's split into actions stops at `[A]_v`, so both of its alternatives keep the
+            // name of the action holding it
             Expr::SquareAct(a, v) => {
-                if !self.go(a, env, k, act)? {
+                let act = act.fix();
+                if !self.go(a, env, k, &act)? {
                     return Ok(false);
                 }
-                let act = act.fix();
                 let mut parts = Vec::new();
-                self.flatten_unchanged(v, env, &mut parts);
+                self.flatten_unchanged(v, env, &mut parts)?;
                 self.unchanged(&parts, k, &act)
             }
             Expr::AngleAct(..) => Err(Fault::unsupported("<<A>>_v as an action")),
@@ -755,19 +757,21 @@ impl<'m, 'p, 's, 'k> Enum<'m, 'p, 's, 'k> {
     }
 
     /// The parts of `UNCHANGED x` in order, through tuples and definitions: each variable,
-    /// and each other expression, which is compared as `e' = e`
-    fn flatten_unchanged(&self, x: &'p Expr, env: &Env<'p>, out: &mut Vec<Same<'p>>) {
+    /// and each other expression, which is compared as `e' = e`. A definition that reaches
+    /// itself, as `C <- Ref` with `Ref == C` does, stops at the evaluator's depth limit
+    fn flatten_unchanged(&self, x: &'p Expr, env: &Env<'p>, out: &mut Vec<Same<'p>>) -> R<()> {
+        let _g = self.m.enter()?;
         match x {
             Expr::Var(i) => out.push(Same::Var(*i)),
             Expr::Tuple(xs) => {
                 for y in xs {
-                    self.flatten_unchanged(y, env, out);
+                    self.flatten_unchanged(y, env, out)?;
                 }
             }
             Expr::Call(id, args) if args.is_empty() => {
                 let op = &self.m.prog.ops[*id as usize];
                 if op.params.is_empty() {
-                    self.flatten_unchanged(&op.body, &None, out);
+                    self.flatten_unchanged(&op.body, &None, out)?;
                 } else {
                     out.push(Same::Expr(x, env.clone()));
                 }
@@ -776,16 +780,17 @@ impl<'m, 'p, 's, 'k> Enum<'m, 'p, 's, 'k> {
                 let (b, frame) = lookup(env, *s);
                 match b {
                     Binding::Let(d, ..) if d.params.is_empty() => {
-                        self.flatten_unchanged(&d.body, &Some(frame.clone()), out);
+                        self.flatten_unchanged(&d.body, &Some(frame.clone()), out)?;
                     }
                     Binding::Thunk(y, tenv) | Binding::Arg(y, tenv, _) => {
-                        self.flatten_unchanged(y, tenv, out)
+                        self.flatten_unchanged(y, tenv, out)?;
                     }
                     _ => out.push(Same::Expr(x, env.clone())),
                 }
             }
             _ => out.push(Same::Expr(x, env.clone())),
         }
+        Ok(())
     }
 
     /// Takes each part of an `UNCHANGED` in order, as TLC does: an unassigned variable is

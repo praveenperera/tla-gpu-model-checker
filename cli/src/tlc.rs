@@ -17,6 +17,8 @@ use std::process::ExitCode;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, SystemTime};
 
+use warpspec_interp::AfterAssigned;
+
 use crate::backend::BackendChoice;
 use crate::check::{self, CheckOptions, Threads};
 use crate::cpu_backend::{self, CpuBackendChoice};
@@ -689,6 +691,12 @@ impl Invocation {
                 ints: Ints::Tlc,
                 libs: self.libs.clone(),
                 lib_first: self.lib_first.clone(),
+                // TLC's warnings flag also switches its successor walk once every variable
+                // is assigned
+                after_assigned: match self.no_warning {
+                    true => AfterAssigned::Walk,
+                    false => AfterAssigned::Test,
+                },
                 ..GenFlags::default()
             },
             dfid: self.dfid,

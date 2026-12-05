@@ -36,6 +36,13 @@ pub fn from_fun(f: &CV) -> R<Perm> {
     let g = f
         .graph()
         .ok_or_else(|| format!("SYMMETRY: {f} is not a function"))?;
+    // TLC takes a member that merges or leaves its domain as given, and then finds orbits
+    // that are not ones, so only a bijection of the domain onto itself is taken
+    let domain: BTreeSet<&CV> = g.iter().map(|(k, _)| k).collect();
+    let image: BTreeSet<&CV> = g.iter().map(|(_, v)| v).collect();
+    if domain != image || domain.len() != g.len() {
+        return Err(format!("SYMMETRY: {f} is not a permutation of its domain"));
+    }
     let mut p = Perm::new();
     for (k, v) in g {
         match (k, v) {

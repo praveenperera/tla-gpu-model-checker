@@ -6,6 +6,7 @@ use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use warpspec_interp::AfterAssigned;
 use warpspec_lir::gpu::Blocker;
 
 use crate::eligibility;
@@ -52,6 +53,9 @@ pub struct GenFlags {
     pub skip_liveness: bool,
     /// Keep every initial state, not one per VIEW (`--all-init`), as `warpspec conform` does
     pub all_init: bool,
+    /// What Next does with its conjuncts once every variable is assigned: TLC's Boolean test,
+    /// or under `warpspec tlc -nowarning` its walk (`--walk-assigned`)
+    pub after_assigned: AfterAssigned,
 }
 
 /// What one generator run does with the effects of evaluating the constants: TLC's prints, the
@@ -400,6 +404,9 @@ fn run(
     }
     if flags.all_init {
         cmd.arg("--all-init");
+    }
+    if flags.after_assigned == AfterAssigned::Walk {
+        cmd.arg("--walk-assigned");
     }
     let record = match effects {
         EffectMode::Perform => None,
@@ -766,8 +773,13 @@ pub fn input_key(
     part(&read(cfg)?);
     part(
         format!(
-            "{:?} {:?} {} {} {}",
-            flags.ints, flags.seq_words, flags.seq_cap_room, flags.skip_liveness, flags.all_init
+            "{:?} {:?} {} {} {} {:?}",
+            flags.ints,
+            flags.seq_words,
+            flags.seq_cap_room,
+            flags.skip_liveness,
+            flags.all_init,
+            flags.after_assigned
         )
         .as_bytes(),
     );

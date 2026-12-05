@@ -210,7 +210,8 @@ impl Tlc {
                 "tlc2.TLC",
                 "-workers",
                 "1",
-                "-nowarning",
+                // warnings stay on: -nowarning also switches TLC's successor walk once
+                // every variable is assigned, away from the default warpspec matches
                 "-noGenerateSpecTE",
             ])
             .arg("-metadir")
