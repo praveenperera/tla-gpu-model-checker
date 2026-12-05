@@ -135,13 +135,16 @@ these:
 - a normal or build path dependency with no version (cargo drops path-only dev dependencies)
   or an explicit wildcard `*` version (which crates.io rejects)
 - a `#[path]` or `#[cfg_attr(..., path = "...")]` attribute (resolving inline module
-  directories as rustc does), or an `include!`, `include_str!` or `include_bytes!` call
-  (with `(`, `{` or `[` delimiters, plain/escaped/raw strings, or
-  `concat!(env!("CARGO_MANIFEST_DIR"), ...)`) that leaves the crate or names a file the
-  tarball omits
+  directories as rustc does, under each directory a conditional `path` can select and the
+  default one), or an `include!`, `include_str!` or `include_bytes!` call (with `(`, `{` or
+  `[` delimiters, plain/escaped/raw strings, or `concat!(env!("CARGO_MANIFEST_DIR"), ...)`)
+  that leaves the crate or names a file the tarball omits
+- a plain `mod name;` whose `name.rs` or `name/mod.rs` exists in the source tree but not in
+  the tarball
 - a `CARGO_MANIFEST_DIR` path expression or local variable binding (including `.parent()`,
   `.join(...)`, `.push(...)` and `.pop()` chains in `build.rs` or source files) that climbs
-  outside the crate
+  outside the crate, or that joins or pushes a rooted path (`/...`, `\...` or `C:...`),
+  which replaces the crate directory
 - a `.crate` archive over crates.io's 10 MiB limit (measured from
   `cargo package --no-verify --allow-dirty --offline` when Cargo can package the crate,
   falling back to a local tar+gzip estimate when unpublished or unversioned dependencies

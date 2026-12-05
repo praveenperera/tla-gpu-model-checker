@@ -232,6 +232,107 @@ fn main() {
 }
 
 #[test]
+fn catches_production_includes_hidden_by_test_macros_cfg_paths_and_excluded_modules() {
+    let tmp = tempfile::tempdir().expect("temp dir");
+    let outside = tmp.path().join("outside.txt");
+    write_file(&outside, b"fixture data\n");
+
+    // a braced item macro needs no `;`, so its `#[cfg(test)]` ends with it
+    let cfg_item = make_crate(
+        tmp.path(),
+        "p-cfg-item",
+        "",
+        r#"#[cfg(test)]
+include! { "test_code.rs" }
+
+pub const VALUE: &str = include_str!("../../outside.txt");
+"#,
+    );
+    write_file(
+        &cfg_item.join("src/test_code.rs"),
+        b"const _TEST: bool = true;\n",
+    );
+    assert_eq!(
+        check_single(&cfg_item).blockers,
+        vec![Blocker::OutsideCrate {
+            file: PathBuf::from("src/lib.rs"),
+            line: 4,
+            target: "../../outside.txt".to_owned(),
+        }]
+    );
+
+    // production builds load `src/backend/data.rs`, which the package leaves out
+    let cfg_path = make_crate(
+        tmp.path(),
+        "p-cfg-path",
+        "exclude = [\"src/backend/data.rs\"]\n",
+        r#"#[cfg_attr(test, path = "test_impl")]
+mod backend {
+    #[path = "data.rs"]
+    pub mod data;
+}
+
+pub use backend::data::VALUE;
+"#,
+    );
+    write_file(
+        &cfg_path.join("src/backend/data.rs"),
+        b"pub const VALUE: &str = \"production\";\n",
+    );
+    write_file(
+        &cfg_path.join("src/test_impl/data.rs"),
+        b"pub const VALUE: &str = \"testing\";\n",
+    );
+    assert_eq!(
+        check_single(&cfg_path).blockers,
+        vec![Blocker::NotPackaged {
+            file: PathBuf::from("src/lib.rs"),
+            line: 3,
+            target: "data.rs".to_owned(),
+        }]
+    );
+
+    // a plain `mod data;` whose file exists on disk but not in the package
+    let plain_mod = make_crate(
+        tmp.path(),
+        "p-plain-mod",
+        "exclude = [\"src/data.rs\"]\n",
+        "mod data;\npub use data::VALUE;\n",
+    );
+    write_file(
+        &plain_mod.join("src/data.rs"),
+        b"pub const VALUE: bool = true;\n",
+    );
+    assert_eq!(
+        check_single(&plain_mod).blockers,
+        vec![Blocker::NotPackaged {
+            file: PathBuf::from("src/lib.rs"),
+            line: 1,
+            target: "data.rs".to_owned(),
+        }]
+    );
+
+    // `PathBuf::push` with an absolute path replaces the manifest directory
+    let absolute_push = make_crate(tmp.path(), "p-absolute-push", "", "pub const V: i32 = 1;\n");
+    let outside_literal = outside.display().to_string();
+    write_file(
+        &absolute_push.join("build.rs"),
+        format!(
+            "use std::path::PathBuf;\nfn main() {{\n    let mut path = PathBuf::from(env!(\"CARGO_MANIFEST_DIR\"));\n    path.push({outside_literal:?});\n    std::fs::read_to_string(path).unwrap();\n}}\n"
+        )
+        .as_bytes(),
+    );
+    assert_eq!(
+        check_single(&absolute_push).blockers,
+        vec![Blocker::OutsideCrate {
+            file: PathBuf::from("build.rs"),
+            line: 4,
+            target: outside_literal,
+        }]
+    );
+}
+
+#[test]
 fn distinguishes_wildcard_path_dependency_from_missing_version() {
     let tmp = tempfile::tempdir().expect("temp dir");
     let _dep = make_crate(tmp.path(), "p-dep", "", "pub const D: i32 = 1;\n");

@@ -667,10 +667,18 @@ function setVersion(/** @type {string | undefined} */ v) {
   const xtaskManifest = path.join(ROOT, "xtask", "Cargo.toml");
   const xtaskLockFile = path.join(ROOT, "xtask", "Cargo.lock");
   const npmFiles = [MAIN, ...platformDirs()].map(manifestPath);
-  const trackedFiles = [cargoTomlPath, lockFile, ...(fs.existsSync(xtaskLockFile) ? [xtaskLockFile] : []), ...npmFiles];
-  const snapshots = trackedFiles.map((file) => ({ file, bytes: fs.readFileSync(file) }));
+  // a missing file snapshots as `null`: cargo may create it during the bump (xtask's
+  // lockfile, say), so rollback deletes it rather than leaving it at the failed version
+  const trackedFiles = [cargoTomlPath, lockFile, xtaskLockFile, ...npmFiles];
+  const snapshots = trackedFiles.map((file) => ({
+    file,
+    bytes: fs.existsSync(file) ? fs.readFileSync(file) : null,
+  }));
   const restoreAll = () => {
-    for (const { file, bytes } of snapshots) fs.writeFileSync(file, bytes);
+    for (const { file, bytes } of snapshots) {
+      if (bytes === null) fs.rmSync(file, { force: true });
+      else fs.writeFileSync(file, bytes);
+    }
   };
 
   try {

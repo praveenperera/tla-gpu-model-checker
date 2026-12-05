@@ -626,7 +626,7 @@ fn scan_crate_sources(dir: &Path, targets: &[Target], listed: &BTreeSet<PathBuf>
         let Ok(text) = std::fs::read_to_string(dir.join(&file)) else {
             continue;
         };
-        let (found, children) = scan_file(&file, &text, listed, role);
+        let (found, children) = scan_file(&file, &text, listed, Some(dir), role);
         blockers.extend(found);
         for child in children {
             if !listed.contains(&child.file) {
@@ -654,7 +654,7 @@ fn scan_crate_sources(dir: &Path, targets: &[Target], listed: &BTreeSet<PathBuf>
         let Ok(text) = std::fs::read_to_string(dir.join(&file)) else {
             continue;
         };
-        let (found, children) = scan_file(&file, &text, listed, role);
+        let (found, children) = scan_file(&file, &text, listed, Some(dir), role);
         blockers.extend(found);
         for child in children {
             if listed.contains(&child.file) {
@@ -672,7 +672,7 @@ fn scan_crate_sources(dir: &Path, targets: &[Target], listed: &BTreeSet<PathBuf>
             continue;
         };
         let role = default_file_role(file);
-        let (found, _) = scan_file(file, &text, listed, role);
+        let (found, _) = scan_file(file, &text, listed, Some(dir), role);
         blockers.extend(found);
     }
 
@@ -708,7 +708,7 @@ fn is_test_target_dir(file: &Path) -> bool {
 /// or raw strings, or `concat!(env!("CARGO_MANIFEST_DIR"), ...)`), and `CARGO_MANIFEST_DIR`
 /// paths (direct or through local bindings) that climb outside the crate
 pub fn include_blockers(file: &Path, text: &str, listed: &BTreeSet<PathBuf>) -> Vec<Blocker> {
-    scan_file(file, text, listed, default_file_role(file)).0
+    scan_file(file, text, listed, None, default_file_role(file)).0
 }
 
 /// A `path = "..."` directive extracted from `#[path = "..."]` or `#[cfg_attr(..., path = "...")]`
@@ -731,16 +731,33 @@ enum ManifestPathState {
     Outside,
 }
 
+/// Where module declarations resolve under one build configuration
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ModDirs {
+    /// Directory against which `#[path = "..."]` resolves
+    path_dir: PathBuf,
+    /// Directory against which plain `mod name;` and inline `mod name { ... }` resolve
+    child_base: PathBuf,
+    /// True when only test builds select this configuration
+    test_only: bool,
+}
+
 /// Lexical scope frame for one `{ ... }` block (or the file root)
 #[derive(Debug, Clone)]
 struct BraceFrame {
     in_test: bool,
-    /// Directory against which `#[path = "..."]` resolves in this frame
-    path_dir: PathBuf,
-    /// Directory against which plain `mod name;` and inline `mod name { ... }` resolve
-    child_base: PathBuf,
+    /// One entry per configuration a conditional inline-module `#[path]` can select, so a
+    /// test-only directory never hides the one production builds load
+    dirs: Vec<ModDirs>,
     /// Local bindings in this block (`None` shadows an outer binding with a non-manifest value)
     manifest_vars: HashMap<String, Option<ManifestPathState>>,
+}
+
+/// A `mod <name>` declaration awaiting its `;` or `{`
+#[derive(Debug, Clone)]
+struct ModDecl {
+    name: String,
+    line: usize,
 }
 
 /// Outer attributes accumulated immediately before an item, field, arm, or expression
@@ -753,7 +770,7 @@ struct PendingAttrs {
     paths: Vec<PathAttr>,
     is_item_decl: bool,
     seen_eq: bool,
-    mod_name: Option<String>,
+    module: Option<ModDecl>,
 }
 
 impl PendingAttrs {
@@ -814,10 +831,105 @@ fn update_manifest_var(frames: &mut [BraceFrame], name: &str, state: ManifestPat
     }
 }
 
+fn push_unique(out: &mut Vec<Blocker>, blocker: Blocker) {
+    if !out.contains(&blocker) {
+        out.push(blocker);
+    }
+}
+
+/// Checks each `#[path]` on a pending item under every configuration of `frame`, queueing
+/// the Rust files it loads
+fn check_path_attrs(
+    file: &Path,
+    pending: &PendingAttrs,
+    frame: &BraceFrame,
+    listed: &BTreeSet<PathBuf>,
+    out: &mut Vec<Blocker>,
+    children: &mut Vec<ChildModule>,
+) {
+    let item_in_test = frame.in_test || pending.test_only;
+    for dirs in &frame.dirs {
+        for attr in &pending.paths {
+            let in_test = item_in_test || attr.test_only || dirs.test_only;
+            let (blk, resolved) = check_resolved_path(
+                file,
+                &dirs.path_dir,
+                &attr.target,
+                attr.line,
+                in_test,
+                listed,
+            );
+            if let Some(blk) = blk {
+                push_unique(out, blk);
+            }
+            if let Some(inside) = resolved
+                && is_rust(&inside)
+            {
+                let child = ChildModule {
+                    file: inside,
+                    in_test,
+                    via_path_attr: true,
+                };
+                if !children.contains(&child) {
+                    children.push(child);
+                }
+            }
+        }
+    }
+}
+
+/// The directories an inline `mod name { ... }` resolves its children against, one per
+/// configuration: an unconditional `#[path]` wins outright, otherwise each conditional
+/// `#[path]` and the default `name` directory (used whenever no condition holds) apply
+fn inline_module_dirs(parent: &[ModDirs], paths: &[PathAttr], name: &str) -> Vec<ModDirs> {
+    let mut dirs = Vec::new();
+    for outer in parent {
+        let mut push = |dir: PathBuf, test_only: bool| {
+            let entry = ModDirs {
+                path_dir: dir.clone(),
+                child_base: dir,
+                test_only: outer.test_only || test_only,
+            };
+            if !dirs.contains(&entry) {
+                dirs.push(entry);
+            }
+        };
+        if let Some(attr) = paths.iter().find(|a| a.unconditional) {
+            push(outer.path_dir.join(&attr.target), attr.test_only);
+            continue;
+        }
+        for attr in paths {
+            push(outer.path_dir.join(&attr.target), attr.test_only);
+        }
+        push(outer.child_base.join(name), false);
+    }
+    dirs
+}
+
+/// The file a plain `mod name;` loads from `child_base`: `name.rs` or `name/mod.rs`, found
+/// in the package list or, when `crate_dir` is given, in the crate's source tree
+fn resolve_module_file(
+    child_base: &Path,
+    name: &str,
+    listed: &BTreeSet<PathBuf>,
+    crate_dir: Option<&Path>,
+) -> Option<PathBuf> {
+    [
+        child_base.join(format!("{name}.rs")),
+        child_base.join(name).join("mod.rs"),
+    ]
+    .iter()
+    .filter_map(|candidate| normalize(candidate))
+    .find(|norm| listed.contains(norm) || crate_dir.is_some_and(|dir| dir.join(norm).is_file()))
+}
+
+/// Scans one source file. `crate_dir`, when given, is the crate's source tree, so a plain
+/// `mod name;` whose file exists there but not in `listed` is reported as left out
 fn scan_file(
     file: &Path,
     text: &str,
     listed: &BTreeSet<PathBuf>,
+    crate_dir: Option<&Path>,
     role: FileRole,
 ) -> (Vec<Blocker>, Vec<ChildModule>) {
     let file_dir = file.parent().unwrap_or(Path::new("")).to_path_buf();
@@ -833,8 +945,11 @@ fn scan_file(
     let tokens = tokenize(text);
     let mut frames = vec![BraceFrame {
         in_test: role.in_test,
-        path_dir: file_dir.clone(),
-        child_base: top_child_base,
+        dirs: vec![ModDirs {
+            path_dir: file_dir.clone(),
+            child_base: top_child_base,
+            test_only: false,
+        }],
         manifest_vars: HashMap::new(),
     }];
 
@@ -857,28 +972,7 @@ fn scan_file(
                                out: &mut Vec<Blocker>,
                                children: &mut Vec<ChildModule>| {
         if let Some(p) = pending.take() {
-            let item_in_test = frame.in_test || p.test_only;
-            for attr in &p.paths {
-                let eff_test = item_in_test || attr.test_only;
-                let (blk, resolved) = check_resolved_path(
-                    file,
-                    &frame.path_dir,
-                    &attr.target,
-                    attr.line,
-                    eff_test,
-                    listed,
-                );
-                out.extend(blk);
-                if let Some(inside) = resolved
-                    && is_rust(&inside)
-                {
-                    children.push(ChildModule {
-                        file: inside,
-                        in_test: eff_test,
-                        via_path_attr: true,
-                    });
-                }
-            }
+            check_path_attrs(file, &p, frame, listed, out, children);
         }
     };
 
@@ -917,7 +1011,7 @@ fn scan_file(
                     paths: Vec::new(),
                     is_item_decl: false,
                     seen_eq: false,
-                    mod_name: None,
+                    module: None,
                 });
                 if entry.at_depth(brace_depth, paren_depth, bracket_depth) {
                     entry.test_only |= effect.marks_test_only;
@@ -968,6 +1062,18 @@ fn scan_file(
                         }
                     }
                 }
+            }
+            // a braced macro call at item or statement position is a whole item with no `;`,
+            // so its outer attributes end with it instead of reaching the next item
+            if open == '{'
+                && pending.as_ref().is_some_and(|p| {
+                    p.at_depth(brace_depth, paren_depth, bracket_depth)
+                        && !p.seen_eq
+                        && !p.is_item_decl
+                })
+            {
+                let cur = frames.last().expect("root frame").clone();
+                flush_pending_paths(&mut pending, &cur, &mut out, &mut children);
             }
             i = close + 1;
             continue;
@@ -1025,11 +1131,14 @@ fn scan_file(
                     paths: Vec::new(),
                     is_item_decl: true,
                     seen_eq: false,
-                    mod_name: None,
+                    module: None,
                 });
                 if entry.at_depth(brace_depth, paren_depth, bracket_depth) && !entry.seen_eq {
                     entry.is_item_decl = true;
-                    entry.mod_name = Some(mod_name.clone());
+                    entry.module = Some(ModDecl {
+                        name: mod_name.clone(),
+                        line: token.line,
+                    });
                 }
             }
 
@@ -1131,13 +1240,16 @@ fn scan_file(
                         }
                         "join" | "push" => {
                             if let Some((arg_str, arg_line)) = extract_path_arg(args) {
-                                let rel = arg_str
-                                    .strip_prefix('/')
-                                    .or_else(|| arg_str.strip_prefix('\\'))
-                                    .unwrap_or(&arg_str);
                                 let next_state = match stmt_manifest.take() {
                                     Some(ManifestPathState::Inside(p)) => {
-                                        match normalize(&p.join(rel)) {
+                                        // a rooted argument replaces the manifest directory
+                                        // instead of extending it
+                                        let joined = if is_rooted(&arg_str) {
+                                            None
+                                        } else {
+                                            normalize(&p.join(&arg_str))
+                                        };
+                                        match joined {
                                             Some(joined) => ManifestPathState::Inside(joined),
                                             None => {
                                                 out.push(make_blocker(
@@ -1199,8 +1311,7 @@ fn scan_file(
                 let parent = frames.last().expect("root frame").clone();
                 let mut next_frame = BraceFrame {
                     in_test: parent.in_test,
-                    path_dir: parent.path_dir.clone(),
-                    child_base: parent.child_base.clone(),
+                    dirs: parent.dirs.clone(),
                     manifest_vars: HashMap::new(),
                 };
                 if let Some(p) = pending.as_ref()
@@ -1209,20 +1320,8 @@ fn scan_file(
                 {
                     let p = pending.take().expect("checked");
                     next_frame.in_test |= p.test_only;
-                    if let Some(mod_name) = p.mod_name {
-                        // inline `mod <name> { ... }`: resolve its `#[path]` (if any) as a directory
-                        let dir = if let Some(attr) = p
-                            .paths
-                            .iter()
-                            .find(|a| a.unconditional)
-                            .or_else(|| p.paths.first())
-                        {
-                            parent.path_dir.join(&attr.target)
-                        } else {
-                            parent.child_base.join(&mod_name)
-                        };
-                        next_frame.path_dir = dir.clone();
-                        next_frame.child_base = dir;
+                    if let Some(module) = &p.module {
+                        next_frame.dirs = inline_module_dirs(&parent.dirs, &p.paths, &module.name);
                     } else {
                         // non-mod item body (`fn`, `struct`, `impl`, match arm `=> { ... }`)
                         let mut dummy = Some(p);
@@ -1276,44 +1375,42 @@ fn scan_file(
                 {
                     let p = pending.take().expect("checked");
                     let cur = frames.last().expect("root frame");
-                    let item_in_test = cur.in_test || p.test_only;
-                    let has_unconditional_path = p.paths.iter().any(|a| a.unconditional);
-                    for attr in &p.paths {
-                        let eff_test = item_in_test || attr.test_only;
-                        let (blk, resolved) = check_resolved_path(
-                            file,
-                            &cur.path_dir,
-                            &attr.target,
-                            attr.line,
-                            eff_test,
-                            listed,
-                        );
-                        out.extend(blk);
-                        if let Some(inside) = resolved
-                            && is_rust(&inside)
-                        {
-                            children.push(ChildModule {
-                                file: inside,
-                                in_test: eff_test,
-                                via_path_attr: true,
-                            });
-                        }
-                    }
-                    if let Some(mod_name) = p.mod_name
-                        && !has_unconditional_path
+                    check_path_attrs(file, &p, cur, listed, &mut out, &mut children);
+                    if let Some(module) = &p.module
+                        && !p.paths.iter().any(|a| a.unconditional)
                     {
-                        for candidate in [
-                            cur.child_base.join(format!("{mod_name}.rs")),
-                            cur.child_base.join(&mod_name).join("mod.rs"),
-                        ] {
-                            if let Some(norm) = normalize(&candidate)
-                                && listed.contains(&norm)
-                            {
-                                children.push(ChildModule {
-                                    file: norm,
-                                    in_test: item_in_test,
-                                    via_path_attr: false,
-                                });
+                        let item_in_test = cur.in_test || p.test_only;
+                        for dirs in &cur.dirs {
+                            let in_test = item_in_test || dirs.test_only;
+                            match resolve_module_file(
+                                &dirs.child_base,
+                                &module.name,
+                                listed,
+                                crate_dir,
+                            ) {
+                                Some(found) if listed.contains(&found) => {
+                                    children.push(ChildModule {
+                                        file: found,
+                                        in_test,
+                                        via_path_attr: false,
+                                    });
+                                }
+                                Some(found) => {
+                                    let target = found.strip_prefix(&file_dir).unwrap_or(&found);
+                                    push_unique(
+                                        &mut out,
+                                        make_blocker(
+                                            file,
+                                            module.line,
+                                            &target.display().to_string(),
+                                            in_test,
+                                            true,
+                                        ),
+                                    );
+                                }
+                                // missing from the source tree too, so the crate fails to build
+                                // before packaging matters
+                                None => {}
                             }
                         }
                     }
@@ -1760,6 +1857,17 @@ fn parse_attr_slice(tokens: &[Token]) -> AttrEffect {
     }
 
     effect
+}
+
+/// Whether `PathBuf::push` or `Path::join` with `path` discards the base path on some host:
+/// a leading `/` or `\`, or a Windows drive prefix such as `C:`
+fn is_rooted(path: &str) -> bool {
+    let mut chars = path.chars();
+    match (chars.next(), chars.next()) {
+        (Some('/' | '\\'), _) => true,
+        (Some(drive), Some(':')) => drive.is_ascii_alphabetic(),
+        _ => false,
+    }
 }
 
 /// Whether a path string climbs above the directory it is joined to
@@ -2431,6 +2539,153 @@ fn main() {
                     line: 9,
                     target: "..".to_owned(),
                 },
+            ]
+        );
+    }
+
+    #[test]
+    fn braced_test_macro_ends_its_attributes() {
+        let listed: BTreeSet<PathBuf> = ["src/lib.rs", "src/test_code.rs"]
+            .into_iter()
+            .map(PathBuf::from)
+            .collect();
+        let text = r#"#[cfg(test)]
+include! { "test_code.rs" }
+
+pub const VALUE: &str = include_str!("../../outside.txt");
+
+#[cfg(test)]
+include! { "../../test_only.rs" }
+#[cfg(test)]
+const T: &str = include_str! { "../../test_text.txt" };
+pub const AFTER: &str = include_str!("../../after.txt");
+"#;
+        assert_eq!(
+            include_blockers(Path::new("src/lib.rs"), text, &listed),
+            vec![
+                Blocker::OutsideCrate {
+                    file: PathBuf::from("src/lib.rs"),
+                    line: 4,
+                    target: "../../outside.txt".to_owned(),
+                },
+                Blocker::TestOnly {
+                    file: PathBuf::from("src/lib.rs"),
+                    line: 7,
+                    target: "../../test_only.rs".to_owned(),
+                },
+                Blocker::TestOnly {
+                    file: PathBuf::from("src/lib.rs"),
+                    line: 9,
+                    target: "../../test_text.txt".to_owned(),
+                },
+                Blocker::OutsideCrate {
+                    file: PathBuf::from("src/lib.rs"),
+                    line: 10,
+                    target: "../../after.txt".to_owned(),
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn conditional_inline_module_path_keeps_the_default_directory() {
+        let listed: BTreeSet<PathBuf> = ["src/lib.rs", "src/test_impl/data.rs"]
+            .into_iter()
+            .map(PathBuf::from)
+            .collect();
+        let text = r#"#[cfg_attr(test, path = "test_impl")]
+mod backend {
+    #[path = "data.rs"]
+    pub mod data;
+}
+"#;
+        assert_eq!(
+            include_blockers(Path::new("src/lib.rs"), text, &listed),
+            vec![Blocker::NotPackaged {
+                file: PathBuf::from("src/lib.rs"),
+                line: 3,
+                target: "data.rs".to_owned(),
+            }]
+        );
+
+        // the test directory is checked too, as test code
+        let listed: BTreeSet<PathBuf> = ["src/lib.rs", "src/backend/data.rs"]
+            .into_iter()
+            .map(PathBuf::from)
+            .collect();
+        assert_eq!(
+            include_blockers(Path::new("src/lib.rs"), text, &listed),
+            vec![Blocker::TestOnly {
+                file: PathBuf::from("src/lib.rs"),
+                line: 3,
+                target: "data.rs".to_owned(),
+            }]
+        );
+    }
+
+    #[test]
+    fn plain_mod_left_out_of_the_package_is_reported() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        std::fs::create_dir_all(dir.path().join("src/nested")).expect("mkdir");
+        std::fs::write(
+            dir.path().join("src/lib.rs"),
+            "mod data;\nmod nested;\n#[cfg(test)]\nmod fixtures;\n",
+        )
+        .expect("write lib");
+        for file in ["src/data.rs", "src/nested/mod.rs", "src/fixtures.rs"] {
+            std::fs::write(dir.path().join(file), "pub const V: bool = true;\n").expect("write");
+        }
+        let listed: BTreeSet<PathBuf> = [PathBuf::from("src/lib.rs")].into();
+        let targets = vec![Target {
+            kind: vec!["lib".to_owned()],
+            src_path: dir.path().join("src/lib.rs"),
+        }];
+        let left_out = |line, target: &str| Blocker::NotPackaged {
+            file: PathBuf::from("src/lib.rs"),
+            line,
+            target: target.to_owned(),
+        };
+        assert_eq!(
+            scan_crate_sources(dir.path(), &targets, &listed),
+            vec![
+                left_out(1, "data.rs"),
+                left_out(2, "nested/mod.rs"),
+                Blocker::TestOnly {
+                    file: PathBuf::from("src/lib.rs"),
+                    line: 4,
+                    target: "fixtures.rs".to_owned(),
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn rooted_push_and_join_leave_the_crate() {
+        let listed: BTreeSet<PathBuf> = ["build.rs", "src/lib.rs"]
+            .into_iter()
+            .map(PathBuf::from)
+            .collect();
+        let text = r#"use std::path::PathBuf;
+fn main() {
+    let mut path = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    path.push("/abs/outside.txt");
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let _ = root.join("\\share\\data.txt");
+    let _ = root.join("C:/data.txt");
+    let _ = root.join("src/lib.rs");
+}
+"#;
+        let outside = |line, target: &str| Blocker::OutsideCrate {
+            file: PathBuf::from("build.rs"),
+            line,
+            target: target.to_owned(),
+        };
+        assert_eq!(
+            include_blockers(Path::new("build.rs"), text, &listed),
+            vec![
+                outside(4, "/abs/outside.txt"),
+                outside(6, "\\share\\data.txt"),
+                outside(7, "C:/data.txt"),
             ]
         );
     }
