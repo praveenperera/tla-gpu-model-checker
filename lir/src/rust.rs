@@ -96,6 +96,22 @@ fn lower_text(src: &str, keep_pruned: bool) -> R<Module> {
         pruned_checks: m.pruned_checks,
         pruned_lowered: keep_pruned,
         init_pruned: m.init_pruned.clone(),
+        // the places of the pruned entries go with their codes, which a lowering that leaves
+        // the checks out drops
+        init_at: {
+            let kept = m.init.len() / usize::try_from(m.words.max(1)).unwrap_or(1);
+            let n = kept + m.init_pruned.len();
+            if m.init_at.is_empty() {
+                Vec::new()
+            } else if m.init_at.len() < n {
+                return Err(format!(
+                    "INIT_AT has {} places for {n} entries",
+                    m.init_at.len()
+                ));
+            } else {
+                m.init_at[..n].to_vec()
+            }
+        },
         pruned_property: if keep_pruned && m.consts.contains_key("PRUNED_PROPERTY") {
             u32_of("PRUNED_PROPERTY")?
         } else {
@@ -551,6 +567,8 @@ struct ModuleCx {
     keep_pruned: bool,
     /// `INIT_PRUNED`'s codes, when the lowering keeps the checks
     init_pruned: Vec<u32>,
+    /// `INIT_AT`: the places in Init's order of `INIT`'s states, then of `INIT_PRUNED`'s
+    init_at: Vec<u32>,
     /// The `trace` module's items, when the lowering keeps the checks
     trace_items: Option<Vec<Item>>,
     /// Set while the trace module's decoders lower: their visitor `v` is dropped like
@@ -952,6 +970,20 @@ impl ModuleCx {
                     _ => return Err("INIT is not an array".into()),
                 }
                 self.init.extend(init);
+                return Ok(());
+            }
+            "INIT_AT" => {
+                let SynExpr::Reference(r) = &*c.expr else {
+                    return Err("INIT_AT is not a slice".into());
+                };
+                let SynExpr::Array(a) = &*r.expr else {
+                    return Err("INIT_AT is not a slice".into());
+                };
+                for e in &a.elems {
+                    let v = self.eval(e, &T::Int(Int::U32))?;
+                    self.init_at
+                        .push(u32::try_from(v).map_err(|_| "an INIT_AT place out of range")?);
+                }
                 return Ok(());
             }
             "INIT_EVAL_ERROR" => {

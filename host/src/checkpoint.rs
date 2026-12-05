@@ -671,7 +671,8 @@ fn load(dir: &Path, id: &Value) -> Result<Loaded> {
     let parse = || -> Option<Loaded> {
         let t = m.get("totals")?;
         let u = |k: &str| t.get(k).and_then(Value::as_u64);
-        let tot = Totals { gen_all: u("generated_all")?, gen_in: u("generated_in_model")?, distinct: u("distinct")?, depth: u("depth")?, widest: u("widest_level")? };
+        let init = u("init").unwrap_or(0);
+        let tot = Totals { init, gen_all: u("generated_all")?, gen_in: u("generated_in_model")?, distinct: u("distinct")?, depth: u("depth")?, widest: u("widest_level")? };
         let data = m.get("data")?.as_str()?;
         if !ours(data) || data.ends_with(".tmp") {
             return None;
@@ -859,7 +860,7 @@ impl Session {
             "data": name,
             "mode": self.mode.name(),
             "identity": self.identity,
-            "totals": {"generated_all": tot.gen_all, "generated_in_model": tot.gen_in, "distinct": tot.distinct, "depth": tot.depth, "widest_level": tot.widest},
+            "totals": {"init": tot.init, "generated_all": tot.gen_all, "generated_in_model": tot.gen_in, "distinct": tot.distinct, "depth": tot.depth, "widest_level": tot.widest},
             "visited": st.visited.iter().map(Segment::to_json).collect::<Vec<_>>(),
             "frontier": fr,
             // a whole number, since a float may not parse back to the bits the checksum saw
