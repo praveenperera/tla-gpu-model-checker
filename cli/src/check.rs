@@ -836,8 +836,10 @@ pub(crate) fn prepare(
         inputs_hit,
     } = match generation {
         Ok(g) => g,
-        // TLC prints what came before the ASSUME it stops on
+        // TLC prints what came before the ASSUME it stops on, unless this mode cannot keep
+        // TLC's Init check order (e.g. --simulate checks invariants before a CONSTRAINT error)
         Err(f) => {
+            refuse_init_cut(opts, f.init_cut)?;
             report.prints = f.prints;
             return Ok(Prep::Done(*f.verdict));
         }
@@ -884,31 +886,7 @@ pub(crate) fn prepare(
     // the generator settled where TLC's search of the initial states stops and left out
     // what follows, which TLC's -continue checks too, and which its -dfid and -simulate,
     // computing all of Init first, partly do
-    let cut = generated.init_cut;
-    let refused = if opts.continue_search && (cut.later_states || cut.later_init) {
-        Some((
-            "--continue",
-            "TLC's -continue goes on to Init's later states, which the model leaves out, as TLC's search stops at an initial state that fails an invariant",
-        ))
-    } else if opts.dfid.is_some() && cut.later_init {
-        Some((
-            "--dfid",
-            "TLC's -dfid computes all of Init first, with prints, writes or checks in its later branches that the model leaves out, as TLC's search stops at an initial state that fails an invariant",
-        ))
-    } else if opts.simulate.is_some() && (cut.later_init || cut.constraint_effects) {
-        Some((
-            "--simulate",
-            "TLC's simulation computes all of Init first, and checks a state's invariants before its CONSTRAINT, so it makes prints, writes or errors the model leaves out, as TLC's search stops at an initial state that fails an invariant",
-        ))
-    } else {
-        None
-    };
-    if let Some((flag, why)) = refused {
-        return Err(
-            Stop::new(StopKind::Generation, format!("unsupported: {why}"))
-                .with_hint(format!("check it without {flag}, or with TLC")),
-        );
-    }
+    refuse_init_cut(opts, generated.init_cut)?;
     report.prints = generated.prints.clone();
     report.overflow_sites = generated.sites.clone();
     report.effects = !generated.effects.is_empty();
@@ -1082,6 +1060,44 @@ pub(crate) fn prepare(
         symmetry_liveness,
         _files: files,
     })))
+}
+
+/// Refuses `--continue`, `--dfid`, or `--simulate` when `cut` says TLC's mode-specific Init
+/// order diverges from the BFS-ordered initial states or CONSTRAINT error the generator settled
+fn refuse_init_cut(
+    opts: &CheckOptions,
+    cut: warpspec_trace::gen_meta::InitCut,
+) -> Result<(), Stop> {
+    let refused = if opts.continue_search && (cut.later_states || cut.later_init) {
+        Some((
+            "--continue",
+            "TLC's -continue goes on to Init's later states, which the model leaves out, as TLC's search stops at an initial state that fails an invariant",
+        ))
+    } else if opts.dfid.is_some() && cut.later_init {
+        Some((
+            "--dfid",
+            "TLC's -dfid computes all of Init first, with prints, writes or checks in its later branches that the model leaves out, as TLC's search stops at an initial state that fails an invariant",
+        ))
+    } else if opts.simulate.is_some() && cut.constraint_error {
+        Some((
+            "--simulate",
+            "TLC's simulation checks an initial state's invariants before its CONSTRAINT, so a CONSTRAINT error on an initial state can hide an invariant failure that --simulate would report first",
+        ))
+    } else if opts.simulate.is_some() && (cut.later_init || cut.constraint_effects) {
+        Some((
+            "--simulate",
+            "TLC's simulation computes all of Init first, and checks a state's invariants before its CONSTRAINT, so it makes prints, writes or errors the model leaves out, as TLC's search stops at an initial state that fails an invariant",
+        ))
+    } else {
+        None
+    };
+    if let Some((flag, why)) = refused {
+        return Err(
+            Stop::new(StopKind::Generation, format!("unsupported: {why}"))
+                .with_hint(format!("check it without {flag}, or with TLC")),
+        );
+    }
+    Ok(())
 }
 
 /// What generating the model reads, owned so that the CPU's generation can run on a thread

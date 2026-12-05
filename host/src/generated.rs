@@ -755,9 +755,17 @@ pub(crate) fn traced<P: Spec>(
     };
     if !t.no_trace {
         let target = trace_target.unwrap_or_else(|| stop.cause.target());
-        let found = exploring_again::<P, _>(threads, |threads| trace::reconstruct::<P>(target, checks, threads, t.trace_limit));
-        match found.and_then(|p| trace::render::<P>(&p, inv, checks)) {
-            Ok(r) => stop.trace = Some(r),
+        let found = exploring_again::<P, _>(threads, |threads| trace::reconstruct_with_counts::<P>(target, checks, threads, t.trace_limit));
+        match found {
+            Ok((p, at)) => {
+                if stop.at.is_none() {
+                    stop.at = at;
+                }
+                match trace::render::<P>(&p, inv, checks) {
+                    Ok(r) => stop.trace = Some(r),
+                    Err(e) => eprintln!("no counterexample trace: {e}"),
+                }
+            }
             Err(e) => eprintln!("no counterexample trace: {e}"),
         }
     }

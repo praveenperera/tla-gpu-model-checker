@@ -10492,8 +10492,10 @@ mod runtime_builtins {
     #[test]
     fn checks_tlc_makes_where_warpspec_does_not_are_refused() {
         for (spec, why) in [
-            ("RuntimeInitInvRegister", "an invariant reads a register"),
-            ("RuntimeInitExists", "an invariant reads a register"),
+            (
+                "RuntimeInitInvRegister",
+                "an invariant the generator cannot evaluate on an initial state",
+            ),
             ("RuntimeInitConRegister", "Init reads a register"),
             ("RuntimeInitPruned", "Init reads a register"),
             (
@@ -10516,6 +10518,29 @@ mod runtime_builtins {
             assert_eq!(out.status.code(), Some(1), "{spec}: {v}");
             let msg = v["error"]["message"].as_str().expect("message");
             assert!(msg.contains(why), "{spec}: {v}");
+            if spec == "RuntimeInitInvRegister" {
+                assert!(
+                    v["error"]["hint"].is_null(),
+                    "invariant-only model should not get a --skip-liveness hint: {v}"
+                );
+            }
+        }
+
+        // RuntimeInitExists settles Inv on x = 0 before Init's next state writes register 1,
+        // matching TLC's exit 12 on x = 0 on both CPU backends
+        for backend in BACKENDS {
+            let out = run(&[
+                "check",
+                "cli/tests/specs/RuntimeInitExists.tla",
+                "--cpu",
+                "--cpu-backend",
+                backend,
+                "--json",
+            ]);
+            let v = json(&out);
+            assert_eq!(out.status.code(), Some(12), "{backend}: {v}");
+            assert_eq!(v["violation"]["property"], "Inv", "{backend}: {v}");
+            assert_eq!(steps(&v), [("Initial predicate", 0)], "{backend}: {v}");
         }
     }
 

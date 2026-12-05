@@ -730,6 +730,10 @@ unsafe extern "C" fn successors(
                     Forwarded::Overflow => unsafe { emit(user, SUCC_OVERFLOW, std::ptr::null()) },
                     // SAFETY: the ABI's emit contract; `t` is one aligned state
                     Forwarded::State(t) => unsafe { emit(user, SUCC_KEPT, t.as_ptr()) },
+                    // SAFETY: the ABI's emit contract; a constrained successor carries no state
+                    Forwarded::Constrained => unsafe {
+                        emit(user, SUCC_CONSTRAINED, std::ptr::null())
+                    },
                     Forwarded::Pruned(code) => {
                         // a failed check is no successor
                         met -= 1;
@@ -851,39 +855,48 @@ enum Event<'a> {
 fn each_event(buf: &StateBuf, mut f: impl FnMut(Event<'_>)) {
     let at = buf.overflow_at().unwrap_or(usize::MAX);
     let mut pruned = buf.pruned().iter().peekable();
-    let mut pruned_until = |f: &mut dyn FnMut(Event<'_>), i: usize, after_overflow: bool| {
-        while let Some(p) =
-            pruned.next_if(|p| p.at < i || (p.at == i && (p.overflows == 0 || after_overflow)))
-        {
-            f(Event::Pruned(p.code));
+    let mut emitted_gen = 0u64;
+    let emit_constrained_to = |f: &mut dyn FnMut(Event<'_>), emitted_gen: &mut u64, target: u64| {
+        let extra = target.saturating_sub(*emitted_gen);
+        for _ in 0..extra {
+            f(Event::Constrained);
         }
+        *emitted_gen = (*emitted_gen).max(target);
     };
-    let overflows = |f: &mut dyn FnMut(Event<'_>)| {
+    let mut pruned_until =
+        |f: &mut dyn FnMut(Event<'_>), emitted_gen: &mut u64, i: usize, after_overflow: bool| {
+            while let Some(p) =
+                pruned.next_if(|p| p.at < i || (p.at == i && (p.overflows == 0 || after_overflow)))
+            {
+                // record the generated successor(s) up to and including this pruned state before
+                // its failure event, matching the rustc sink's generated()-then-pruned() order
+                emit_constrained_to(f, emitted_gen, p.generated);
+                f(Event::Pruned(p.code));
+            }
+        };
+    let overflows = |f: &mut dyn FnMut(Event<'_>), emitted_gen: &mut u64| {
         for _ in 0..buf.overflow_count() {
             f(Event::Overflow);
+            *emitted_gen += 1;
         }
     };
     let mut overflowed = false;
     for (i, t) in buf.states().enumerate() {
-        pruned_until(&mut f, i, overflowed);
+        pruned_until(&mut f, &mut emitted_gen, i, overflowed);
         if i == at {
-            overflows(&mut f);
+            overflows(&mut f, &mut emitted_gen);
             overflowed = true;
-            pruned_until(&mut f, i, true);
+            pruned_until(&mut f, &mut emitted_gen, i, true);
         }
         f(Event::Kept(t));
+        emitted_gen += 1;
     }
-    pruned_until(&mut f, buf.len(), overflowed);
+    pruned_until(&mut f, &mut emitted_gen, buf.len(), overflowed);
     if at >= buf.len() && buf.overflowed() {
-        overflows(&mut f);
+        overflows(&mut f, &mut emitted_gen);
     }
-    pruned_until(&mut f, usize::MAX, true);
-    let rest = buf
-        .generated_count()
-        .saturating_sub(buf.len() as u64 + buf.overflow_count());
-    for _ in 0..rest {
-        f(Event::Constrained);
-    }
+    pruned_until(&mut f, &mut emitted_gen, usize::MAX, true);
+    emit_constrained_to(&mut f, &mut emitted_gen, buf.generated_count());
 }
 
 unsafe extern "C" fn traced_successors(

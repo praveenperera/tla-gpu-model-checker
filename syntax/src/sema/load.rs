@@ -110,6 +110,41 @@ pub(crate) fn load_for_tlc(
     load_with(path, library, Some(TLC_TRACE))
 }
 
+/// All on-disk module file paths resolved while loading `path` with `library`, including
+/// modules found before any parse or semantic error
+pub fn resolved_paths(path: &Path, library: &Library) -> Vec<PathBuf> {
+    let stem = path
+        .file_stem()
+        .map(|stem| stem.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let root_dir = path.parent().map(Path::to_path_buf).unwrap_or_default();
+    let Some(root_src) = read_source(path) else {
+        return Vec::new();
+    };
+    let mut spec = Spec {
+        dirs: library
+            .path()
+            .iter()
+            .map(|dir| match dir {
+                SearchDir::RootDir => root_dir.clone(),
+                SearchDir::Dir(d) => d.clone(),
+            })
+            .collect(),
+        root_src: root_src.clone(),
+        root_path: path.to_path_buf(),
+        modules: library
+            .modules()
+            .map(|(name, src)| (name.to_owned(), src.to_owned()))
+            .collect(),
+        units: Vec::new(),
+        by_name: HashMap::new(),
+        mods: Vec::new(),
+        resolved_files: Vec::new(),
+    };
+    let _ = spec.load(&stem, path, root_src, None);
+    spec.resolved_files
+}
+
 /// `load`, with the root module extending `extra` after the modules it lists
 fn load_with(
     path: &Path,
@@ -150,6 +185,7 @@ fn load_with(
         units: Vec::new(),
         by_name: HashMap::new(),
         mods: Vec::new(),
+        resolved_files: Vec::new(),
     };
     spec.load(&stem, path, root_src, extra)
         .map_err(|error| vec![error])
@@ -208,6 +244,8 @@ struct Spec {
     units: Vec<ParseUnit>,
     by_name: HashMap<Rc<str>, usize>,
     mods: Vec<ModPtr>,
+    /// On-disk files resolved during loading, recorded before parsing so broken modules stay listed
+    resolved_files: Vec<PathBuf>,
 }
 
 /// What the next pass of `loadSpec`'s loop resolves
@@ -328,6 +366,9 @@ impl Spec {
         standard: bool,
         path: Option<PathBuf>,
     ) -> Result<usize, Diagnostic> {
+        if let Some(p) = &path {
+            self.resolved_files.push(p.clone());
+        }
         let name: Rc<str> = Rc::from(name);
         let parsed = if standard {
             parse_standard(&name, &src)

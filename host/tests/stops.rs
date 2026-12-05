@@ -158,11 +158,11 @@ fn deadlock_outranks_a_full_table_in_the_same_level() {
 
 #[test]
 fn failed_initial_invariant_outranks_a_full_table() {
-    // a level table of one slot keeps x = 0, the first initial state, which fails NonZero;
-    // the compact search checks it before reporting the table that x = 1 overflowed
+    // x = 0 fails NonZero and cuts Init before x = 1, so even a level table of one slot
+    // reports NonZero cleanly without overflowing the table
     let (ok, stdout, stderr) = run("trace_initinv", &["--threads", "1", "--compact", "16", "--slots", "1"].map(String::from), &[]);
     assert!(!ok);
-    assert_eq!(error(&stderr).as_deref(), Some("invariant violated: NonZero, table full"), "{stderr}");
+    assert_eq!(error(&stderr).as_deref(), Some("invariant violated: NonZero"), "{stderr}");
     let t = trace(&stdout);
     assert_eq!(t["violation"], serde_json::json!({"kind": "invariant", "name": "NonZero"}), "{t}");
     assert_eq!(t["trace"][0]["vars"]["x"], 0, "{t}");

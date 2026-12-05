@@ -561,19 +561,16 @@ pub fn run<P: Spec>(args: &GenArgs, threads: usize, sim: &SimArgs) -> Result<Val
         })
     };
 
-    // TLC checks initial states one by one in Init order (skipping duplicate fingerprints)
-    // before it walks from any, so the first failing one stops the run whatever the seed,
-    // the CONSTRAINT's pruned ones included
+    // TLC simulation checks every concrete initial state in Init order before walking from
+    // any (without SYMMETRY fingerprint deduplication, unlike BFS), so the first failing one
+    // stops the run whatever the seed, the CONSTRAINT's pruned ones included
     crate::rt::set_thread_level(Some(0));
-    let mut seen_init = std::collections::HashSet::new();
     let (mut code, mut bad) = (0u32, None);
     for s in P::init() {
-        if seen_init.insert(P::fingerprint(s)) {
-            let c = P::invariants_hold(s);
-            if c != 0 {
-                (code, bad) = (c, Some((vec![*s], End::Kept)));
-                break;
-            }
+        let c = P::invariants_hold(s);
+        if c != 0 {
+            (code, bad) = (c, Some((vec![*s], End::Kept)));
+            break;
         }
     }
     if bad.is_none() {
@@ -603,11 +600,15 @@ pub fn run<P: Spec>(args: &GenArgs, threads: usize, sim: &SimArgs) -> Result<Val
             }
         }
         if bad.is_none() {
-            bad = P::meta().init_pruned.iter().enumerate().find_map(|(j, &c)| match PrunedFail::parse::<P>(c) {
-                // the generator refuses a conjunct that is not a constant boolean here, so this one is false
-                PrunedFail::Property { k, .. } => Some((k, Vec::new(), End::PrunedInit(j))),
-                PrunedFail::Invariant(_) | PrunedFail::Truncated => None,
-            });
+            for (j, &c) in P::meta().init_pruned.iter().enumerate() {
+                if let PrunedFail::Property { k, error } = PrunedFail::parse::<P>(c) {
+                    if error.is_some() {
+                        liveness::atom_error::<P>(0, live.init[k].1 + 1, false)?;
+                    }
+                    bad = Some((k, Vec::new(), End::PrunedInit(j)));
+                    break;
+                }
+            }
         }
         if let Some((k, states, end)) = bad {
             let f = Failure { trace_id: 0, fault: Fault::Property(PropertyKind::Initial, k), states, end, regs: Vec::new() };

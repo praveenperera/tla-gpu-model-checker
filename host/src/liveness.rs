@@ -35,7 +35,7 @@ use crate::generated::{
     Fault, GenSink, InitClass, PrunedFail, Spec, check, first_failure, init_error, init_pruned_inv,
     summary,
 };
-use crate::trace::{self, Lasso, PropertyKind, render_action, render_initial_property, render_lasso, render_step_failure};
+use crate::trace::{self, Lasso, PropertyKind, render_action, render_initial_property, render_initial_property_pruned, render_lasso, render_step_failure};
 use crate::{ERR_DEADLOCK, ERR_ENCODING, ERR_INVARIANT, Totals};
 use index::{FpMap, Index};
 use store::{Arr, Column, Mem};
@@ -711,8 +711,8 @@ fn explore<P: Spec>(
     let safety = checks != Checks::Temporal;
     let (err, inv, aerr) = admit::<P>(&mut g, 0, threads, safety, sw)?;
     tot.distinct = g.states() as u64;
-    // the first initial state whose property's state-predicate conjunct fails, among the
-    // states of one list, as TLC checks them before it explores any
+    // the first initial state whose property's state-predicate conjunct fails or raises an
+    // evaluation error, among the states of one list, as TLC checks them before exploring any
     let mut property_fails = |class: InitClass| -> Result<Option<Value>> {
         let violation = |property| Violation {
             status: "property_violated",
@@ -720,35 +720,47 @@ fn explore<P: Spec>(
             property,
             lasso: None,
         };
+        let finish = |name: &'static str, text: Option<&mut Option<String>>, rendered: Option<Result<crate::trace::Rendered>>| -> Value {
+            let mut out = report::<P>(tot, (g.states(), g.edges()), start, violation(name).json(), None, mem);
+            if let (Some(text), Some(rendered)) = (text, rendered) {
+                match rendered {
+                    Ok(r) => {
+                        *text = Some(r.text);
+                        out["trace"] = r.json;
+                    }
+                    Err(e) => eprintln!("no counterexample trace: {e}"),
+                }
+            }
+            out
+        };
         match class {
             InitClass::Kept => {
+                let (pred_err, _) = init_atom_errors::<P>(u64::from(aerr));
+                atom_error::<P>(0, pred_err as u32, true)?;
                 for &s in &g.init {
                     for &(name, a) in P::meta().live.init {
                         if g.state_bit(s, a)? {
                             continue;
                         }
-                        let mut out = report::<P>(tot, (g.states(), g.edges()), start, violation(name).json(), None, mem);
-                        // the failing state is the trace, as TLC prints it and dumps it
-                        if let Some(text) = text.as_deref_mut() {
+                        let rendered = if text.is_some() {
                             let words = g.states.range(s as usize * P::W, (s as usize + 1) * P::W)?;
-                            match render_initial_property::<P>(name, &P::load(&words)) {
-                                Ok(r) => {
-                                    *text = Some(r.text);
-                                    out["trace"] = r.json;
-                                }
-                                Err(e) => eprintln!("no counterexample trace: {e}"),
-                            }
-                        }
-                        return Ok(Some(out));
+                            Some(render_initial_property::<P>(name, &P::load(&words)))
+                        } else {
+                            None
+                        };
+                        return Ok(Some(finish(name, text.as_deref_mut(), rendered)));
                     }
                 }
             }
             InitClass::Pruned => {
-                for &c in P::meta().init_pruned {
-                    if let PrunedFail::Property { k, .. } = PrunedFail::parse::<P>(c) {
-                        // the generator refuses a conjunct that is not a constant boolean here, so this one is false
-                        let v = violation(P::meta().live.init[k].0);
-                        return Ok(Some(report::<P>(tot, (g.states(), g.edges()), start, v.json(), None, mem)));
+                for (j, &c) in P::meta().init_pruned.iter().enumerate() {
+                    if let PrunedFail::Property { k, error } = PrunedFail::parse::<P>(c) {
+                        let (name, a) = P::meta().live.init[k];
+                        if error.is_some() {
+                            atom_error::<P>(0, a + 1, true)?;
+                        }
+                        let rendered = text.is_some().then(|| render_initial_property_pruned::<P>(name, j));
+                        return Ok(Some(finish(name, text.as_deref_mut(), rendered)));
                     }
                 }
             }

@@ -210,6 +210,8 @@ pub struct StateBuf {
     forward: Option<Forward>,
     /// The overflows `forward` has handed on
     forwarded_overflows: u64,
+    /// The generated successors `forward` has handed on
+    forwarded_generated: u64,
     /// The failed checks on pruned successors since the last clear, in order
     pruned: Vec<PrunedAt>,
 }
@@ -222,6 +224,8 @@ pub struct PrunedAt {
     pub at: usize,
     /// The overflows met before it
     pub overflows: u64,
+    /// The total successors generated up to and including this pruned successor
+    pub generated: u64,
     /// The failure's code, as `Sink::pruned` takes it
     pub code: u32,
 }
@@ -233,6 +237,8 @@ pub enum Forwarded<'a> {
     Overflow,
     /// A successor the CONSTRAINT kept
     State(&'a [u64]),
+    /// A successor the CONSTRAINT or ACTION_CONSTRAINT pruned, counted as generated
+    Constrained,
     /// A successor the CONSTRAINT or ACTION_CONSTRAINT pruned failed a check TLC still makes
     /// on it, with this code
     Pruned(u32),
@@ -265,6 +271,7 @@ impl StateBuf {
             store,
             forward: None,
             forwarded_overflows: 0,
+            forwarded_generated: 0,
             pruned: Vec::new(),
         }
     }
@@ -326,6 +333,7 @@ impl StateBuf {
         }
         self.clear();
         self.forwarded_overflows = 0;
+        self.forwarded_generated = 0;
         self.forward = Some(Forward {
             ctx: std::ptr::from_mut(each).cast(),
             each: call::<F>,
@@ -420,15 +428,22 @@ unsafe extern "C" fn pruned_state_buf(sink: *mut Sink, code: u32) {
     let buf = unsafe { &mut *(sink as *mut StateBuf) };
     match buf.forward {
         Some(f) => {
-            // what came before it goes first
+            // what came before it goes first, including the generated count for this pruned state
             // SAFETY: the compiled code calls this only on the sink StateBuf::sink handed out
             unsafe { hand_on(buf, f) };
+            let extra = buf.sink.generated.saturating_sub(buf.forwarded_generated);
+            for _ in 0..extra {
+                // SAFETY: `forward` set `f` from the callback it holds borrowed for the call
+                unsafe { (f.each)(f.ctx, Forwarded::Constrained) };
+            }
+            buf.forwarded_generated = buf.forwarded_generated.max(buf.sink.generated);
             // SAFETY: `forward` set `f` from the callback it holds borrowed for the call
             unsafe { (f.each)(f.ctx, Forwarded::Pruned(code)) };
         }
         None => buf.pruned.push(PrunedAt {
             at: buf.sink.len as usize,
             overflows: buf.sink.overflow,
+            generated: buf.sink.generated,
             code,
         }),
     }
@@ -446,6 +461,7 @@ unsafe fn hand_on(buf: &mut StateBuf, f: Forward) {
     for _ in buf.forwarded_overflows..buf.sink.overflow {
         // SAFETY: `forward` set `f` from the callback it holds borrowed for the call
         unsafe { (f.each)(f.ctx, Forwarded::Overflow) };
+        buf.forwarded_generated += 1;
     }
     buf.forwarded_overflows = buf.sink.overflow;
     for k in 0..buf.sink.len as usize {
@@ -453,6 +469,7 @@ unsafe fn hand_on(buf: &mut StateBuf, f: Forward) {
         let s = unsafe { std::slice::from_raw_parts(buf.sink.states.add(k * words), words) };
         // SAFETY: as above
         unsafe { (f.each)(f.ctx, Forwarded::State(s)) };
+        buf.forwarded_generated += 1;
     }
     buf.sink.len = 0;
 }

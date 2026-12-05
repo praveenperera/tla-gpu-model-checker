@@ -199,3 +199,122 @@ fn a_kept_initial_violation_stops_before_a_later_error() {
         }
     }
 }
+
+/// TLC simulation checks every concrete initial state under SYMMETRY without orbit
+/// deduplication: `x = a \/ x = b` with `Inv == x = a` exits 12 on `x = b` in simulation
+/// while BFS keeps one orbit and passes (3 generated, 1 distinct)
+#[test]
+fn simulation_under_symmetry_checks_every_concrete_initial_state() {
+    let tla = "---- MODULE SimSymmetry ----\n\
+EXTENDS TLC\n\
+CONSTANTS S, a\n\
+VARIABLE x\n\
+Init == x \\in S\n\
+Next == x' = a\n\
+Sym == Permutations(S)\n\
+Inv == x = a\n\
+====\n";
+    let cfg = "CONSTANTS S = {a, b} a = a\n\
+INIT Init\n\
+NEXT Next\n\
+SYMMETRY Sym\n\
+INVARIANT Inv\n\
+CHECK_DEADLOCK FALSE\n";
+    for b in BACKENDS {
+        let (code, v) = check("SimSymmetry", tla, cfg, b, MODES[5]);
+        assert_eq!(code, Some(12), "{b} sim: {v}");
+        assert_eq!(v["violation"]["property"], "Inv", "{b} sim: {v}");
+        assert_eq!(v["trace"][0]["vars"]["x"], "b", "{b} sim: {v}");
+
+        let (code, v) = check("SimSymmetry", tla, cfg, b, &[]);
+        assert_eq!(code, Some(0), "{b} bfs: {v}");
+        assert_eq!(v["stats"]["distinct"], 1, "{b} bfs: {v}");
+        assert_eq!(v["stats"]["generated"], 3, "{b} bfs: {v}");
+    }
+}
+
+/// TLC's BFS and DFID evaluate CONSTRAINT before INVARIANT on an initial state (exit 75),
+/// whereas TLC's `-simulate` checks invariants first (exit 12): warpspec matches TLC on BFS
+/// and DFID and refuses `--simulate` cleanly rather than hiding the invariant violation
+#[test]
+fn simulation_refuses_initial_constraint_error_hiding_invariant() {
+    let cases = [
+        (
+            "SimConstraint",
+            "---- MODULE SimConstraint ----\n\
+EXTENDS TLC\n\
+VARIABLE x\n\
+Init == x = FALSE\n\
+Next == UNCHANGED x\n\
+Inv == x\n\
+Keep == Assert(FALSE, \"constraint error\")\n\
+====\n",
+        ),
+        (
+            "SimLaterConstraint",
+            "---- MODULE SimLaterConstraint ----\n\
+EXTENDS Naturals, TLC\n\
+VARIABLE x\n\
+Init == x \\in 0..1\n\
+Next == UNCHANGED x\n\
+Inv == x = 0\n\
+Keep == IF x = 1 THEN Assert(FALSE, \"late constraint\") ELSE TRUE\n\
+====\n",
+        ),
+    ];
+    let cfg = "INIT Init\nNEXT Next\nCONSTRAINT Keep\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n";
+    for (name, tla) in cases {
+        for b in BACKENDS {
+            for mode in [&[][..], &["--dfid", "5"][..]] {
+                let (code, v) = check(name, tla, cfg, b, mode);
+                assert_eq!(code, Some(75), "{name} {b} {mode:?}: {v}");
+            }
+            let (code, v) = check(name, tla, cfg, b, MODES[5]);
+            assert_eq!(code, Some(1), "{name} {b} sim: {v}");
+            assert_eq!(v["error"]["kind"], "generation", "{name} {b} sim: {v}");
+            assert!(
+                v["error"]["hint"]
+                    .as_str()
+                    .is_some_and(|h| h.contains("--simulate")),
+                "{name} {b} sim: {v}"
+            );
+        }
+    }
+}
+
+/// A pruned initial state whose initial PROPERTY predicate raises an evaluation error stops
+/// with exit 75 (not a false property exit 13), and one where the predicate is false exits 13
+/// with the pruned initial state in the trace
+#[test]
+fn pruned_initial_property_keeps_error_bit_and_trace() {
+    let err_tla = "---- MODULE PrunedPropertyError ----\n\
+EXTENDS Naturals, TLC\n\
+VARIABLE x\n\
+Init == x \\in 0..1\n\
+Next == UNCHANGED x\n\
+Keep == x # 0\n\
+P == IF x = 0 THEN Assert(FALSE, \"predicate error\") ELSE TRUE\n\
+====\n";
+    let false_tla = "---- MODULE PrunedPropertyFalse ----\n\
+EXTENDS Naturals, TLC\n\
+VARIABLE x\n\
+Init == x \\in 0..1\n\
+Next == UNCHANGED x\n\
+Keep == x # 0\n\
+P == x # 0\n\
+====\n";
+    let cfg = "INIT Init\nNEXT Next\nCONSTRAINT Keep\nPROPERTY P\nCHECK_DEADLOCK FALSE\n";
+    for b in BACKENDS {
+        for mode in [&[][..], &["--no-trace"][..]] {
+            let (code, v) = check("PrunedPropertyError", err_tla, cfg, b, mode);
+            assert_eq!(code, Some(75), "err {b} {mode:?}: {v}");
+            assert_eq!(v["result"], "error", "err {b} {mode:?}: {v}");
+        }
+
+        let (code, v) = check("PrunedPropertyFalse", false_tla, cfg, b, &[]);
+        assert_eq!(code, Some(13), "false {b}: {v}");
+        assert_eq!(v["violation"]["kind"], "initial", "false {b}: {v}");
+        assert_eq!(v["violation"]["property"], "P", "false {b}: {v}");
+        assert_eq!(xs(&v), [0], "false {b}: {v}");
+    }
+}

@@ -478,6 +478,7 @@ pub fn generate(
         prints: said.prints,
         effects: said.effects,
         withheld: said.withheld,
+        init_cut: said.init_cut,
     })
 }
 
@@ -492,6 +493,9 @@ pub struct Failed {
     /// Whether `--no-effects` refused a process, or a write before one, that the run
     /// needed the result of, so a run that performs the effects may get further
     pub withheld: bool,
+    /// What Init left out before failing, such as a CONSTRAINT error that hides an initial
+    /// invariant check in `--simulate`
+    pub init_cut: InitCut,
 }
 
 impl From<Verdict> for Failed {
@@ -501,6 +505,7 @@ impl From<Verdict> for Failed {
             prints: Vec::new(),
             effects: Effects::default(),
             withheld: false,
+            init_cut: InitCut::default(),
         }
     }
 }
@@ -511,6 +516,7 @@ struct Said {
     prints: Vec<String>,
     effects: Effects,
     withheld: bool,
+    init_cut: InitCut,
 }
 
 /// [`generate`], with what the run said of the constants collected into `said`
@@ -614,6 +620,7 @@ fn run(
         prints: meta.prints.clone(),
         effects: Effects::of(meta.effects.clone()),
         withheld: meta.withheld,
+        init_cut: meta.init_cut,
     };
     // a generator replaced while it ran may have written another's model, and a failed run's
     // error is this check's verdict as much as a finished run's model

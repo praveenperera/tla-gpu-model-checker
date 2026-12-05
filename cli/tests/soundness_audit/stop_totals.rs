@@ -113,3 +113,106 @@ fn a_violation_reports_the_counts_where_the_search_stopped() {
         );
     }
 }
+
+/// A pruned failing successor before a later Assert (`MixedPruned`) never enters the graph,
+/// so TLC closes with `(generated=2, distinct=1, queue=0, depth=1)`; a plain non-mixed
+/// violation (`PlainViolation`) closes with `(generated=2, distinct=2, queue=0, depth=2)`.
+/// Both CPU backends must match TLC across exact, `--compact`, `--spill`, and `warpspec tlc`
+#[test]
+fn pruned_and_plain_violations_report_tlc_stop_totals() {
+    let cases = [
+        (
+            "MixedPruned",
+            "---- MODULE MixedPruned ----\n\
+EXTENDS Naturals, TLC\n\
+VARIABLE x\n\
+Init == x = 0\n\
+Bad == x = 0 /\\ x' = 1\n\
+Crash == x = 0 /\\ Assert(FALSE, \"later\") /\\ x' = 2\n\
+Next == Bad \\/ Crash\n\
+Inv == x # 1\n\
+Keep == x # 1\n\
+====\n",
+            "INIT Init\nNEXT Next\nCONSTRAINT Keep\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n",
+            [2, 1, 0, 1],
+            "2 states generated, 1 distinct states found, 0 states left on queue.",
+            "The depth of the complete state graph search is 1.",
+        ),
+        (
+            "PlainViolation",
+            "---- MODULE PlainViolation ----\n\
+EXTENDS Naturals\n\
+VARIABLE x\n\
+Init == x = 0\n\
+Next == x' = 1\n\
+Inv == x # 1\n\
+====\n",
+            "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n",
+            [2, 2, 0, 2],
+            "2 states generated, 2 distinct states found, 0 states left on queue.",
+            "The depth of the complete state graph search is 2.",
+        ),
+    ];
+    let modes: [&[&str]; 3] = [
+        &[],
+        &["--compact", "16"],
+        &[
+            "--compact",
+            "16",
+            "--slots",
+            "64",
+            "--spill-ram",
+            "0",
+            "--spill",
+            "SPILL",
+        ],
+    ];
+    for (name, spec, cfg, want, want_line, want_depth) in cases {
+        for b in BACKENDS {
+            for mode in modes {
+                let at = format!("{name} {b} {mode:?}");
+                let dir = tempfile::tempdir().expect("a temp dir");
+                let (p, c) = write_spec(dir.path(), name, spec, cfg);
+                let spill = dir.path().join("spill");
+                let mut args = vec![
+                    "check",
+                    arg(&p),
+                    arg(&c),
+                    "--cpu",
+                    "--cpu-backend",
+                    b,
+                    "--json",
+                ];
+                for a in mode {
+                    args.push(if *a == "SPILL" { arg(&spill) } else { a });
+                }
+                let out = run(&args);
+                let v = json(&out);
+                assert_eq!(out.status.code(), Some(12), "{at}: {v}");
+                assert_eq!(v["violation"]["property"], "Inv", "{at}: {v}");
+                let stop = &v["runner"]["stopped_bfs"];
+                let totals: Vec<Value> = ["generated", "distinct", "queue", "depth"]
+                    .iter()
+                    .map(|k| stop[*k].clone())
+                    .collect();
+                assert_eq!(totals, want.map(Value::from), "{at}: {v}");
+            }
+
+            let dir = tempfile::tempdir().expect("a temp dir");
+            write_spec(dir.path(), name, spec, cfg);
+            let out = Command::new(env!("CARGO_BIN_EXE_warpspec"))
+                .args(["tlc", "-config", &format!("{name}.cfg"), name])
+                .env("WARPSPEC_GEN", generator())
+                .env("WARPSPEC_CACHE_DIR", cache_dir())
+                .env("WARPSPEC_NO_GPU", "1")
+                .env("WARPSPEC_CPU_BACKEND", b)
+                .current_dir(dir.path())
+                .output()
+                .expect("run warpspec tlc");
+            let text = stdout(&out);
+            assert_eq!(out.status.code(), Some(12), "{name} {b}: {text}");
+            assert!(text.contains(want_line), "{name} {b}: {text}");
+            assert!(text.contains(want_depth), "{name} {b}: {text}");
+        }
+    }
+}

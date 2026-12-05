@@ -85,6 +85,10 @@ pub struct InitCut {
     /// Effects the CONSTRAINT made on the failing state, which TLC's simulation never makes,
     /// as it checks a state's invariants before its CONSTRAINT
     pub constraint_effects: bool,
+    /// A CONSTRAINT error on an initial state whose invariants could fail or run effects,
+    /// which TLC's simulation checks before the CONSTRAINT
+    #[serde(default)]
+    pub constraint_error: bool,
 }
 
 /// One thing evaluating the constants did outside the spec and cfg

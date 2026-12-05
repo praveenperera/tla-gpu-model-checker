@@ -544,22 +544,29 @@ pub fn run<P: Spec, D: Dev>(
         }
         out
     };
-    // the first initial state whose property's state-predicate conjunct fails, among the
-    // states of one list, in their order; the host has them, so it checks them here
-    let property_fails = |class: InitClass| -> Option<&'static str> {
+    enum InitProp {
+        Violated(&'static str),
+        Error(u64),
+    }
+    // the first initial state whose property's state-predicate conjunct fails or raises an
+    // evaluation error, among the states of one list, in their order; the host checks them here
+    let property_fails = |class: InitClass| -> Option<InitProp> {
         match class {
             InitClass::Kept => {
                 let mut seen = HashSet::new();
                 let mut bits = vec![0u64; words(P::meta().live.state_atoms)];
                 init.iter().filter(|s| seen.insert(P::fingerprint(s))).find_map(|s| {
                     bits.fill(0);
-                    P::live_state(s, true, &mut bits);
-                    P::meta().live.init.iter().find(|&&(_, a)| bits[a as usize / 64] >> (a % 64) & 1 == 0).map(|&(name, _)| name)
+                    let (pred_err, _) = crate::liveness::init_atom_errors::<P>(u64::from(P::live_state(s, true, &mut bits)));
+                    if pred_err != 0 {
+                        return Some(InitProp::Error(pred_err));
+                    }
+                    P::meta().live.init.iter().find(|&&(_, a)| bits[a as usize / 64] >> (a % 64) & 1 == 0).map(|&(name, _)| InitProp::Violated(name))
                 })
             }
-            // the generator refuses a conjunct that is not a constant boolean here, so this one is false
             InitClass::Pruned => init_pruned.iter().find_map(|&code| match PrunedFail::parse::<P>(code) {
-                PrunedFail::Property { k, .. } => Some(P::meta().live.init[k].0),
+                PrunedFail::Property { k, error: Some(_) } => Some(InitProp::Error(u64::from(P::meta().live.init[k].1) + 1)),
+                PrunedFail::Property { k, error: None } => Some(InitProp::Violated(P::meta().live.init[k].0)),
                 _ => None,
             }),
         }
@@ -568,8 +575,11 @@ pub fn run<P: Spec, D: Dev>(
     // state's, so where the generator found a property failing on a state before any fails
     // an invariant, that property is TLC's verdict
     tot.distinct = c[ctl::STATES];
-    if let Some(name) = P::meta().init_property_first.and_then(property_fails) {
-        return Ok(report(&tot, violation("initial", name), 0, None));
+    if let Some(found) = P::meta().init_property_first.and_then(property_fails) {
+        match found {
+            InitProp::Violated(name) => return Ok(report(&tot, violation("initial", name), 0, None)),
+            InitProp::Error(code) => atom_error::<P>(0, code, true)?,
+        }
     }
     // an invariant's failure comes before an atom's, as TLC checks invariants first, on the
     // initial states CONSTRAINT prunes too
@@ -584,8 +594,11 @@ pub fn run<P: Spec, D: Dev>(
 
     // TLC checks a property's state-predicate conjuncts on the initial states, in their
     // order, before it explores any
-    if let Some(name) = [InitClass::Kept, InitClass::Pruned].into_iter().find_map(property_fails) {
-        return Ok(report(&tot, violation("initial", name), 0, None));
+    if let Some(found) = [InitClass::Kept, InitClass::Pruned].into_iter().find_map(property_fails) {
+        match found {
+            InitProp::Violated(name) => return Ok(report(&tot, violation("initial", name), 0, None)),
+            InitProp::Error(code) => atom_error::<P>(0, code, true)?,
+        }
     }
     // where TLC stops computing the initial states, once their invariants and properties are
     // checked, before it evaluates any other atom on them
