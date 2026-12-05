@@ -137,6 +137,47 @@ fn a_failed_step_stops_the_search_before_a_later_error() {
     }
 }
 
+/// TLC meets x = 1, which fails Second, before x = 2, which fails First, the cfg's earlier
+/// invariant (exit 12, trace x = 0, x = 1); under `LiveSafetyOrderDead.cfg` x = 0's successor
+/// x = 2 fails Check before the initial x = 1 deadlocks (exit 12, trace x = 0, x = 2). The
+/// liveness pass's replay once stopped there and then reported the level's lowest invariant
+/// code or its deadlock: First, and a deadlock at x = 1 (exit 11)
+#[test]
+fn the_liveness_pass_reports_the_safety_failure_it_stops_at() {
+    let regress = repo().join("specs/regress");
+    let spec = regress.join("LiveSafetyOrder.tla");
+    let dir = tempfile::tempdir().expect("temp dir");
+    let spill = dir.path().join("spill");
+    let spill = arg(&spill);
+    let cases = [
+        ("LiveSafetyOrder.cfg", "Second", 1),
+        ("LiveSafetyOrderDead.cfg", "Check", 2),
+    ];
+    for b in BACKENDS {
+        for (cfg, invariant, last) in cases {
+            for extra in [&[][..], &["--spill", spill, "--spill-ram", "0"]] {
+                let cfg_path = regress.join(cfg);
+                let mut args = vec![
+                    "check",
+                    arg(&spec),
+                    arg(&cfg_path),
+                    "--cpu",
+                    "--cpu-backend",
+                    b,
+                    "--json",
+                ];
+                args.extend(extra);
+                let out = run(&args);
+                let v = json(&out);
+                let at = format!("{cfg} {b} {extra:?}: {v}");
+                assert_eq!(out.status.code(), Some(12), "{at}");
+                assert_eq!(v["violation"]["property"], invariant, "{at}");
+                assert_eq!(trace(&v), [json!({"x": 0}), json!({"x": last})], "{at}");
+            }
+        }
+    }
+}
+
 /// The report's distinct and generated counts
 fn totals(v: &Value) -> (u64, u64) {
     let s = &v["stats"];

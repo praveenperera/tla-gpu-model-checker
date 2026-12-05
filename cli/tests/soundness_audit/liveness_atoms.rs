@@ -58,6 +58,49 @@ fn an_error_in_a_fairness_subscript_stops_the_run() {
     }
 }
 
+/// TLC's ENABLED takes each conjunct as an action: `x' = 0` leaves x unchanged, so the walk
+/// moves on to the disjunction, and its second branch divides by zero, TLC's error evaluating
+/// the fairness condition on the initial state (exit 255) whichever PROPERTY the cfg checks.
+/// warpspec stops with an error evaluating it (exit 76) where it once took `x' = 0` as the
+/// witness and passed `Stay` or reported `Reach` violated
+#[test]
+fn a_fairness_witness_walks_on_past_an_unchanged_subscript() {
+    let regress = crate::harness::repo().join("specs/regress");
+    let spec = regress.join("LiveFairWalk.tla");
+    let dir = tempfile::tempdir().expect("temp dir");
+    let spill = dir.path().join("spill");
+    let spill = arg(&spill);
+    for b in BACKENDS {
+        for cfg in ["LiveFairWalk.cfg", "LiveFairWalkPass.cfg"] {
+            for extra in [&[][..], &["--spill", spill, "--spill-ram", "0"]] {
+                let cfg_path = regress.join(cfg);
+                let mut args = vec![
+                    "check",
+                    arg(&spec),
+                    arg(&cfg_path),
+                    "--cpu",
+                    "--cpu-backend",
+                    b,
+                    "--json",
+                ];
+                args.extend(extra);
+                let out = run(&args);
+                let v = json(&out);
+                let at = format!("{cfg} {b} {extra:?}: {v}");
+                assert_eq!(out.status.code(), Some(76), "{at}");
+                assert_eq!(v["result"], "error", "{at}");
+                assert!(v["violation"].is_null(), "{at}");
+                assert!(
+                    v["error"]["message"]
+                        .as_str()
+                        .is_some_and(|m| m.contains("ENABLED <<A>>_v")),
+                    "{at}"
+                );
+            }
+        }
+    }
+}
+
 /// `K` is called within its own first argument, and returns that argument, a state predicate
 const NESTED: &str = r"---- MODULE NestedLevel ----
 VARIABLE x

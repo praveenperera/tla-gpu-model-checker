@@ -37,3 +37,6 @@ mod liveness_atoms;
 
 #[path = "soundness_audit/same_level.rs"]
 mod same_level;
+
+#[path = "soundness_audit/init_effects.rs"]
+mod init_effects;

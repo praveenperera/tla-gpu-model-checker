@@ -1936,6 +1936,18 @@ enum Found {
     Pruned { fx: usize, kept: usize },
 }
 
+/// How a kept initial state's checks come out, judged at generation time
+enum Judged {
+    /// Every invariant and PROPERTY initial predicate holds
+    Holds,
+    /// One fails, a PROPERTY's (`property`) or an invariant's
+    Fails { property: bool },
+    /// One runs TLC's TLCGet, TLCSet, Print or PrintT, which the search runs again
+    Runs(color_eyre::Report),
+    /// One is not constant, so only the search can judge it
+    Unknown(color_eyre::Report),
+}
+
 /// What `order_init_checks` judges the initial states by
 struct InitOrder<'g, 'a> {
     inv_list: &'g [(String, &'a Ast, Env<'a>)],
@@ -1960,10 +1972,13 @@ struct InitOrder<'g, 'a> {
 /// every search, the GPU's included, reports that one, as it would the only failure; under
 /// -continue a pruned state's invariant failure stays listed for the search that notes each,
 /// unless a kept state's PROPERTY failure comes first, after which TLC checks nothing. Where
-/// the first failure is a PROPERTY's, which stops TLC even under -continue, the prints of the
-/// Init branches after it are dropped from `start`. `first_of_orbit` says whether the kept
-/// state of an Init branch is the first of its SYMMETRY orbit judged, which it is asked in
-/// Init's order
+/// the first failure stops TLC, a PROPERTY's always and an invariant's unless under
+/// -continue, the prints of the Init branches after it are dropped from `start`. The search
+/// runs Init's effects before it checks any kept state, so a kept state whose checks run
+/// effects or read registers, with Init effects after it, is refused, since TLC runs them
+/// state by state; so is one whose checks only the search can judge, where a failure would
+/// drop the prints after it. `first_of_orbit` says whether the kept state of an Init branch
+/// is the first of its SYMMETRY orbit judged, which it is asked in Init's order
 fn order_init_checks(
     g: &Gen,
     order: InitOrder,
@@ -1980,17 +1995,14 @@ fn order_init_checks(
         stop,
     } = order;
     let property = |f: &InitFail| matches!(f, InitFail::Property { .. });
-    let prints = start
-        .iter()
-        .any(|x| matches!(x.what, rt::StartKind::Print(_)));
     // a pruned state's failed invariant is the run's only where no kept state before it fails,
     // which a search weighing it with the kept states' by code cannot tell
     let pruned_inv = stop && init_pruned.iter().any(|(f, _)| !property(f));
-    if (live.inits.is_empty() && !pruned_inv) || (init_pruned.is_empty() && !prints) {
+    if start.is_empty() && (init_pruned.is_empty() || (live.inits.is_empty() && !pruned_inv)) {
         return Ok(());
     }
     // whether the check fails on the kept state of Init branch `i`, false or raising
-    let fails = |i: usize, what: &str, env: &Env, p: &Ast| -> Result<bool> {
+    let fails = |i: usize, what: &str, env: &Env, p: &Ast| -> Result<Result<bool, Judged>> {
         let mut cx = Cx {
             init: true,
             when: rt::When::InitState,
@@ -2001,40 +2013,48 @@ fn order_init_checks(
         // it has none and reads no register
         let (held, runs) = g.rt.probe(|| g.ev(&mut cx, env, p));
         let raised = cx.checks.iter().any(|(c, k)| c == "false" && k.raises());
-        let before = "on an initial state the CONSTRAINT keeps, which TLC checks before a later one it prunes that fails";
-        match held {
-            _ if runs => bail!("{what} {before}, runs TLC's TLCGet, TLCSet, Print or PrintT"),
+        let before = "on an initial state the CONSTRAINT keeps, which TLC checks as Init finds it, before Init's later states and effects";
+        Ok(match held {
+            _ if runs => Err(Judged::Runs(eyre!(
+                "{what} {before}, runs TLC's TLCGet, TLCSet, Print or PrintT"
+            ))),
             _ if raised => Ok(true),
             Ok(V::C(CV::Bool(x))) if cx.checks.is_empty() => Ok(!x),
             Ok(V::C(_)) if cx.checks.is_empty() => Ok(true),
             Err(m) if m.starts_with(EVAL_ERROR) => Ok(true),
-            Ok(v) => bail!("{what} {before}, is not a constant boolean: {v:?}"),
-            Err(m) => bail!("{what} {before}: {m}"),
-        }
+            Ok(v) => Err(Judged::Unknown(eyre!(
+                "{what} {before}, is not a constant boolean: {v:?}"
+            ))),
+            Err(m) => Err(Judged::Unknown(eyre!("{what} {before}: {m}"))),
+        })
     };
     // the first failure that kept state fails, a PROPERTY's or an invariant's
-    let judge = |i: usize| -> Result<Option<bool>> {
+    let judge = |i: usize| -> Result<Judged> {
         for (n, p, env) in inv_list {
-            if fails(i, &format!("invariant {n}"), env, p)? {
-                return Ok(Some(false));
+            match fails(i, &format!("invariant {n}"), env, p)? {
+                Ok(false) => {}
+                Ok(true) => return Ok(Judged::Fails { property: false }),
+                Err(j) => return Ok(j),
             }
         }
         for (n, a) in &live.inits {
             let at = &live.state[*a];
-            if fails(i, &format!("PROPERTY {n}"), &at.env, at.ast)? {
-                return Ok(Some(true));
+            match fails(i, &format!("PROPERTY {n}"), &at.env, at.ast)? {
+                Ok(false) => {}
+                Ok(true) => return Ok(Judged::Fails { property: true }),
+                Err(j) => return Ok(j),
             }
         }
-        Ok(None)
+        Ok(Judged::Holds)
     };
     // the first failure: whether it is a PROPERTY's, and the length of `start` there
     let mut first = None;
     for f in found {
         match *f {
             Found::Kept { branch, .. } if !first_of_orbit(branch)? => {}
-            Found::Kept { branch, at, fx } => match judge(branch) {
-                Ok(None) => {}
-                Ok(Some(p)) => {
+            Found::Kept { branch, at, fx } => match judge(branch)? {
+                Judged::Holds => {}
+                Judged::Fails { property: p } => {
                     first = Some((p, fx));
                     // TLC stops at a failed PROPERTY even under -continue, so it checks no
                     // pruned state after it; under -continue it goes on past a failed
@@ -2051,11 +2071,18 @@ fn order_init_checks(
                     }
                     break;
                 }
-                // a pruned state that fails comes later, so TLC's order needs this state's
-                // checks
-                Err(e) if !init_pruned.is_empty() => return Err(e),
-                // only the prints after the first failure are left to settle
-                Err(_) => break,
+                // the search runs the effects of the Init branches after this state before
+                // these checks, where TLC runs them after
+                Judged::Runs(e) if fx < start.len() => return Err(e),
+                // a pruned state that fails comes later, or effects TLC skips once this state
+                // fails, so TLC's order needs this state's checks
+                Judged::Runs(e) | Judged::Unknown(e)
+                    if !init_pruned.is_empty() || (stop && fx < start.len()) =>
+                {
+                    return Err(e);
+                }
+                // nothing after this state is left to settle
+                Judged::Runs(_) | Judged::Unknown(_) => break,
             },
             Found::Pruned { fx, kept } => {
                 first = Some((property(&init_pruned[0].0), fx));
@@ -2070,7 +2097,9 @@ fn order_init_checks(
             }
         }
     }
-    if let Some((true, fx)) = first {
+    if let Some((p, fx)) = first
+        && (p || stop)
+    {
         let mut at = 0;
         start.retain(|x| {
             at += 1;
@@ -2116,6 +2145,10 @@ pub struct Model {
     /// The helpers on sequences wider than two words the staged code calls, which the
     /// model's file defines with those its emission adds
     pub word_helpers: stage::WordHelpers,
+    /// The SPECIFICATION has no `[][Next]_v`, so Next's one slot raises TLC's
+    /// TLC_STATES_AND_NO_NEXT_ACTION on the first state the search expands, which warpspec
+    /// reports with TLC's message rather than as an error computing a successor
+    pub no_next_action: bool,
     /// Whether some slot's primeless forks can count one successor past `stage::MULT_MAX`,
     /// whose copy `successors` checks before raising the count's overflow
     pub wide_forks: bool,
@@ -2889,6 +2922,7 @@ fn new_gen<'a>(
         actions: Default::default(),
         dead_actions: Default::default(),
         quiet_sets: Default::default(),
+        enabled_staged: Default::default(),
         cont: Default::default(),
         rest: Default::default(),
         enabled_sub: Default::default(),
@@ -4241,10 +4275,7 @@ fn compile_staged(
     // which the pass's atoms do not, and checks the steps out of the order a register
     // write would need
     let prints = ops.iter().any(|o| o.name == "Print" || o.name == "PrintT");
-    let acts = !live.step.is_empty()
-        || !live.fair.is_empty()
-        || live.names.iter().any(|n| n.contains("ENABLED"));
-    if live.on() && (g.rt.writes() || (prints && acts)) {
+    if live.on() && (g.rt.writes() || (prints && live.reevaluates_actions)) {
         bail!(
             "{} with liveness PROPERTIES is not supported: TLC's liveness checker evaluates the actions again as it checks steps and ENABLED (--skip-liveness checks safety only)",
             rt::names(&ops)
@@ -4371,6 +4402,7 @@ fn compile_staged(
         sparse: g.sparse.take(),
         sites: stage::SITES.with(|t| t.borrow().0.clone()),
         word_helpers: stage::take_word_helpers(),
+        no_next_action: no_next,
         wide_forks,
     };
     notes.extend(g.builtins.take_notes());
@@ -5503,6 +5535,9 @@ fn run(args: &Args) -> Result<()> {
             "site: {}",
             serde_json::json!({ "id": i + 1, "kind": site.why.name(), "at": site.at, "detail": site.detail })
         );
+    }
+    if model.no_next_action {
+        eprintln!("no-next-action");
     }
     eprintln!(
         "{}: {} words, {} slots, {} initial states, deadlock check {}, {} liveness checks",

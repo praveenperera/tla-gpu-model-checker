@@ -444,6 +444,27 @@ pub const GEN_MODELS: &[GenModel] = &[
         &[],
     ),
     m(
+        "live_safety_order",
+        "regress",
+        "LiveSafetyOrder.tla",
+        "LiveSafetyOrder.cfg",
+        &[],
+    ),
+    m(
+        "live_safety_order_dead",
+        "regress",
+        "LiveSafetyOrder.tla",
+        "LiveSafetyOrderDead.cfg",
+        &[],
+    ),
+    m(
+        "live_fair_walk",
+        "regress",
+        "LiveFairWalk.tla",
+        "LiveFairWalk.cfg",
+        &[],
+    ),
+    m(
         "live_ewd998_atd",
         "../corpus/examples/specifications/ewd998",
         "AsyncTerminationDetection.tla",

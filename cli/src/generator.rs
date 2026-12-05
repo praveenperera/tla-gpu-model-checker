@@ -238,6 +238,10 @@ pub struct Generated {
     /// older than them
     #[serde(default)]
     pub sites: Vec<crate::widen::Site>,
+    /// The SPECIFICATION has no `[][Next]_v` (the `no-next-action` line), so any error the
+    /// search raises computing a successor is TLC's TLC_STATES_AND_NO_NEXT_ACTION
+    #[serde(default)]
+    pub no_next_action: bool,
     /// Time the generator took; zero for a recorded generation
     #[serde(skip)]
     pub seconds: f64,
@@ -518,6 +522,7 @@ fn run(
         .map(crate::widen::Site::parse)
         .collect::<Result<Vec<_>, _>>()
         .map_err(|e| Stop::new(StopKind::Generation, e))?;
+    let no_next_action = text.lines().any(|l| l == "no-next-action");
     Ok(Generated {
         digest: hex(&Sha256::digest(&source)),
         notes,
@@ -529,6 +534,7 @@ fn run(
         actions,
         under_symmetry,
         sites,
+        no_next_action,
         seconds,
         io_record: record.filter(|r| r.is_file()).map(Path::to_path_buf),
     })

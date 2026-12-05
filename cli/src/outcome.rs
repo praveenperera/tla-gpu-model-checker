@@ -141,6 +141,9 @@ pub enum EvalError {
     ActionProperty { property: String, raised: Raised },
     /// Evaluating the cfg's VIEW on an initial state failed (TLC's exit 75)
     InitView,
+    /// The SPECIFICATION has no `[][Next]_v`, which TLC raises on the first state it would
+    /// expand (`EC.TLC_STATES_AND_NO_NEXT_ACTION`, its exit 75)
+    NoNextAction,
     /// Computing the initial states raised an error TLC raises there too, such as
     /// `Tail(<<>>)` or a false Assert in Init, before any initial state (TLC's exit 75)
     Init(String),
@@ -512,6 +515,34 @@ impl std::fmt::Display for Stop {
 }
 
 impl Verdict {
+    /// Whether the search stopped on an error computing a successor that TLC raises too, or a
+    /// `--continue` search found only such errors; an overflow its trace names no site for is
+    /// counted, as a model whose Next is only TLC's error has no other
+    pub fn computing_a_successor_failed(&self) -> bool {
+        match self {
+            Self::Error(e) => matches!(
+                e,
+                EvalError::Next {
+                    raised: Raised::Error,
+                    ..
+                } | EvalError::EncodingOverflow(OverflowSite::Next {
+                    site: None | Some(0),
+                    ..
+                })
+            ),
+            Self::Violations { found, .. } => found.all().iter().all(|f| {
+                matches!(
+                    f.failure,
+                    Failure::Next {
+                        raised: Raised::Error,
+                        ..
+                    } | Failure::EncodingOverflow(None)
+                )
+            }),
+            _ => false,
+        }
+    }
+
     /// TLC's exit code for this result (`EC.ExitStatus`), and 1 when the check stopped for a
     /// reason TLC has no code for
     pub fn exit_code(&self) -> u8 {
@@ -547,7 +578,8 @@ impl Verdict {
                 }
                 | EvalError::Init(_)
                 | EvalError::InitInvariant(_)
-                | EvalError::InitView,
+                | EvalError::InitView
+                | EvalError::NoNextAction,
             ) => 75,
             Self::Error(EvalError::Int { at, .. }) => match at {
                 OverflowAt::Init | OverflowAt::Invariant { initial: true, .. } => 75,
@@ -1100,6 +1132,7 @@ fn traces_error(raw: Option<&Value>, e: &EvalError) -> bool {
         EvalError::Assumption(_)
         | EvalError::Init(_)
         | EvalError::InitView
+        | EvalError::NoNextAction
         | EvalError::Int { .. }
         | EvalError::NumberTooBig { .. } => false,
     }

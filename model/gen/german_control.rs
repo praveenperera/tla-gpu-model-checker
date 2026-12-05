@@ -1858,7 +1858,8 @@ pub mod live {
 
     /// Sets bit k of `out` when state atom k holds in `s`; returns 0, or 1 + the index of
     /// the first atom whose evaluation raised an error. Atoms only initial-state conjuncts
-    /// read are evaluated where `init` is set
+    /// read are evaluated where `init` is set, and there the PROPERTIES' initial predicates
+    /// come first, in their order
     #[inline(always)]
     pub fn state(s: &State, init: bool, out: &mut [u64]) -> u32 {
         0

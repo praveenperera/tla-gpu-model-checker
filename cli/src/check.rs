@@ -276,6 +276,19 @@ fn initial_invariant_error(draft: &mut Draft, verdict: &mut Verdict) {
     }
 }
 
+/// A model whose SPECIFICATION has no `[][Next]_v` stops on the first state it expands, where
+/// TLC raises its own error, with no trace as TLC prints none; Next's only slot raises that
+/// error, so the search failing to compute a successor is it
+fn no_next_action(draft: &mut Draft, verdict: &mut Verdict) {
+    if !draft.no_next_action || !verdict.computing_a_successor_failed() {
+        return;
+    }
+    *verdict = Verdict::Error(EvalError::NoNextAction);
+    draft.trace = None;
+    draft.lasso_trace = None;
+    draft.trace_text = None;
+}
+
 /// Runs a whole check; every failure ends up as the report's verdict. A check that stops on
 /// an encoding overflow computing a successor runs again from scratch with a wider layout
 /// while one holds the value (`widen`), and the report is the last run's
@@ -308,6 +321,7 @@ pub fn run(mut opts: CheckOptions) -> Report {
         };
         let mut after = None;
         let mut verdict = run_into(&opts, &mut draft, &mut after).unwrap_or_else(Verdict::Stopped);
+        no_next_action(&mut draft, &mut verdict);
         let unbuilt = match &verdict {
             Verdict::Stopped(s) if s.kind == StopKind::Generation => Some(s.message.clone()),
             _ => None,
@@ -851,6 +865,7 @@ pub(crate) fn prepare(
         .and_then(|r| SymmetryRun::resolve(r, generated.under_symmetry.as_ref()));
     report.prints = generated.prints.clone();
     report.overflow_sites = generated.sites.clone();
+    report.no_next_action = generated.no_next_action;
     report.effects = !generated.effects.is_empty();
 
     // what keeps the model off its GPU (liveness PROPERTIES, what the lowering refused) sends
@@ -1815,6 +1830,7 @@ mod tests {
             effects: Default::default(),
             under_symmetry: None,
             sites: Vec::new(),
+            no_next_action: false,
             seconds: 0.0,
             io_record: None,
             actions: Vec::new(),

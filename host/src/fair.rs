@@ -21,7 +21,7 @@ use serde_json::{Value, json};
 use crate::liveness::InitFailure;
 use crate::fairstep::{At, Desc, Flags, LiveModel, Need, PrunedCodes, Rec, Sweep, Tally, ctl};
 use crate::generated::{
-    Fault, GenSink, LiveCheck, PrunedFail, Spec, check, first_failure, init_pruned_inv, mask_deadlock, summary,
+    Fault, GenSink, LiveCheck, PrunedFail, SPEC_ERRORS, SafetyStop, Spec, check, first_failure, init_pruned_inv, mask_deadlock, summary,
 };
 use crate::trace::PrunedChecks;
 use crate::{ERR_ENCODING, Totals};
@@ -350,10 +350,10 @@ struct Firsts {
     action: Option<(usize, bool)>,
     /// What the conjunct `action` errs on raised, as `Spec::step_fault` tells it
     action_fault: Option<Fault>,
-    /// Whether a new state's failed invariant, a successor's error, a pruned successor's
-    /// failed check or a deadlock comes before any step fails a conjunct, which TLC then never
-    /// reaches
-    stopped: bool,
+    /// The first of a new state's failed invariant, a successor's error, a pruned successor's
+    /// failed check or a deadlock, where it comes before any step fails a conjunct, which TLC
+    /// then never reaches
+    stopped: Option<SafetyStop>,
     step: u64,
     state: u64,
     /// The successors generated and emitted up to the first failure, and the new states met
@@ -378,13 +378,13 @@ struct FirstSink<'a, P: Spec> {
 impl<P: Spec> FirstSink<'_, P> {
     /// Whether the search met a failure, where TLC stops
     fn failed(&self) -> bool {
-        self.f.action.is_some() || self.f.stopped
+        self.f.action.is_some() || self.f.stopped.is_some()
     }
 
     /// Notes a failure that stops the search, unless one came before it
-    fn stop(&mut self) {
+    fn stop(&mut self, stop: SafetyStop) {
         if !self.failed() {
-            self.f.stopped = true;
+            self.f.stopped = Some(stop);
         }
     }
 
@@ -430,8 +430,9 @@ impl<P: Spec> GenSink<P::St> for FirstSink<'_, P> {
             self.next.push(*t);
             if counted {
                 self.f.distinct += 1;
-                if P::invariants_hold(t) != 0 {
-                    self.stop();
+                let c = P::invariants_hold(t);
+                if c != 0 {
+                    self.stop(SafetyStop::Invariant(c));
                 }
             }
         }
@@ -439,7 +440,7 @@ impl<P: Spec> GenSink<P::St> for FirstSink<'_, P> {
     }
 
     fn overflow(&mut self) {
-        self.stop();
+        self.stop(SafetyStop::Overflow);
     }
 
     fn pruned(&mut self, code: u32) {
@@ -454,7 +455,8 @@ impl<P: Spec> GenSink<P::St> for FirstSink<'_, P> {
                     self.f.action = Some((k, error.is_none()));
                 }
             }
-            PrunedFail::Invariant(_) | PrunedFail::Truncated => self.stop(),
+            PrunedFail::Invariant(c) => self.stop(SafetyStop::Invariant(c)),
+            PrunedFail::Truncated => self.stop(SafetyStop::Overflow),
         }
     }
 }
@@ -501,7 +503,7 @@ fn firsts<P: Spec>(depth: u64, checks: PrunedChecks, deadlock: bool) -> Firsts {
             // the stuttering step first, as the Tarjan pass takes it
             sink.step(s, false);
             if P::successors(s, false, &mut sink) == 0 && deadlock {
-                sink.stop();
+                sink.stop(SafetyStop::Deadlock);
             }
         }
         f = sink.f;
@@ -670,10 +672,14 @@ pub fn run<P: Spec, D: Dev>(
             tot.gen_all = gen_all0 + f.gen_all;
             tot.gen_in = gen_in0 + f.gen_in;
             tot.distinct = hi + f.distinct;
-            // a safety failure names the level's lowest failing invariant code, as the
-            // safety search does
-            if f.action.is_none() {
-                check::<P>(err, inv_code(c[ctl::INV]))?;
+            match (f.stopped, &f.action) {
+                (Some(stop), _) => stop.check::<P>(err, inv_code(c[ctl::INV]))?,
+                (None, Some(_)) => {}
+                (None, None) if err & SPEC_ERRORS != 0 => {
+                    bail!("checker error: the level at depth {} failed where its replay in order did not", tot.depth)
+                }
+                // a capacity error alone
+                (None, None) => check::<P>(err, 0)?,
             }
             replay = Some(f);
         }
@@ -1855,6 +1861,7 @@ mod tests {
     use crate::generated::{
         live_action_order, live_counter, live_counter_action, live_counter_init,
         live_pure_order, live_unfair, live_ewd998_atd, live_review_enabled, live_review_mixed, live_strong,
+        live_fair_walk, live_safety_order, live_safety_order_dead,
         live_strong_only, live_term, live_eachdone, live_weak, pruned_seq_guard_elem,
         pruned_seq_guard_fold, pruned_seq_guard_fork, pruned_seq_prop,
     };
@@ -1957,6 +1964,40 @@ mod tests {
                 distinct: 1,
                 ..Firsts::default()
             }
+        );
+    }
+
+    #[test]
+    fn passes_stop_at_the_first_safety_failure_they_meet() {
+        // x = 0's successor x = 1 fails Second before x = 2 fails First, which the cfg lists
+        // first, and in the Dead cfg x = 0's successor x = 2 fails Check before the initial
+        // x = 1 deadlocks; TLC stops on Second and on Check
+        let stop = |r: Result<Value>| r.unwrap_err().to_string();
+        let live = || crate::liveness::LiveSpill::auto(None).unwrap();
+        assert_eq!(
+            stop(cross::<live_safety_order::Params>(false, 1, 1 << 16, &CAPS, false, true, &live())),
+            "checker error: invariant violated: Second"
+        );
+        // Second is the cfg's second invariant, code 2, met at the level's first successor
+        assert_eq!(
+            firsts::<live_safety_order::Params>(1, PrunedChecks::Checked, true),
+            Firsts {
+                stopped: Some(SafetyStop::Invariant(2)),
+                gen_all: 1,
+                gen_in: 1,
+                distinct: 1,
+                ..Firsts::default()
+            }
+        );
+        assert_eq!(
+            stop(cross::<live_safety_order_dead::Params>(false, 1, 1 << 16, &CAPS, false, true, &live())),
+            "checker error: invariant violated: Check"
+        );
+        // ENABLED A walks past x' = 0, which leaves x unchanged, to the branch that divides by
+        // zero, so both passes stop with TLC's error evaluating the fairness condition
+        assert_eq!(
+            stop(cross::<live_fair_walk::Params>(false, 1, 1 << 16, &CAPS, false, false, &live())),
+            "checker error: error evaluating liveness atom fairness 0 (WF): ENABLED <<A>>_v"
         );
     }
 

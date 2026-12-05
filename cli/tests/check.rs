@@ -10910,7 +10910,11 @@ mod runtime_builtins {
     #[test]
     fn checks_tlc_makes_where_warpspec_does_not_are_refused() {
         for (spec, why) in [
-            ("RuntimeInitInvRegister", "an invariant reads a register"),
+            // the invariant runs its effects on x = 0 before Init's write for x = 1
+            (
+                "RuntimeInitInvRegister",
+                "which TLC checks as Init finds it, before Init's later states and effects",
+            ),
             ("RuntimeInitExists", "an invariant reads a register"),
             ("RuntimeInitConRegister", "Init reads a register"),
             ("RuntimeInitPruned", "Init reads a register"),

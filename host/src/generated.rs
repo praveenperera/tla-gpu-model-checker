@@ -511,6 +511,34 @@ pub(crate) fn check<P: Spec>(err: u64, inv: u32) -> Result<()> {
     }
 }
 
+/// The safety failure a one-worker search meets first in a level, where TLC stops
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SafetyStop {
+    /// A new state, or a successor CONSTRAINT or ACTION_CONSTRAINT prunes, fails the
+    /// invariant with this `invariants_hold` code
+    Invariant(u32),
+    /// A state has no successor, and the run checks deadlock
+    Deadlock,
+    /// A successor leaves the encoding or raises TLC's error, or a pruned successor holds a
+    /// sequence cut short: the run cannot tell yet which TLC meets
+    Overflow,
+}
+
+impl SafetyStop {
+    /// Stops the run on this failure, with `err` and `inv` the level's error bits and lowest
+    /// failing invariant code. A value outside the encoding, an overflow or an invariant's,
+    /// may be the layout's own limit, past which TLC goes on to the level's other failures,
+    /// so it is reported as the level's, which settles it with a wider layout
+    pub(crate) fn check<P: Spec>(self, err: u64, inv: u32) -> Result<()> {
+        let capacity = err & !SPEC_ERRORS;
+        match self {
+            Self::Invariant(code) if !matches!(InvFailure::parse::<P>(code)?, InvFailure::Overflow(_)) => check::<P>(ERR_INVARIANT | capacity, code),
+            Self::Deadlock => check::<P>(ERR_DEADLOCK | capacity, 0),
+            Self::Invariant(_) | Self::Overflow => check::<P>(err, inv),
+        }
+    }
+}
+
 /// `err` with its deadlock bit cleared unless the run checks deadlock: the kernels and the
 /// spilling search find deadlocks as the cfg says, and `--no-deadlock` drops them here
 pub(crate) fn mask_deadlock(err: u64, deadlock: bool) -> u64 {
@@ -1087,6 +1115,9 @@ models! {
     live_action_order => "../../model/gen/live_action_order.rs",
     live_pure_order => "../../model/gen/live_pure_order.rs",
     live_init_order => "../../model/gen/live_init_order.rs",
+    live_safety_order => "../../model/gen/live_safety_order.rs",
+    live_safety_order_dead => "../../model/gen/live_safety_order_dead.rs",
+    live_fair_walk => "../../model/gen/live_fair_walk.rs",
     live_ewd998_atd => "../../model/gen/live_ewd998_atd.rs",
     live_aba_asyn_byz => "../../model/gen/live_aba_asyn_byz.rs",
     trace_pruned => "../../model/gen/trace_pruned.rs",

@@ -958,6 +958,39 @@ fn tool_frames_every_message_as_tlc_does() {
     assert!(!f.iter().any(|(c, ..)| *c == 2219), "{f:#?}");
 }
 
+/// A SPECIFICATION with no `[][Next]_v`: TLC computes the initial states and stops on the
+/// first it would expand with its TLC_STATES_AND_NO_NEXT_ACTION (2115, exit 75), under
+/// -continue too, and frames neither a behavior nor the search's totals. warpspec once
+/// framed a general error evaluating Next (1000) with the behavior and the counts
+#[test]
+fn tool_frames_a_spec_with_no_next_state_action() {
+    for extra in [&[][..], &["-continue"]] {
+        let mut args = vec!["-tool", "-config", "NoNextAction.cfg"];
+        args.extend(extra);
+        args.push("cli/tests/specs/tlc/NoNextAction");
+        let out = tlc(&args);
+        assert_eq!(out.status.code(), Some(75), "{extra:?}");
+        let f = frames(&stdout(&out));
+        let tail: Vec<&(u16, u8, String)> = f.iter().skip_while(|(c, ..)| *c != 2189).collect();
+        let tail_codes: Vec<u16> = tail.iter().map(|(c, ..)| *c).collect();
+        assert_eq!(tail_codes, [2189, 2190, 2115, 2186], "{extra:?} {f:#?}");
+        assert_eq!(
+            (tail[2].1, tail[2].2.as_str()),
+            (
+                1,
+                "No next state actions defined to generate successor states from."
+            ),
+            "{extra:?} {f:#?}"
+        );
+        assert!(
+            tail[1]
+                .2
+                .starts_with("Finished computing initial states: 1 distinct state generated at "),
+            "{extra:?} {f:#?}"
+        );
+    }
+}
+
 /// The codes of `frames`
 fn codes(frames: &[(u16, u8, String)]) -> Vec<u16> {
     frames.iter().map(|(c, ..)| *c).collect()

@@ -33,8 +33,8 @@ use color_eyre::eyre::{Result, bail, eyre};
 use serde_json::{Value, json};
 
 use crate::generated::{
-    Fault, GenSink, PrunedFail, Spec, check, first_failure, init_error, init_pruned_inv,
-    summary,
+    Fault, GenSink, PrunedFail, SafetyStop, Spec, check, first_failure, init_error,
+    init_pruned_inv, summary,
 };
 use crate::trace::{self, Lasso, PropertyKind, render_action, render_initial_property, render_lasso, render_step_failure};
 use crate::{ERR_DEADLOCK, ERR_ENCODING, ERR_INVARIANT, Totals};
@@ -372,9 +372,8 @@ enum Stop<St> {
     /// A step fails a `[][A]_v` conjunct, from this source id
     Action(ActionFail, u32, StepTo<St>),
     /// A new state fails an invariant, a successor leaves the encoding, a pruned successor
-    /// fails a check or a state deadlocks: the level's safety failure, which names the lowest
-    /// failing invariant code as the safety search does
-    Safety,
+    /// fails a check or a state deadlocks
+    Safety(SafetyStop),
 }
 
 /// A level replayed in order up to its first failure, with the counts up to and including it
@@ -423,8 +422,9 @@ impl<P: Spec> GenSink<P::St> for ReplaySink<'_, P> {
         let fp = self.nodes.fp::<P>(t);
         if self.new.contains(&fp) && self.met.insert(fp) {
             self.out.distinct += 1;
-            if P::invariants_hold(t) != 0 {
-                return self.stop(Stop::Safety);
+            let c = P::invariants_hold(t);
+            if c != 0 {
+                return self.stop(Stop::Safety(SafetyStop::Invariant(c)));
             }
         }
         self.bits.fill(0);
@@ -445,7 +445,7 @@ impl<P: Spec> GenSink<P::St> for ReplaySink<'_, P> {
     }
 
     fn overflow(&mut self) {
-        self.stop(Stop::Safety);
+        self.stop(Stop::Safety(SafetyStop::Overflow));
     }
 
     fn pruned(&mut self, code: u32) {
@@ -454,7 +454,8 @@ impl<P: Spec> GenSink<P::St> for ReplaySink<'_, P> {
                 let fail = if error.is_some() { ActionFail::Error(k) } else { ActionFail::Violated(k) };
                 self.stop(Stop::Action(fail, self.cur_id, StepTo::Pruned { code, error }));
             }
-            PrunedFail::Invariant(_) | PrunedFail::Truncated => self.stop(Stop::Safety),
+            PrunedFail::Invariant(c) => self.stop(Stop::Safety(SafetyStop::Invariant(c))),
+            PrunedFail::Truncated => self.stop(Stop::Safety(SafetyStop::Overflow)),
         }
     }
 }
@@ -491,7 +492,7 @@ fn replay_level<P: Spec>(g: &Rec, nodes: Nodes, lo: usize, hi: usize, deadlock: 
             sink.cur = s;
             sink.cur_id = (a + i) as u32;
             if P::successors(&s, false, &mut sink) == 0 && deadlock {
-                sink.stop(Stop::Safety);
+                sink.stop(Stop::Safety(SafetyStop::Deadlock));
             }
             if sink.out.stop.is_some() {
                 break;
@@ -1205,7 +1206,7 @@ fn explore<P: Spec>(
             tot.gen_in = gen_in0 + r.gen_in;
             tot.distinct = (hi as u64) + r.distinct;
             match r.stop {
-                Some(Stop::Safety) => check::<P>(err | ierr, first_failure(iinv, pruned))?,
+                Some(Stop::Safety(stop)) => stop.check::<P>(err | ierr, first_failure(iinv, pruned))?,
                 Some(Stop::Action(f, from, to)) => action = Some((f, from, to)),
                 None => bail!("checker error: the level at depth {} failed where its replay in order did not", tot.depth),
             }

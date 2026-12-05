@@ -426,6 +426,9 @@ pub struct LiveCode {
     /// labels of the state atoms, then the step atoms
     pub names: Vec<String>,
     pub fair: Vec<Fair>,
+    /// Whether TLC's liveness checker evaluates an action again for an atom, so its effects
+    /// run again: a step atom, a fairness condition, or an `ENABLED` a state atom searches
+    pub reevaluates_actions: bool,
     pub inits: Vec<(String, usize)>,
     pub actions: Vec<(String, usize)>,
     /// each check's property name and tableau
@@ -1099,6 +1102,7 @@ impl<'a> Live<'a> {
         let mut cx = Cx::on("s");
         let mut seen: std::collections::HashSet<String> = Default::default();
         let mut state = Vec::new();
+        let enabled_before = g.enabled_staged.get();
         for at in &self.state {
             let first = cx.checks.len();
             cx.check_floor = first;
@@ -1119,6 +1123,11 @@ impl<'a> Live<'a> {
                     let mut base = Cx::on("s");
                     base.no_family = true;
                     base.witness = true;
+                    // TLC searches A with its ENABLED walk, which takes every conjunct as an
+                    // action even once A assigns every variable, so a witness whose step
+                    // leaves v unchanged moves the search on to A's next branch; only the
+                    // first action of a composition switches to the successor walk
+                    base.walk = crate::stage::Walk::Enabled;
                     base.live = true;
                     // an instance substitutes into the action before the ENABLED its code
                     // states sees it, primes excepted, as for `ENABLED` itself
@@ -1287,7 +1296,13 @@ impl<'a> Live<'a> {
                 fair.iter().filter(|f| f.strong).count()
             ));
         }
+        let searches = g.enabled_staged.get() != enabled_before
+            || self
+                .state
+                .iter()
+                .any(|at| matches!(at.kind, AtomKind::Enabled(_)));
         let lc = LiveCode {
+            reevaluates_actions: searches || !used_sp.is_empty() || !fair.is_empty(),
             state_stmts,
             state: used_st.iter().map(|&k| state[k].clone()).collect(),
             step: used_sp.iter().map(|&k| step[k].clone()).collect(),

@@ -1474,7 +1474,11 @@ fn lines(out: &mut Lines, report: &Report, inv: &Invocation, clock: &Clock, live
                 s.generated, s.distinct
             ),
         ));
-    } else if let Some(s) = closing(verdict, draft, searched) {
+    } else if let Some(s) = closing(verdict, draft, searched)
+        // with no next-state action TLC stops on the first state it would expand, before its
+        // search counts one
+        && !matches!(verdict, Verdict::Error(EvalError::NoNextAction))
+    {
         if inv.tool {
             // TLC's final report counts its rates over the whole run
             let minutes = clock
@@ -1843,6 +1847,10 @@ fn failure(
                 } => error(
                     2113,
                     format!("Evaluating action property {property} failed."),
+                ),
+                EvalError::NoNextAction => error(
+                    2115,
+                    "No next state actions defined to generate successor states from.".into(),
                 ),
                 // TLC raises these while it computes a state, as a general error
                 EvalError::EncodingOverflow(OverflowSite::Next { .. })

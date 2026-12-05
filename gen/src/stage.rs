@@ -733,6 +733,9 @@ pub struct Gen<'a> {
     /// Whether `eq` is staged for a caller that raises TLC's errors comparing sets itself,
     /// so it leaves them out (`Gen::same`)
     pub quiet_sets: Cell<bool>,
+    /// How many `ENABLED` expressions have been staged, so a caller can tell whether what it
+    /// staged searches an action
+    pub enabled_staged: Cell<u64>,
     /// whether more conjuncts follow the action being enumerated
     pub cont: Cell<bool>,
     /// the conjuncts that follow the action being enumerated, innermost last, each with its
@@ -12905,6 +12908,7 @@ impl<'a> Gen<'a> {
 
     /// ENABLED A in the current state: some branch of A has its guards hold
     fn enabled(&self, cx: &mut Cx, env: &Env<'a>, a: &'a Ast) -> R<V> {
+        self.enabled_staged.set(self.enabled_staged.get() + 1);
         // the branch enumeration below starts from the current state, so `(ENABLED A)'`
         // would be decided on the wrong state
         if cx.primed {
