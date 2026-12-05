@@ -26,8 +26,9 @@ use std::path::{Path, PathBuf};
 /// What `TLCGet("config")` reports and where file operators resolve relative paths
 #[derive(Clone, Debug)]
 pub struct Config {
-    /// The seed `RandomElement` draws from, which `TLCGet("config").seed` reports
-    pub seed: u64,
+    /// The seed the run gave, which `TLCGet("config").seed` reports and `RandomElement`
+    /// draws from; None when it gave none, where TLC picks one at random
+    pub seed: Option<u64>,
     /// The polynomial TLC fingerprints states with, which `TLCGet("config").fingerprint`
     /// reports; None when the run did not give it, where TLC picks one at random
     pub fingerprint: Option<i64>,
@@ -68,10 +69,18 @@ pub enum Effects {
     Withhold,
 }
 
+impl Config {
+    /// The seed `RandomElement` draws from on constants: the run's, or 0 when it gave none,
+    /// so the generator's runs over the same inputs draw the same values
+    fn draw_seed(&self) -> u64 {
+        self.seed.unwrap_or(0)
+    }
+}
+
 impl Default for Config {
     fn default() -> Self {
         Self {
-            seed: 0,
+            seed: None,
             fingerprint: None,
             workers: NonZeroUsize::MIN,
             deadlock: true,
@@ -88,9 +97,15 @@ impl Default for Config {
 /// Why a field of `TLCGet("config")` the run did not give cannot be read: TLC picks it at
 /// random
 fn unpicked(field: &str) -> String {
+    let (what, option) = match field {
+        "seed" => ("seed", "-seed N".to_string()),
+        _ => (
+            "fingerprint polynomial",
+            format!("-fp N (0 to {})", crate::fp64::POLYS.len() - 1),
+        ),
+    };
     format!(
-        "TLCGet(\"config\").{field}: TLC picks its fingerprint polynomial at random unless the command line gives one, so the value it reports is not known; give warpspec tlc -fp N (0 to {})",
-        crate::fp64::POLYS.len() - 1
+        "TLCGet(\"config\").{field}: TLC picks its {what} at random unless the command line gives one, so the value it reports is not known; give warpspec tlc {option}"
     )
 }
 
@@ -532,7 +547,7 @@ pub const TLC_OPS: &[&str] = &[
 impl Builtins {
     pub fn new(config: Config, order: TlcOrder) -> Self {
         Self {
-            rng: Cell::new(config.seed),
+            rng: Cell::new(config.draw_seed()),
             config,
             order,
             ..Default::default()
@@ -556,7 +571,7 @@ impl Builtins {
     /// definition draws does not depend on which definition the generator evaluates first
     pub fn enter(&self, kind: FrameKind, name: &str) {
         let outer_rng = self.rng.get();
-        let mut h = self.config.seed ^ 0xcbf2_9ce4_8422_2325;
+        let mut h = self.config.draw_seed() ^ 0xcbf2_9ce4_8422_2325;
         for b in name.bytes() {
             h = (h ^ b as u64).wrapping_mul(0x0100_0000_01b3);
         }
@@ -1417,7 +1432,7 @@ impl Builtins {
             // TLC reports its seed and polynomial as the Java longs they are
             (
                 "seed".into(),
-                Some(CV::Str((self.config.seed as i64).to_string())),
+                self.config.seed.map(|s| CV::Str((s as i64).to_string())),
             ),
             ("install".into(), Some(CV::Str(String::new()))),
         ];
@@ -3799,8 +3814,8 @@ mod tests {
             b.leave(true, "ASSUME").unwrap();
             v
         };
-        assert_eq!(draw(7), draw(7));
-        assert_ne!(draw(7), draw(8));
+        assert_eq!(draw(Some(7)), draw(Some(7)));
+        assert_ne!(draw(Some(7)), draw(Some(8)));
 
         let b = Builtins::default();
         let err = b

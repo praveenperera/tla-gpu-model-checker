@@ -105,14 +105,18 @@ pub enum Replay {
 impl Replay {
     /// What counting the predicates (`counted`) proves. When it cannot tell, Init's copies,
     /// all of which TLC computes before its search, still tell whether one fails there, which
-    /// stops TLC before anything else
+    /// stops TLC before anything else; not when TLC stopped on an initial state, past which
+    /// it computed none
     pub fn of(g: &Gen, cfg: &Base, preds: &[Pred], counted: Result<Counts, Uncounted>) -> Self {
         match counted {
             Ok(c) => Replay::Clean(c),
             Err(Uncounted::Stops(s)) => Replay::Stops(s),
+            Err(Uncounted::AtInitStop(why)) => Replay::Unknown(why),
             Err(Uncounted::Inexact(why)) => match init_held(g, cfg, preds) {
                 Err(Uncounted::Stops(s)) => Replay::Stops(s),
-                Ok(_) | Err(Uncounted::Inexact(_)) => Replay::Unknown(why),
+                Ok(_) | Err(Uncounted::Inexact(_) | Uncounted::AtInitStop(_)) => {
+                    Replay::Unknown(why)
+                }
             },
         }
     }
@@ -123,6 +127,10 @@ impl Replay {
 pub enum Uncounted {
     /// What TLC evaluated them on, or their value, is not known
     Inexact(String),
+    /// What TLC evaluated them on is not known, and TLC stopped on an initial state at a
+    /// place in Init's order warpspec does not know, so it may not have computed the copies
+    /// after it
+    AtInitStop(String),
     /// A predicate stops TLC where TLC evaluates it
     Stops(Stop),
 }
@@ -233,7 +241,10 @@ pub fn count(
             return Err(why.into());
         }
         if let Some(why) = v.get("init_violated").and_then(Value::as_str) {
-            return at_init_violation(g, cfg, preds, workers, why);
+            return at_init_violation(g, cfg, preds, workers, why).map_err(|e| match e {
+                Uncounted::Inexact(why) => Uncounted::AtInitStop(why),
+                e => e,
+            });
         }
         if let Some(s) = v.get("s") {
             states.push(State::parse(g, s, models)?);

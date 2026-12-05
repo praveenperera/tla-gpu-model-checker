@@ -98,7 +98,8 @@ Options:
   -simulate [num=N]   walk N random behaviors [default: 10000, where TLC's is unbounded]
   -depth N            with -simulate, the most steps a behavior takes [default: 100]
   -seed N             with -simulate, the seed of every random choice; a search
-                      reports it as the config record's seed
+                      reports it as the config record's seed, and without -seed
+                      refuses to read it, as TLC picks one at random
   -fp N               which of TLC's 131 fingerprint polynomials the config record's
                       fingerprint reports; warpspec fingerprints states its own way, and
                       without -fp refuses to read it, as TLC picks one at random

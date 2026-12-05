@@ -210,10 +210,18 @@ pub fn evaluate(args: &crate::Args, input: &Path) -> Result<()> {
     // first that fails
     let mut stopped = false;
     // a predicate that fails where TLC evaluates it, or prints there, stops TLC there, so
-    // TLC checks nothing after it
-    if let Some(possible::Replay::Stops(s)) = &counts {
-        results.push(possible_stop(&preds, s));
-        stopped = true;
+    // TLC checks nothing after it; where that is not known, neither is whether TLC evaluated
+    // the command line's postconditions or wrote its dumps, so none is
+    match &counts {
+        Some(possible::Replay::Stops(s)) => {
+            results.push(possible_stop(&preds, s));
+            stopped = true;
+        }
+        Some(possible::Replay::Unknown(why)) => {
+            results.push(possible_unknown(&preds, why));
+            stopped = true;
+        }
+        Some(possible::Replay::Clean(_)) | None => {}
     }
     // TLC's command line's postconditions come first, its -dumpTrace files written among
     // them where the command line names them
@@ -269,16 +277,17 @@ pub fn evaluate(args: &crate::Args, input: &Path) -> Result<()> {
         stopped = true;
     }
     for (i, p) in preds.iter().enumerate().filter(|_| !stopped) {
-        let (outcome, message) = match counts.as_ref().expect("counted when there are predicates") {
-            possible::Replay::Unknown(why) => ("unknown", Some(why.clone())),
-            possible::Replay::Stops(_) => unreachable!("stopped above"),
+        let outcome = match counts.as_ref().expect("counted when there are predicates") {
+            possible::Replay::Unknown(_) | possible::Replay::Stops(_) => {
+                unreachable!("stopped above")
+            }
             possible::Replay::Clean(c) if c[i].is_none_or(|n| n == 0) => {
                 printed_counts = Some(possible::printed(&preds, c, |n| g.order.rank(n)));
-                ("false", None)
+                "false"
             }
-            possible::Replay::Clean(_) => ("true", None),
+            possible::Replay::Clean(_) => "true",
         };
-        results.push(json!({"kind": "possible", "name": p.name, "location": p.location, "outcome": outcome, "message": message}));
+        results.push(json!({"kind": "possible", "name": p.name, "location": p.location, "outcome": outcome, "message": null}));
         if outcome != "true" {
             stopped = true;
             break;

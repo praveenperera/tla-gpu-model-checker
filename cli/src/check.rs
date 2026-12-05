@@ -542,7 +542,7 @@ pub(crate) fn prepare(
         runtime::bundled(&cache).map_err(|e| Stop::new(StopKind::Build, format!("{e:#}")))?;
     // every generator run evaluates `TLCGet("config")` as the run reports it
     let flags = GenFlags {
-        seed: opts.simulate.map_or(opts.seed.unwrap_or(0), |s| s.seed),
+        seed: opts.simulate.map_or(opts.seed, |s| Some(s.seed)),
         no_deadlock: opts.no_deadlock,
         ..opts.generator.clone()
     };

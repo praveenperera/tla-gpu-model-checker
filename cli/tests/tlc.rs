@@ -1949,6 +1949,92 @@ fn an_unknown_possible_replay_stops_before_the_search_verdict() {
     }
 }
 
+/// An unknown `_POSSIBLE` replay stops the check before the command line's postconditions
+/// and its -dumpTrace files, which TLC reaches only when no predicate stopped it first, and
+/// a run that stopped on an initial state leaves unknown which of Init's copies TLC
+/// computed. TLC 2026.12.01: ReplayMasked stops on P's Assert at x = 1 (exit 14), with no
+/// postcondition evaluated and no dump written; InitOrdering stops on Inv at x = 0 (exit 12)
+/// before P fails on x = 1
+#[test]
+fn an_unknown_possible_replay_comes_before_the_postconditions_and_dumps() {
+    let unknown = "so whether TLC stopped evaluating it before what the check found is not known\n";
+    for backend in BACKENDS {
+        let work = workdir(&["ReplayMasked.tla", "ReplayMasked.cfg", "AlwaysFalse.tla"]);
+        for extra in [
+            &["-postCondition", "AlwaysFalse!Fail"][..],
+            &["-dumpTrace", "json", "trace.json"],
+        ] {
+            let args = [&["-workers", "1"][..], extra, &["ReplayMasked"]].concat();
+            let out = tlc_on(backend, work.path(), &args);
+            let text = stdout(&out);
+            assert_eq!(out.status.code(), Some(1), "{backend} {extra:?}: {text}");
+            assert!(
+                text.contains(
+                    "Error: _POSSIBLE P: it cannot be evaluated: TLCGet(\"config\").fingerprint"
+                ),
+                "{backend} {extra:?}: {text}"
+            );
+            assert!(text.contains(unknown), "{backend} {extra:?}: {text}");
+            assert!(
+                !text.contains("Postcondition Fail"),
+                "{backend} {extra:?}: {text}"
+            );
+            assert!(
+                !text.contains("CounterExample written"),
+                "{backend} {extra:?}: {text}"
+            );
+            assert!(
+                !work.path().join("trace.json").exists(),
+                "{backend} {extra:?}: {text}"
+            );
+        }
+        let out = tlc_on(
+            backend,
+            &repo(),
+            &["-workers", "1", &format!("{DIR}/InitOrdering")],
+        );
+        let text = stdout(&out);
+        assert_eq!(out.status.code(), Some(1), "{backend}: {text}");
+        assert!(
+            text.contains(&format!("Error: _POSSIBLE P: an initial state fails an invariant, and which initial states TLC computed before it is not known, {unknown}")),
+            "{backend}: {text}"
+        );
+        assert!(!text.contains("later initial state"), "{backend}: {text}");
+    }
+}
+
+/// Without -seed a search's seed is TLC's random pick, so a spec that reads it is refused;
+/// with -seed it reads as TLC's (TLC 2026.12.01: SeedUnset exits 0 under -seed 0, 10 under
+/// -seed 5 and, its seed picked at random, 10 without)
+#[test]
+fn a_seed_tlc_picks_at_random_is_refused() {
+    for backend in BACKENDS {
+        let run = |args: &[&str]| {
+            let spec = format!("{DIR}/SeedUnset");
+            let out = tlc_on(
+                backend,
+                &repo(),
+                &[&["-workers", "1"][..], args, &[spec.as_str()]].concat(),
+            );
+            (out.status.code(), stdout(&out))
+        };
+        let (code, text) = run(&[]);
+        assert_eq!(code, Some(1), "{backend}: {text}");
+        assert!(
+            text.contains("TLCGet(\"config\").seed: TLC picks its seed at random unless the command line gives one, so the value it reports is not known; give warpspec tlc -seed N"),
+            "{backend}: {text}"
+        );
+        let (code, text) = run(&["-seed", "0"]);
+        assert_eq!(code, Some(0), "{backend}: {text}");
+        let (code, text) = run(&["-seed", "5"]);
+        assert_eq!(code, Some(10), "{backend}: {text}");
+        assert!(
+            text.contains("Error: The _POSSIBLE predicate P at line 8, col 6 to line 8, col 41 of module SeedUnset was never witnessed.\n"),
+            "{backend}: {text}"
+        );
+    }
+}
+
 /// Without -fp TLC picks its fingerprint polynomial at random, so a spec that reads it is
 /// refused, while the config record's other fields still read (TLC 2026.11.28: FpDefault
 /// exits 0 under -fp 0, 12 under -fp 1 and either without; FpMode exits 0)

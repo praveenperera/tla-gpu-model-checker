@@ -52,8 +52,9 @@ pub struct GenFlags {
     pub postconditions: Vec<crate::postcondition::Operator>,
     /// The run's seed (`--seed`), as the bits of TLC's Java long: what the constants draw
     /// from and `TLCGet("config").seed` reports, as generated, searched and evaluated after
-    /// the run alike; `check` sets it from the simulation's seed or the search's `-seed`
-    pub seed: u64,
+    /// the run alike; `check` sets it from the simulation's seed or the search's `-seed`, and
+    /// leaves it None for a search without `-seed`, where TLC picks one at random
+    pub seed: Option<u64>,
     /// TLC's `-fp` (`--fp`), which `TLCGet("config").fingerprint` reports; without it TLC
     /// picks one at random, so the generator refuses to read it
     pub fp: Option<FpIndex>,
@@ -98,10 +99,10 @@ impl FpIndex {
 /// The run's settings `TLCGet("config")` reports, which every generator run over the spec
 /// is given so that each evaluates as the others did
 fn run_settings(cmd: &mut Command, flags: &GenFlags) {
-    cmd.arg("--seed")
-        .arg(flags.seed.to_string())
-        .arg("--workers")
-        .arg(flags.workers.0.to_string());
+    cmd.arg("--workers").arg(flags.workers.0.to_string());
+    if let Some(seed) = flags.seed {
+        cmd.arg("--seed").arg(seed.to_string());
+    }
     if let Some(fp) = flags.fp {
         cmd.arg("--fp").arg(fp.get().to_string());
     }
@@ -785,7 +786,7 @@ pub fn input_key(
     part(&read(cfg)?);
     part(
         format!(
-            "{:?} {} {} {:?} {} {:?} {} {}",
+            "{:?} {} {} {:?} {:?} {:?} {} {}",
             flags.ints,
             flags.skip_liveness,
             flags.all_init,

@@ -116,9 +116,10 @@ struct Args {
     #[arg(long)]
     gpu_eligibility: Option<PathBuf>,
     /// The seed `RandomElement` draws from when it is evaluated on constants, which
-    /// `TLCGet("config").seed` reports; the same seed draws the same values
-    #[arg(long, default_value_t = 0)]
-    seed: u64,
+    /// `TLCGet("config").seed` reports; the same seed draws the same values. Without it TLC
+    /// picks one at random, so reading it is refused
+    #[arg(long)]
+    seed: Option<u64>,
     /// TLC's `-fp`: which of TLC's fingerprint polynomials `TLCGet("config").fingerprint`
     /// reports; without it TLC picks one at random, so reading it is refused
     #[arg(long, value_parser = clap::value_parser!(u8).range(0..fp64::POLYS.len() as i64))]

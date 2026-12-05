@@ -7372,7 +7372,7 @@ fn assume_effects_run_on_every_check_and_a_reached_write_stops_the_search() {
     write(
         "Effects.tla",
         "---- MODULE Effects ----\nEXTENDS Naturals, TLC, Json\nVARIABLE x\n\
-         ASSUME PrintT(<<\"seed\", TLCGet(\"config\").seed>>)\n\
+         ASSUME PrintT(<<\"mode\", TLCGet(\"config\").mode>>)\n\
          ASSUME JsonSerialize(\"out.json\", <<1, 2>>)\n\
          ASSUME JsonDeserialize(\"out.json\") = <<1, 2>>\n\
          Init == x = 0\nNext == x' = (x + 1) % 4\n\
@@ -7400,7 +7400,7 @@ fn assume_effects_run_on_every_check_and_a_reached_write_stops_the_search() {
         assert_eq!(v["cache"]["inputs_hit"], false, "{v}");
         assert_eq!(
             v["prints"],
-            serde_json::json!(["<<\"seed\", \"0\">>"]),
+            serde_json::json!(["<<\"mode\", \"bfs\">>"]),
             "{v}"
         );
         assert_eq!(
@@ -11054,13 +11054,13 @@ fn postconditions_read_the_run_s_settings_and_counterexample() {
         "[aril |-> \"0\", deadlock |-> FALSE, depth |-> 7, install |-> \"\", mode |-> \"simulate\", sched |-> \"random\", seed |-> \"42\", traces |-> 4, worker |-> 1]",
         "{v}"
     );
-    // a search's record holds the fingerprint polynomial, which TLC picks at random without
-    // -fp, so it is refused, while its other fields read
+    // a search's record holds the seed and the fingerprint polynomial, which TLC picks at
+    // random without -seed and -fp, so it is refused, while its other fields read
     let (code, _, v) = printed("Post", "PostConfig", &["--threads", "2"]);
     assert_eq!(code, Some(1), "{v}");
     assert!(
         v.to_string()
-            .contains("TLC picks its fingerprint polynomial at random"),
+            .contains("TLC picks its seed at random unless the command line gives one"),
         "{v}"
     );
     let (code, p, v) = printed("Post", "PostConfigFields", &["--threads", "2"]);
