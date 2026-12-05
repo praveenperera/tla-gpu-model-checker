@@ -5251,7 +5251,7 @@ impl<'a> Gen<'a> {
         self.sp_from_values(cx, picked).map(Some)
     }
 
-    fn set_op(&self, cx: &mut Cx, op: &str, a: V, b: V) -> R<V> {
+    pub(crate) fn set_op(&self, cx: &mut Cx, op: &str, a: V, b: V) -> R<V> {
         if Self::any_h(&a, &b) {
             return self.h_set_op(cx, op, &a, &b);
         }
@@ -5400,7 +5400,7 @@ impl<'a> Gen<'a> {
     }
 
     /// A bitset of the elements `dom` lists, each present under its condition
-    fn dom_to_set(&self, cx: &mut Cx, dom: Vec<(CV, V)>) -> R<V> {
+    pub(crate) fn dom_to_set(&self, cx: &mut Cx, dom: Vec<(CV, V)>) -> R<V> {
         let u = Rc::new(Univ::new(dom.iter().map(|(x, _)| x.clone()).collect()));
         let mut bits = vec![V::C(CV::Bool(false)); u.len()];
         for (x, g) in dom {

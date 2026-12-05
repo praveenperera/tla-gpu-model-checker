@@ -50,7 +50,7 @@
 - Comparing sets of functions or records, and the keys of `@@`, raises TLC's error where TLC does.
 - Prints and file writes in constant definitions and `ASSUME`s happen exactly once under the default backend, and an `ASSUME` that calls a Java operator warpspec cannot compute stops as unsupported (exit 1) instead of failing as false.
 - Spec text that spells a generated helper's name no longer breaks the build, and deeply nested expressions no longer overflow the JIT's stack.
-- `TLCGet("-Dtlc2.tool.impl.Tool.cdot")` reads `"true"`, so `MCCRDT` and `MCReplicatedLog` pass their `ASSUME`, and `x' \in A \cup B` with an operand TLC leaves unbuilt, such as a set of tuples, counts repeated members as TLC does.
+- `TLCGet("-Dtlc2.tool.impl.Tool.cdot")` reads `"true"`, so `MCCRDT` and `MCReplicatedLog` pass their `ASSUME`, and `x' \in A \cup B` with an operand TLC leaves unbuilt, such as a set of tuples, counts repeated members and orders them as TLC does, also when a call, `IF`, filter or set difference returns the union. Each operand is evaluated once. A union whose order depends on a variable's set, or on a definition or argument several uses share, stops as unsupported (exit 1).
 
 ## [0.2.1] - 2026-12-03
 
