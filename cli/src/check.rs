@@ -1193,6 +1193,11 @@ fn generate_for(
             usable.then_some((g, model))
         });
     if let Some((generated, model_src)) = recorded {
+        if let Some(id) = generated.generator_id.as_deref() {
+            plan.generator
+                .observe_recorded(id)
+                .map_err(|s| generator::Failed::from(Verdict::from(s)))?;
+        }
         return Ok(Generation {
             files,
             generated,
@@ -1836,6 +1841,7 @@ mod tests {
             effects: Default::default(),
             under_symmetry: None,
             sites: Vec::new(),
+            generator_id: None,
             seconds: 0.0,
             io_record: None,
             actions: Vec::new(),

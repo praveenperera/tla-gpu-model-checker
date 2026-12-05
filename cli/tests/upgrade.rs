@@ -1513,3 +1513,166 @@ fn upgrade_during_a_check_never_changes_its_trace() {
         );
     }
 }
+
+/// A stable `WARPSPEC_GEN` launcher whose underlying generator binary is swapped between model
+/// generation and ALIAS evaluation stops cleanly (exit 1, no trace) on both CPU backends
+#[cfg(unix)]
+#[test]
+fn launcher_swapped_underlying_generator_stops_check_cleanly() {
+    let t = tmp();
+    let spec = harness::repo().join("cli/tests/specs/AliasTraceLen.tla");
+    let alternate = t.path().join("AliasTraceLen.tla");
+    std::fs::write(
+        &alternate,
+        std::fs::read_to_string(&spec)
+            .unwrap()
+            .replace("Len(Trace)", "Len(Trace) + 100"),
+    )
+    .unwrap();
+    let real_gen = harness::generator();
+
+    for backend in ["jit", "rustc"] {
+        let work = t.path().join(format!("work-{backend}"));
+        let bindir = work.join("bin");
+        std::fs::create_dir_all(&bindir).unwrap();
+        let exe = install(&bindir);
+        let gen_path = bindir.join("tla-gpu-gen");
+        std::fs::copy(real_gen, &gen_path).unwrap();
+
+        let ready = work.join("ready");
+        let resume = work.join("resume");
+        let launcher = work.join("launcher");
+        write_exe(
+            &launcher,
+            &format!(
+                "#!/bin/sh\n\
+                 \"{}\" \"$@\"\n\
+                 result=$?\n\
+                 if [ ! -e \"{}\" ]; then\n\
+                   : > \"{}\"\n\
+                   while [ ! -e \"{}\" ]; do sleep 0.02; done\n\
+                 fi\n\
+                 exit \"$result\"\n",
+                gen_path.display(),
+                ready.display(),
+                ready.display(),
+                resume.display(),
+            ),
+        );
+
+        let check = Command::new(&exe)
+            .arg("check")
+            .arg(&spec)
+            .args([
+                "--cpu",
+                "--cpu-backend",
+                backend,
+                "--threads",
+                "1",
+                "--json",
+            ])
+            .args(["--cache-dir"])
+            .arg(harness::cache_dir())
+            .env("WARPSPEC_GEN", &launcher)
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while !ready.exists() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert!(ready.exists(), "launcher did not reach pause on {backend}");
+
+        // swap the underlying generator in `bindir` while the launcher file itself is untouched
+        let replacement = work.join("replacement-gen");
+        write_exe(
+            &replacement,
+            &format!(
+                "#!/bin/sh\n\
+                 case \" $* \" in\n\
+                   *\" --eval-alias \"*) shift; set -- \"{}\" \"$@\" ;;\n\
+                 esac\n\
+                 exec \"{}\" \"$@\"\n",
+                alternate.display(),
+                real_gen.display(),
+            ),
+        );
+        std::fs::rename(&replacement, &gen_path).unwrap();
+        std::fs::write(&resume, "").unwrap();
+
+        let out = check.wait_with_output().unwrap();
+        assert_eq!(out.status.code(), Some(1), "{backend}: {}", text(&out));
+        let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(report["trace"], serde_json::Value::Null, "{}", text(&out));
+        assert!(
+            report.to_string().contains("changed while the check ran"),
+            "{}",
+            text(&out)
+        );
+    }
+}
+
+/// A sibling CLI that starts while an upgrade holds the install lock and replaces both binaries
+/// stops cleanly after acquiring the lock instead of running the new generator
+#[cfg(unix)]
+#[test]
+fn sibling_cli_replaced_before_lock_acquired_stops_cleanly() {
+    let t = tmp();
+    let bindir = t.path().join("bin");
+    std::fs::create_dir_all(&bindir).unwrap();
+    let exe = install(&bindir);
+    let gen_path = bindir.join("tla-gpu-gen");
+    std::fs::copy(harness::generator(), &gen_path).unwrap();
+
+    // hold the exclusive upgrade lock before launching the old sibling CLI
+    let lock_path = bindir.join(".warpspec-upgrade.lock");
+    let lock_file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(&lock_path)
+        .unwrap();
+    lock_file.lock().unwrap();
+
+    let mut check = Command::new(&exe)
+        .arg("check")
+        .arg(harness::repo().join("cli/tests/specs/AliasTraceLen.tla"))
+        .args(["--cpu", "--cpu-backend", "jit", "--threads", "1", "--json"])
+        .args(["--cache-dir"])
+        .arg(harness::cache_dir())
+        .env_remove("WARPSPEC_GEN")
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    // give the child time to block on the shared upgrade lock
+    std::thread::sleep(std::time::Duration::from_millis(250));
+    assert!(
+        check.try_wait().unwrap().is_none(),
+        "sibling CLI did not wait on the upgrade lock"
+    );
+
+    // replace both binaries in `bindir` while holding the exclusive lock, then release it
+    let new_gen = bindir.join("tla-gpu-gen.new");
+    std::fs::copy(harness::generator(), &new_gen).unwrap();
+    std::fs::rename(&new_gen, &gen_path).unwrap();
+    let new_cli = bindir.join("warpspec.new");
+    std::fs::copy(env!("CARGO_BIN_EXE_warpspec"), &new_cli).unwrap();
+    std::fs::rename(&new_cli, &exe).unwrap();
+    drop(lock_file);
+
+    let out = check.wait_with_output().unwrap();
+    assert_eq!(out.status.code(), Some(1), "{}", text(&out));
+    let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(report["trace"], serde_json::Value::Null, "{}", text(&out));
+    assert!(
+        report
+            .to_string()
+            .contains("was replaced before this check acquired the upgrade lock"),
+        "{}",
+        text(&out)
+    );
+}

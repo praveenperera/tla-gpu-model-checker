@@ -919,10 +919,17 @@ struct WorkspaceMembers {
     unresolved: Vec<String>,
 }
 
+/// One npm workspace rule, kept in declaration order so later positive patterns can re-include
+/// a directory an earlier negative pattern excluded
+enum WorkspaceRule {
+    Include(Vec<String>),
+    Exclude(Vec<String>),
+}
+
 fn find_warpspec_workspace_members(root: &Path, patterns: &[String]) -> WorkspaceMembers {
-    // npm matches workspaces with brace expansion, so `packages/{a,b}` names two patterns
-    let mut included = Vec::new();
-    let mut excluded = Vec::new();
+    // npm matches workspaces with brace expansion, so `packages/{a,b}` names two patterns,
+    // and applies inclusions and `!` exclusions in declaration order
+    let mut rules = Vec::new();
     let mut unresolved = Vec::new();
     for raw in patterns {
         let (negated, body) = match raw.strip_prefix('!') {
@@ -934,26 +941,49 @@ fn find_warpspec_workspace_members(root: &Path, patterns: &[String]) -> Workspac
             unresolved.push(raw.clone());
             continue;
         }
-        if negated {
-            excluded.extend(expanded);
-        } else {
-            included.extend(expanded);
+        for pat in expanded {
+            let segs: Vec<String> = normalize_pattern(&pat)
+                .into_iter()
+                .map(str::to_owned)
+                .collect();
+            if segs.is_empty() {
+                continue;
+            }
+            if negated {
+                rules.push(WorkspaceRule::Exclude(segs));
+            } else {
+                rules.push(WorkspaceRule::Include(segs));
+            }
         }
     }
-    let positives: Vec<Vec<&str>> = included
-        .iter()
-        .map(|p| normalize_pattern(p))
-        .filter(|segs| !segs.is_empty())
-        .collect();
-    let negatives: Vec<Vec<&str>> = excluded
-        .iter()
-        .map(|p| normalize_pattern(p))
-        .filter(|segs| !segs.is_empty())
-        .collect();
 
     let mut dirs = BTreeSet::new();
-    for pat in &positives {
-        collect_matching_dirs(root, root, pat, &mut dirs);
+    for rule in &rules {
+        match rule {
+            WorkspaceRule::Include(pat) => {
+                let refs: Vec<&str> = pat.iter().map(String::as_str).collect();
+                collect_matching_dirs(root, root, &refs, &mut dirs);
+            }
+            WorkspaceRule::Exclude(pat) => {
+                let refs: Vec<&str> = pat.iter().map(String::as_str).collect();
+                dirs.retain(|dir| {
+                    let Ok(rel) = dir.strip_prefix(root) else {
+                        return false;
+                    };
+                    let rel_segs: Vec<String> = rel
+                        .components()
+                        .filter_map(|c| match c {
+                            std::path::Component::Normal(s) => {
+                                Some(s.to_string_lossy().into_owned())
+                            }
+                            _ => None,
+                        })
+                        .collect();
+                    let rel_refs: Vec<&str> = rel_segs.iter().map(String::as_str).collect();
+                    !segments_match(&refs, &rel_refs)
+                });
+            }
+        }
     }
 
     let mut selectors = BTreeSet::new();
@@ -969,9 +999,6 @@ fn find_warpspec_workspace_members(root: &Path, patterns: &[String]) -> Workspac
             })
             .collect();
         let rel_refs: Vec<&str> = rel_segs.iter().map(String::as_str).collect();
-        if negatives.iter().any(|neg| segments_match(neg, &rel_refs)) {
-            continue;
-        }
         let Ok(text) = std::fs::read_to_string(dir.join("package.json")) else {
             continue;
         };
@@ -2077,6 +2104,35 @@ struct SwapError {
     intact: bool,
 }
 
+/// What occupies a binary's destination path, inspected without following symlinks so a
+/// dangling symlink is preserved across rollback rather than treated as missing
+enum DestEntry {
+    Missing,
+    Regular,
+    Symlink,
+    Other,
+}
+
+fn inspect_dest(dest: &Path) -> Result<DestEntry, SwapError> {
+    match std::fs::symlink_metadata(dest) {
+        Ok(meta) => {
+            let ft = meta.file_type();
+            if ft.is_symlink() {
+                Ok(DestEntry::Symlink)
+            } else if ft.is_file() {
+                Ok(DestEntry::Regular)
+            } else {
+                Ok(DestEntry::Other)
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(DestEntry::Missing),
+        Err(e) => Err(SwapError {
+            message: format!("inspect {}: {e}", dest.display()),
+            intact: true,
+        }),
+    }
+}
+
 /// Moves `dest` to `backup_path` before renaming `staged` into `dest`, as Windows requires for
 /// a running executable. If the second rename fails, tries to move the backup back and reports
 /// both errors and the backup path when restoration fails too
@@ -2090,14 +2146,21 @@ fn swap_via_backup_with<F>(
 where
     F: FnMut(&Path, &Path) -> std::io::Result<()>,
 {
-    let backup = if dest.exists() {
-        rename(dest, &backup_path).map_err(|e| SwapError {
-            message: format!("move {} aside: {e}", dest.display()),
-            intact: true,
-        })?;
-        Some(backup_path)
-    } else {
-        None
+    let backup = match inspect_dest(dest)? {
+        DestEntry::Missing => None,
+        DestEntry::Regular | DestEntry::Symlink => {
+            rename(dest, &backup_path).map_err(|e| SwapError {
+                message: format!("move {} aside: {e}", dest.display()),
+                intact: true,
+            })?;
+            Some(backup_path)
+        }
+        DestEntry::Other => {
+            return Err(SwapError {
+                message: format!("{} is not a regular file or symlink", dest.display()),
+                intact: true,
+            });
+        }
     };
     if let Err(e) = rename(staged, dest) {
         if let Some(b) = &backup
@@ -2123,26 +2186,46 @@ where
 
 impl Swapped {
     /// Unix renames over `dest` atomically; the old file stays reachable through a hard link
-    /// (or a copy where links fail) so a rollback can put it back
+    /// (or a copy where links fail) and an old symlink (valid or dangling) is copied as a
+    /// symlink so a rollback can put it back intact
     #[cfg(unix)]
     fn install(staged: &Staged) -> Result<Self, SwapError> {
         let dest = &staged.dest;
-        let backup = if dest.is_file() {
-            // a name in this upgrade's own staging directory, so nothing is there to remove
-            let backup = staged.backup.clone();
-            // a copy keeps the old binary's mode, so a rollback leaves it runnable
-            std::fs::hard_link(dest, &backup)
-                .or_else(|_| {
-                    copy_new(dest, &backup)?;
-                    std::fs::set_permissions(&backup, std::fs::metadata(dest)?.permissions())
-                })
-                .map_err(|e| SwapError {
-                    message: format!("keep a copy of {}: {e}", dest.display()),
+        let backup = match inspect_dest(dest)? {
+            DestEntry::Missing => None,
+            DestEntry::Regular => {
+                // a name in this upgrade's own staging directory, so nothing is there to remove
+                let backup = staged.backup.clone();
+                // a copy keeps the old binary's mode, so a rollback leaves it runnable
+                std::fs::hard_link(dest, &backup)
+                    .or_else(|_| {
+                        copy_new(dest, &backup)?;
+                        std::fs::set_permissions(&backup, std::fs::metadata(dest)?.permissions())
+                    })
+                    .map_err(|e| SwapError {
+                        message: format!("keep a copy of {}: {e}", dest.display()),
+                        intact: true,
+                    })?;
+                Some(backup)
+            }
+            DestEntry::Symlink => {
+                let backup = staged.backup.clone();
+                let target = std::fs::read_link(dest).map_err(|e| SwapError {
+                    message: format!("read link {}: {e}", dest.display()),
                     intact: true,
                 })?;
-            Some(backup)
-        } else {
-            None
+                std::os::unix::fs::symlink(&target, &backup).map_err(|e| SwapError {
+                    message: format!("keep a copy of link {}: {e}", dest.display()),
+                    intact: true,
+                })?;
+                Some(backup)
+            }
+            DestEntry::Other => {
+                return Err(SwapError {
+                    message: format!("{} is not a regular file or symlink", dest.display()),
+                    intact: true,
+                });
+            }
         };
         if let Err(e) = std::fs::rename(&staged.path, dest) {
             if let Some(b) = &backup {
@@ -3361,5 +3444,89 @@ mod tests {
             .permissions()
             .mode();
         assert_eq!(mode & 0o777, 0o755);
+    }
+
+    /// npm applies workspace inclusions and `!` exclusions in declaration order, so a later
+    /// positive pattern re-includes a member excluded earlier
+    #[test]
+    fn npm_workspace_reinclude_after_exclusion_matches_in_order() {
+        let t = tempfile::tempdir().unwrap();
+        let ws = t.path().join("repo");
+        let bin_dir = ws.join("node_modules/@warpspec/linux-x64-gnu");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        std::fs::create_dir_all(ws.join("packages/a")).unwrap();
+        std::fs::create_dir_all(ws.join("packages/b")).unwrap();
+        std::fs::write(
+            ws.join("package.json"),
+            r#"{"private":true,"workspaces":["packages/*","!packages/b","packages/b"]}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            ws.join("packages/a/package.json"),
+            r#"{"name":"a","version":"1.0.0","dependencies":{"warpspec":"0.2.1"}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            ws.join("packages/b/package.json"),
+            r#"{"name":"b","version":"1.0.0","dependencies":{"warpspec":"0.2.1"}}"#,
+        )
+        .unwrap();
+        let owner = owner_of(&at(&bin_dir), &env_with(Vec::new()));
+        assert_eq!(
+            owner,
+            Owner::Npm(NpmScope::Workspace {
+                root: ws.clone(),
+                target: WorkspaceTarget::Ambiguous {
+                    includes_root: false,
+                    members: vec!["a".to_owned(), "b".to_owned()],
+                },
+            })
+        );
+        let v = Version::parse("v0.3.0").unwrap();
+        assert_eq!(
+            owner.upgrade_command(Wanted::Tag(&v)),
+            format!(
+                "npm --prefix {} install --workspace=<member> warpspec@0.3.0 (members: a, b)",
+                quote_arg(&ws.to_string_lossy(), cfg!(windows))
+            )
+        );
+    }
+
+    /// A dangling `tla-gpu-gen` symlink is backed up as a symlink and restored intact if the
+    /// CLI swap fails, never deleted on rollback
+    #[cfg(unix)]
+    #[test]
+    fn failed_upgrade_rollback_preserves_dangling_generator_symlink() {
+        let t = tempfile::tempdir().unwrap();
+        let bin_dir = t.path().join("bin");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        let gen_dest = bin_dir.join("tla-gpu-gen");
+        let cli_dest = bin_dir.join("warpspec");
+        // dangling symlink at the generator destination
+        std::os::unix::fs::symlink("target-unavailable", &gen_dest).unwrap();
+        // a directory at the CLI destination forces `Swapped::install` for `warpspec` to fail
+        // after `tla-gpu-gen` has already been swapped in
+        std::fs::create_dir_all(&cli_dest).unwrap();
+
+        let src_dir = t.path().join("src");
+        std::fs::create_dir_all(&src_dir).unwrap();
+        let new_gen = src_dir.join("tla-gpu-gen");
+        let new_cli = src_dir.join("warpspec");
+        std::fs::write(&new_gen, "new-gen").unwrap();
+        std::fs::write(&new_cli, "new-cli").unwrap();
+
+        let lock = InstallLock::acquire(&bin_dir).unwrap();
+        let staging = Staging::create(&lock, &bin_dir).unwrap();
+        let gen_staged = Staged::write(&staging, &new_gen, &gen_dest).unwrap();
+        let cli_staged = Staged::write(&staging, &new_cli, &cli_dest).unwrap();
+
+        let err = install_pair(Some(gen_staged), cli_staged).unwrap_err();
+        assert!(err.contains("nothing was replaced"), "{err}");
+        let meta = std::fs::symlink_metadata(&gen_dest).unwrap();
+        assert!(meta.file_type().is_symlink());
+        assert_eq!(
+            std::fs::read_link(&gen_dest).unwrap(),
+            Path::new("target-unavailable")
+        );
     }
 }

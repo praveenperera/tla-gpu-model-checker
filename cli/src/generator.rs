@@ -232,6 +232,11 @@ pub struct Generated {
     /// older than them
     #[serde(default)]
     pub sites: Vec<crate::widen::Site>,
+    /// Executable identity the generator process reported (`generator-id:` line) when it
+    /// wrote this model, so a cached check still verifies post-search evaluations run the
+    /// same generator binary
+    #[serde(default)]
+    pub generator_id: Option<String>,
     /// Time the generator took; zero for a recorded generation
     #[serde(skip)]
     pub seconds: f64,
@@ -248,12 +253,12 @@ pub fn locate() -> Result<PathBuf, Stop> {
 }
 
 /// Where [`find`] found the generator
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 enum Found {
     /// `$WARPSPEC_GEN`
     Env,
-    /// Beside this executable, where `warpspec upgrade` replaces it
-    Sibling,
+    /// Beside this executable, where `warpspec upgrade` replaces both binaries together
+    Sibling(PathBuf),
     /// On PATH
     Path,
 }
@@ -279,12 +284,10 @@ fn find_relative() -> Result<(PathBuf, Found), Stop> {
     }
 
     let name = format!("tla-gpu-gen{}", std::env::consts::EXE_SUFFIX);
-    if let Some(sibling) = std::env::current_exe()
-        .ok()
-        .and_then(|e| e.parent().map(|d| d.join(&name)))
-        .filter(|p| p.is_file())
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(sibling) = exe.parent().map(|d| d.join(&name)).filter(|p| p.is_file())
     {
-        return Ok((sibling, Found::Sibling));
+        return Ok((sibling, Found::Sibling(exe)));
     }
 
     if let Some(found) = std::env::var_os("PATH").and_then(|paths| {
@@ -308,15 +311,32 @@ fn find_relative() -> Result<(PathBuf, Found), Stop> {
 /// replaces the binaries there
 pub const UPGRADE_LOCK: &str = ".warpspec-upgrade.lock";
 
+/// The executable identity reported by the running generator process (`generator-id:`)
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+enum ProcessIdentity {
+    /// No generator process has completed yet in this check
+    #[default]
+    Unobserved,
+    /// A generator process reported this executable identity
+    Verified(String),
+    /// A generator process ran without reporting a verifiable identity
+    Missing,
+}
+
 /// The generator one check runs for its generation and for every evaluation after its
 /// search, pinned when the check starts. A check whose model came from one generator and
 /// whose trace, POSTCONDITIONs or integer errors another evaluates may answer differently from
-/// TLC, so every run first checks the file is the one pinned, and a changed one stops the check
+/// TLC, so every run first checks the file is the one pinned and every process reports the
+/// same generator identity, and a changed one stops the check
 #[derive(Clone, Debug)]
 pub struct Generator {
     path: PathBuf,
     /// `cache::file_identity` of `path` when the check started
     identity: String,
+    /// Executable identity reported by the generator process itself, shared across every
+    /// generation and post-search evaluation of one check so a launcher cannot silently
+    /// switch underlying generators mid-check
+    process_id: std::sync::Arc<std::sync::Mutex<ProcessIdentity>>,
     /// A shared hold on the upgrade lock in the generator's directory, which keeps
     /// `warpspec upgrade` from replacing it until every clone is dropped; none where that
     /// directory has no lock file and this check cannot create one
@@ -327,16 +347,24 @@ impl Generator {
     /// Finds the generator ([`locate`]) and pins it for one check
     pub fn pin() -> Result<Self, Stop> {
         let (path, found) = find()?;
+        let cli_before = match &found {
+            Found::Sibling(exe) => crate::cache::file_identity(exe),
+            Found::Env | Found::Path => None,
+        };
         // held before the identity is read, so an upgrade either finished first or waits
         let hold = path
             .parent()
-            .and_then(|dir| upgrade_hold(dir, found == Found::Sibling))
+            .and_then(|dir| upgrade_hold(dir, matches!(found, Found::Sibling(_))))
             .map(std::sync::Arc::new);
+        if let Found::Sibling(exe) = &found {
+            verify_sibling_cli(exe, cli_before.as_deref())?;
+        }
         let identity = crate::cache::file_identity(&path)
             .ok_or_else(|| Stop::new(StopKind::Usage, format!("read {}", path.display())))?;
         Ok(Self {
             path,
             identity,
+            process_id: std::sync::Arc::new(std::sync::Mutex::new(ProcessIdentity::Unobserved)),
             _hold: hold,
         })
     }
@@ -351,15 +379,96 @@ impl Generator {
         if crate::cache::file_identity(&self.path).as_deref() == Some(self.identity.as_str()) {
             return Ok(());
         }
-        Err(Stop::new(
+        Err(self.changed_stop())
+    }
+
+    /// Records the generator identity stored with a cached generation so post-search
+    /// evaluations still verify they run the same generator binary
+    pub fn observe_recorded(&self, id: &str) -> Result<(), Stop> {
+        self.observe_process(Some(id.to_string()))
+    }
+
+    fn observe_process(&self, reported: Option<String>) -> Result<(), Stop> {
+        let mut state = self.process_id.lock().unwrap_or_else(|e| e.into_inner());
+        match (&*state, reported) {
+            (ProcessIdentity::Unobserved, Some(id)) => {
+                *state = ProcessIdentity::Verified(id);
+                Ok(())
+            }
+            (ProcessIdentity::Unobserved, None) => {
+                *state = ProcessIdentity::Missing;
+                Ok(())
+            }
+            (ProcessIdentity::Verified(prev), Some(id)) if *prev == id => Ok(()),
+            (ProcessIdentity::Missing, None) => Ok(()),
+            _ => Err(self.changed_stop()),
+        }
+    }
+
+    fn verify_process(&self, reported: Option<String>) -> Result<(), Stop> {
+        let mut state = self.process_id.lock().unwrap_or_else(|e| e.into_inner());
+        match (&*state, reported) {
+            (ProcessIdentity::Verified(prev), Some(id)) if *prev == id => Ok(()),
+            (ProcessIdentity::Unobserved, Some(id)) => {
+                *state = ProcessIdentity::Verified(id);
+                Ok(())
+            }
+            (ProcessIdentity::Missing, _) | (_, None) => Err(Stop::new(
+                StopKind::Usage,
+                format!(
+                    "{} did not report a verifiable generator identity, so this check cannot confirm post-search evaluation ran the same generator",
+                    self.path.display()
+                ),
+            )
+            .with_hint(format!(
+                "install the tla-gpu-gen released with this warpspec ({REINSTALL}), or point WARPSPEC_GEN at it"
+            ))),
+            (ProcessIdentity::Verified(_), Some(_)) => Err(self.changed_stop()),
+        }
+    }
+
+    fn changed_stop(&self) -> Stop {
+        Stop::new(
             StopKind::Usage,
             format!(
                 "{} changed while the check ran, so the generator that wrote the model can no longer evaluate its results",
                 self.path.display()
             ),
         )
-        .with_hint("run the check again once the install or upgrade that replaced it is done"))
+        .with_hint("run the check again once the install or upgrade that replaced it is done")
     }
+}
+
+/// Verifies after acquiring the sibling install lock that this running `warpspec` process is
+/// still the binary installed at `exe`. If an upgrade replaced both binaries while this
+/// process started or waited on the lock, stop rather than pairing the old CLI with the new
+/// generator
+fn verify_sibling_cli(exe: &Path, before: Option<&str>) -> Result<(), Stop> {
+    let same_path_identity =
+        before.is_some() && crate::cache::file_identity(exe).as_deref() == before;
+    #[cfg(target_os = "linux")]
+    let same_running_inode = {
+        use std::os::unix::fs::MetadataExt;
+        match (std::fs::metadata("/proc/self/exe"), std::fs::metadata(exe)) {
+            (Ok(running), Ok(installed)) => {
+                running.dev() == installed.dev() && running.ino() == installed.ino()
+            }
+            _ => false,
+        }
+    };
+    #[cfg(not(target_os = "linux"))]
+    let same_running_inode = true;
+    if same_path_identity && same_running_inode {
+        return Ok(());
+    }
+    Err(Stop::new(
+        StopKind::Usage,
+        format!(
+            "{} was replaced before this check acquired the upgrade lock, so this warpspec no longer matches the installed generator",
+            exe.display()
+        ),
+    )
+    .with_hint("run the check again with the installed warpspec"))
 }
 
 /// A shared lock on `dir`'s upgrade lock file: an existing one, or for the install this
@@ -547,11 +656,12 @@ fn run(
     // what another generator writes is read wrong, as when an overflow's site is taken for an
     // error TLC raises, so nothing it says is read; one that refused a flag printed nothing
     contract(bin, &stderr)?;
+    let reported_id = reported_generator_id(&stderr);
     // a generator replaced while it ran may have written another's model
     generator.verify()?;
     let stderr: String = stderr
         .lines()
-        .filter(|l| !l.starts_with("contract: "))
+        .filter(|l| !l.starts_with("contract: ") && !l.starts_with(GENERATOR_ID))
         .map(|l| format!("{l}\n"))
         .collect();
     if !output.status.success() {
@@ -561,6 +671,7 @@ fn run(
             Ints::Default | Ints::Bits(_) => v,
         });
     }
+    generator.observe_process(reported_id.clone())?;
 
     let notes = text
         .lines()
@@ -615,8 +726,22 @@ fn run(
         actions,
         under_symmetry,
         sites,
+        generator_id: reported_id,
         seconds,
         io_record: record.filter(|r| r.is_file()).map(Path::to_path_buf),
+    })
+}
+
+/// The prefix of the generator's line naming its running executable identity
+const GENERATOR_ID: &str = "generator-id: ";
+
+/// Reads the `generator-id:` line `--contract` asks the generator to print beside `contract:`
+fn reported_generator_id(stderr: &str) -> Option<String> {
+    strip_ansi(stderr).lines().find_map(|l| {
+        l.strip_prefix(GENERATOR_ID)
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+            .map(str::to_string)
     })
 }
 
@@ -745,12 +870,15 @@ impl AfterCheck {
         // what another generator answers is not this check's, nor is one replaced as it ran
         contract(bin, &stderr).map_err(EvalFailure::Generator)?;
         self.generator.verify().map_err(EvalFailure::Generator)?;
+        self.generator
+            .verify_process(reported_generator_id(&stderr))
+            .map_err(EvalFailure::Generator)?;
         if output.status.success() {
             return Ok(());
         }
         let stderr: String = stderr
             .lines()
-            .filter(|l| !l.starts_with("contract: "))
+            .filter(|l| !l.starts_with("contract: ") && !l.starts_with(GENERATOR_ID))
             .map(|l| format!("{l}\n"))
             .collect();
         Err(EvalFailure::Failed(
