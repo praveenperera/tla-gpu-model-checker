@@ -22,10 +22,15 @@ enum Site {
     Invariant(String),
 }
 
-/// Rewrites `verdict`, and the trace's heading in `draft`, as TLC's integer overflow when that
-/// is the error TLC raises at the trace's last state
-pub fn apply(run: &AfterCheck, draft: &mut Draft, verdict: &mut Verdict) {
-    let site = match &*verdict {
+/// Whether `verdict` is an error [`apply`] may find TLC's integer overflow behind, so a
+/// check that ends otherwise never needs the generator for it
+pub fn applies(verdict: &Verdict) -> bool {
+    site(verdict).is_some()
+}
+
+/// Where the error `verdict` reports was raised, when TLC's integer overflow may be behind it
+fn site(verdict: &Verdict) -> Option<Site> {
+    Some(match verdict {
         Verdict::Error(
             EvalError::EncodingOverflow(OverflowSite::Next { action, .. })
             | EvalError::Next {
@@ -38,7 +43,15 @@ pub fn apply(run: &AfterCheck, draft: &mut Draft, verdict: &mut Verdict) {
         Verdict::Error(EvalError::Invariant(n) | EvalError::InitInvariant(n)) => {
             Site::Invariant(n.clone())
         }
-        _ => return,
+        _ => return None,
+    })
+}
+
+/// Rewrites `verdict`, and the trace's heading in `draft`, as TLC's integer overflow when that
+/// is the error TLC raises at the trace's last state
+pub fn apply(run: &AfterCheck, draft: &mut Draft, verdict: &mut Verdict) {
+    let Some(site) = site(verdict) else {
+        return;
     };
     let Some(steps) = draft.trace.as_ref().and_then(Value::as_array) else {
         return;

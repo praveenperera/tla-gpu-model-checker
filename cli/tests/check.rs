@@ -1901,11 +1901,16 @@ fn cuda_oxide_refuses_a_model_with_pruned_checks() {
     assert_eq!(off["outcome"], "refused", "{v}");
     assert_eq!(off["blockers"][0]["kind"], "pruned_checks", "{v}");
     assert_eq!(off["blockers"][0]["reason"], reason, "{v}");
+    // the default backend never runs cargo or rustc, so it never takes cuda-oxide
     let (code, v) = run(&[]);
     assert_eq!(code, Some(12), "{v}");
     assert_eq!(v["backend"], "cpu", "{v}");
     assert_eq!(v["gpu_ineligible"]["outcome"], "cpu_fallback", "{v}");
-    assert_eq!(v["gpu_ineligible"]["blockers"][0]["reason"], reason, "{v}");
+    assert_eq!(
+        v["gpu_ineligible"]["blockers"][0]["reason"],
+        "WARPSPEC_CUDA_BACKEND=oxide builds the model with cargo and rustc, which the default backend never runs",
+        "{v}"
+    );
     // the backend took the stand-ins for cuda-oxide, and built nothing with them
     assert!(!calls.exists(), "{:?}", std::fs::read_to_string(&calls));
 }
@@ -10594,10 +10599,8 @@ mod runtime_builtins {
                 "may fail on a successor the CONSTRAINT prunes",
             ),
             ("RuntimeInitKeptInvSet", "Init reads a register"),
-            (
-                "RuntimeBoundInvariantSet",
-                "on a successor a CONSTRAINT bound prunes",
-            ),
+            // an invariant's TLCSet that a later branch of Next reads
+            ("RuntimeBoundInvariantSet", "writes one that Next reads"),
             (
                 "RuntimeActionConstraintSet",
                 "only on a successor the CONSTRAINT keeps",

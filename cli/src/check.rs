@@ -281,6 +281,29 @@ fn initial_invariant_error(draft: &mut Draft, verdict: &mut Verdict) {
 /// while one holds the value (`widen`), and the report is the last run's. Tier 0's cold
 /// check runs once, before the first compiled run, and its fallback takes only what the
 /// last compiled run left: a refusal, or an overflow no wider layout settled
+/// Stops a compiled run on an error computing a successor where the model's CONSTRAINT or
+/// ACTION_CONSTRAINT may have raised it: the runner reports it as Next's error with the trace
+/// up to the state before, where TLC traces the successor it evaluated and exits by the kind
+/// of error (255 for a division by zero), so the check stops rather than answer unlike TLC,
+/// and the default backend hands it to tier 0. TLC's simulator traces only the states before
+/// it, as the runner does
+fn untraced_constraint_error(draft: &mut Draft, verdict: &mut Verdict) {
+    if !(draft.constraint_raises
+        && draft.mode != Mode::Simulate
+        && matches!(verdict, Verdict::Error(EvalError::Next { .. })))
+    {
+        return;
+    }
+    draft.trace = None;
+    draft.trace_text = None;
+    *verdict = Verdict::Stopped(Stop::new(
+        StopKind::Generation,
+        "the compiled model stopped on an error computing a successor, which its CONSTRAINT \
+         or ACTION_CONSTRAINT may have raised: TLC traces that successor and exits by the kind \
+         of error, which the compiled model cannot, so it gives no verdict",
+    ));
+}
+
 pub fn run(mut opts: CheckOptions) -> Report {
     let start = Instant::now();
     // TLC's integer overflow is told from the failing state, and a POSTCONDITION reads the
@@ -314,6 +337,9 @@ pub fn run(mut opts: CheckOptions) -> Report {
             Ran::Settled(v) => (v, false),
             Ran::Compiled(v) => (v, true),
         };
+        if compiled {
+            untraced_constraint_error(&mut draft, &mut verdict);
+        }
         let unbuilt = match &verdict {
             Verdict::Stopped(s) if compiled && s.kind == StopKind::Generation => {
                 Some(s.message.clone())
@@ -762,6 +788,7 @@ fn check_options(opts: &CheckOptions) -> Result<(), Stop> {
         ));
     }
     diagnostics_conflict(opts)?;
+    spill_conflict(opts)?;
     let state_dump = opts.diagnostics.dump.as_ref().map(|d| d.path.as_path());
     if let Some(why) = opts.trace_output.clone().collision(state_dump) {
         return Err(Stop::new(StopKind::Usage, why).with_hint("give each dump a file of its own"));
@@ -833,6 +860,7 @@ pub(crate) fn prepare(
         ),
         progress: opts.progress,
         simulate: opts.simulate.is_some(),
+        no_compiler: choice == BackendChoice::Auto && opts.cpu_backend.wants_lowering(),
         device: opts.device(),
     };
     let backend = match Backend::resolve(choice, setup) {
@@ -929,6 +957,7 @@ pub(crate) fn prepare(
         .and_then(|r| SymmetryRun::resolve(r, generated.under_symmetry.as_ref()));
     report.prints = generated.prints.clone();
     report.overflow_sites = generated.sites.clone();
+    report.constraint_raises = generated.constraint_raises;
     report.effects = !generated.effects.is_empty();
 
     // what keeps the model off its GPU (liveness PROPERTIES, what the lowering refused) sends
@@ -1539,6 +1568,28 @@ fn diagnostics_conflict(opts: &CheckOptions) -> Result<(), Stop> {
 
 /// The backend `opts` may run on: `--continue`, `--dump-dot` and `--coverage` search on the
 /// CPU alone, as the GPU searches neither continue past a failure nor label transitions
+/// Refuses `--spill` without `--compact` where it has no liveness graph to spill, before
+/// either tier runs
+fn spill_conflict(opts: &CheckOptions) -> Result<(), Stop> {
+    let usage = |m: &str, hint: &str| Err(Stop::new(StopKind::Usage, m).with_hint(hint));
+    if opts.diagnostics.any() || opts.spill.is_none() || opts.compact.is_some() {
+        return Ok(());
+    }
+    if opts.generator.skip_liveness || opts.continue_search {
+        return usage(
+            "--spill without --compact spills the liveness pass's state graph, which --skip-liveness and --continue leave out",
+            "add --compact to spill the safety search's visited set",
+        );
+    }
+    if opts.backend == BackendChoice::Gpu {
+        return usage(
+            "--spill without --compact spills the liveness pass's state graph, which the CPU pass keeps",
+            "drop --gpu, or add --compact to spill the GPU search's visited set",
+        );
+    }
+    Ok(())
+}
+
 fn backend_choice(opts: &CheckOptions, report: &mut Draft) -> Result<BackendChoice, Stop> {
     let usage = |m: &str, hint: &str| Err(Stop::new(StopKind::Usage, m).with_hint(hint));
     if opts.diagnostics.any() {
@@ -1546,18 +1597,7 @@ fn backend_choice(opts: &CheckOptions, report: &mut Draft) -> Result<BackendChoi
     }
     // --spill without --compact spills the CPU liveness pass's graph
     if opts.spill.is_some() && opts.compact.is_none() {
-        if opts.generator.skip_liveness || opts.continue_search {
-            return usage(
-                "--spill without --compact spills the liveness pass's state graph, which --skip-liveness and --continue leave out",
-                "add --compact to spill the safety search's visited set",
-            );
-        }
-        if opts.backend == BackendChoice::Gpu {
-            return usage(
-                "--spill without --compact spills the liveness pass's state graph, which the CPU pass keeps",
-                "drop --gpu, or add --compact to spill the GPU search's visited set",
-            );
-        }
+        spill_conflict(opts)?;
         return Ok(BackendChoice::Cpu);
     }
     if !opts.continue_search {
@@ -1849,6 +1889,7 @@ mod tests {
             effects: Default::default(),
             under_symmetry: None,
             sites: Vec::new(),
+            constraint_raises: false,
             seconds: 0.0,
             io_record: None,
             actions: Vec::new(),

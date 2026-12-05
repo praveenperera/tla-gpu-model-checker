@@ -166,15 +166,17 @@ fn warm(opts: &CheckOptions, inputs: &Inputs) -> bool {
 }
 
 /// The generator and inputs that evaluate the check's ALIAS over the counterexample `trace`
-/// shows, its POSTCONDITIONs and, under `--tlc-ints`, its integer errors once it is done, as
-/// for a compiled check; `None` when the check needs none of them, so a plain check, or one
-/// with an ALIAS and no trace to show, never looks for the generator
+/// shows, its POSTCONDITIONs and, under `--tlc-ints`, the integer error behind `verdict`
+/// once it is done, as for a compiled check; `None` when the check needs none of them, so a
+/// plain check, one with an ALIAS and no trace to show, or one under `--tlc-ints` that ends
+/// in no error, never looks for the generator
 fn after_check(
     opts: &CheckOptions,
     inputs: &Inputs,
     trace: bool,
+    verdict: &Verdict,
 ) -> Result<Option<AfterCheck>, Stop> {
-    let needed = opts.generator.ints == Ints::Tlc
+    let needed = (opts.generator.ints == Ints::Tlc && crate::explain::applies(verdict))
         || (trace && crate::alias::configured(&inputs.cfg).is_some())
         || !crate::postcondition::configured(&inputs.cfg).is_empty();
     if !needed {
@@ -304,6 +306,26 @@ pub(crate) fn fallback(
             }
             found
         }
+        // a cfg error TLC stops with, or `--slots` filling the table as it fills the compiled
+        // checker's, is the answer the compiled pipeline did not reach
+        Err(stop)
+            if matches!(
+                stop.kind,
+                StopKind::Config | StopKind::Spec | StopKind::Capacity
+            ) =>
+        {
+            report.tier0 = tried.tier0;
+            crate::check::note_to(
+                report,
+                opts,
+                format!("{why}; the tier-0 interpreter stopped on it instead"),
+            );
+            if let Some(t) = report.tier0.as_mut() {
+                t.outcome = Outcome::Fallback;
+                t.reason = Some(why);
+            }
+            Verdict::Stopped(stop)
+        }
         _ => {
             report.tier0 = tried.tier0.map(|t| Tier0 {
                 outcome: Outcome::Refused,
@@ -377,10 +399,14 @@ fn run(
             return Err(Stop::new(StopKind::Capacity, "table full")
                 .with_hint(crate::outcome::TABLE_FULL_HINT));
         }
-        (Err(warpspec_interp::Stop::Spec(m)), Use::Only) => {
+        // a cold check leaves the cfg's errors to the compiled pipeline, which reports them,
+        // and a fallback reports them where it did not
+        (Err(warpspec_interp::Stop::Spec(m)), Use::Only | Use::Fallback) => {
+            report.tier0 = Some(tier0(Outcome::Checked, None));
             return Err(Stop::new(StopKind::Spec, m));
         }
-        (Err(warpspec_interp::Stop::Config(m)), Use::Only) => {
+        (Err(warpspec_interp::Stop::Config(m)), Use::Only | Use::Fallback) => {
+            report.tier0 = Some(tier0(Outcome::Checked, None));
             return Err(Stop::new(StopKind::Config, m));
         }
         (Err(warpspec_interp::Stop::Unsupported(why)), Use::Only) => {
@@ -459,13 +485,19 @@ fn run(
         }
         _ => {}
     }
-    *after = after_check(opts, inputs, report.trace.is_some())?;
     if let warpspec_interp::Verdict::InvariantError { message, .. }
     | warpspec_interp::Verdict::NextError { message, .. } = &r.verdict
     {
         crate::check::note_to(report, opts, format!("TLC's error: {message}"));
     }
-    Ok(Some(verdict(r.verdict, &r.stats)))
+    let v = verdict(r.verdict, &r.stats);
+    *after = after_check(opts, inputs, report.trace.is_some(), &v)?;
+    // the trace's heading is the verdict's, which the JSON and the exit code read too
+    if let (Verdict::Error(EvalError::Next { .. }), Some(t)) = (&v, &mut report.trace_text) {
+        let rest = t.split_once('\n').map(|(_, r)| r).unwrap_or_default();
+        *t = format!("{}\n{rest}", crate::report::describe(&v));
+    }
+    Ok(Some(v))
 }
 
 /// The report's verdict for the interpreter's
@@ -490,9 +522,9 @@ fn verdict(v: warpspec_interp::Verdict, s: &warpspec_interp::Stats) -> Verdict {
         } => Verdict::Error(EvalError::InitInvariant(invariant)),
         V::InvariantError { invariant, .. } => Verdict::Error(EvalError::Invariant(invariant)),
         // TLC exits 14 for a false Assert computing a successor and 75 for another error
-        V::NextError { action, assert, .. } => Verdict::Error(EvalError::Next {
+        V::NextError { action, cause, .. } => Verdict::Error(EvalError::Next {
             action,
-            raised: if assert {
+            raised: if cause.assert() {
                 Raised::Assert
             } else {
                 Raised::Error

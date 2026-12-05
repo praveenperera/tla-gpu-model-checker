@@ -21,6 +21,31 @@ fn the_constraint_runs_on_a_repeated_initial_state() {
 }
 
 #[test]
+fn next_runs_its_later_branches_before_the_invariant_of_each_successor() {
+    // Next's second TLCSet runs once the first successor's invariant has read the register
+    // (TLC: exit 0, 5 generated, 3 distinct), which the generator refuses, as the slot that
+    // folds the primeless fork runs both TLCSets before its one successor is checked
+    let want = Expect {
+        compiled: Tlc::Refused,
+        compact: Tlc::Refused,
+        ..Expect::everywhere(Tlc::Passed((3, 5, 3)))
+    };
+    assert_every_run("AfterAssigned", &[], &want);
+}
+
+#[test]
+fn a_view_reads_the_level_of_the_successor_it_fingerprints() {
+    // a VIEW of x and the level, capped at 3, over a Next that stutters keeps levels 1, 2 and
+    // 3 apart (TLC: exit 0, 4 generated, 3 distinct), which the generator refuses
+    let want = Expect {
+        compiled: Tlc::Refused,
+        compact: Tlc::Refused,
+        ..Expect::everywhere(Tlc::Passed((3, 4, 3)))
+    };
+    assert_every_run("FiniteViewLevel", &[], &want);
+}
+
+#[test]
 fn a_step_reads_the_level_of_the_state_it_leaves() {
     // `[][x' = TLCGet("level")]_x` fails on 0 -> 2, taken at level 1 (TLC: exit 13), which
     // the generator refuses

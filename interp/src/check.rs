@@ -13,7 +13,7 @@ use crate::action::{Label, Sink, enumerate_init, enumerate_named};
 use crate::error::{Fault, R};
 use crate::eval::{Ctx, Machine};
 use crate::ir::Expr;
-use crate::load::Program;
+use crate::load::{CheckKind, Program, SpecConstant};
 use crate::value::{Atom, Value};
 
 /// When the interpreter gives a search up for the compiled pipeline
@@ -63,8 +63,7 @@ pub enum Verdict {
     NextError {
         action: Option<String>,
         message: String,
-        /// A false Assert raised it, which TLC exits 14 for rather than 75
-        assert: bool,
+        cause: NextCause,
     },
     /// Computing the initial states raised an error TLC raises too
     InitError {
@@ -74,6 +73,32 @@ pub enum Verdict {
     Assumption {
         message: String,
     },
+}
+
+/// What raised a [`Verdict::NextError`], which decides TLC's exit code and what its trace
+/// ends with
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NextCause {
+    /// An error evaluating Next (TLC's exit 75), traced up to the state it was expanding
+    Eval,
+    /// A false Assert evaluating Next (exit 14), traced up to the state it was expanding
+    Assert,
+    /// A successor Next left with a variable unassigned (exit 75), traced up to that
+    /// successor, `null` where unassigned
+    Incomplete,
+    /// A CONSTRAINT or ACTION_CONSTRAINT whose value on a successor is not a Boolean (exit 75),
+    /// traced up to that successor
+    ConstraintNotBoolean,
+    /// A false Assert evaluating a CONSTRAINT or ACTION_CONSTRAINT on a successor (exit 14),
+    /// traced up to that successor
+    ConstraintAssert,
+}
+
+impl NextCause {
+    /// Whether a false Assert raised it, which TLC exits 14 for rather than 75
+    pub fn assert(self) -> bool {
+        matches!(self, Self::Assert | Self::ConstraintAssert)
+    }
 }
 
 /// What part of a PROPERTY a [`Verdict::PropertyViolated`] names
@@ -146,6 +171,13 @@ impl Stop {
 /// A state of a trace, the action into it, and whether the constraints pruned it
 type Step = (Rc<[Value]>, Option<Label>, bool);
 
+/// One state of a rendered trace, `None` for a variable Next left unassigned
+struct Row<'a> {
+    vars: Vec<Option<&'a Value>>,
+    label: Option<&'a Label>,
+    pruned: bool,
+}
+
 /// A kept state, with how the search reached it
 struct Node {
     state: Rc<[Value]>,
@@ -178,6 +210,8 @@ enum At {
 struct Search<'m, 'p> {
     m: &'m Machine<'p>,
     prog: &'p Program,
+    /// The initial predicate
+    init: &'p Expr,
     nodes: Vec<Node>,
     seen: HashSet<Value>,
     perms: Vec<HashMap<Atom, Value>>,
@@ -222,6 +256,26 @@ fn stop(f: Fault) -> Stop {
     }
 }
 
+/// Stops as TLC does on a constant INVARIANT or PROPERTY of `kind` whose value computed to
+/// FALSE; one that failed to compute is checked on each state instead
+fn constant_checks(m: &Machine<'_>, prog: &Program, kind: CheckKind) -> Result<(), Stop> {
+    for c in prog.constant_checks.iter().filter(|c| c.kind == kind) {
+        match m.call_global(c.op, &[], &None, &Ctx::CONSTANT) {
+            Ok(Value::Bool(false)) => {
+                return Err(Stop::Config(format!(
+                    "The {} of {} is equal to FALSE",
+                    kind.word(),
+                    c.name
+                )));
+            }
+            // a value that is no Boolean is TLC's evaluation error on the first state
+            Ok(_) | Err(Fault::Eval(_) | Fault::Assert(_)) => continue,
+            Err(u) => return Err(stop(u)),
+        }
+    }
+    Ok(())
+}
+
 fn run_with(m: &Machine<'_>, prog: &Program, limits: Limits) -> Result<Found, Stop> {
     let start = Instant::now();
     // TLC evaluates the constant definitions before the ASSUMEs, so what they print comes
@@ -232,23 +286,36 @@ fn run_with(m: &Machine<'_>, prog: &Program, limits: Limits) -> Result<Found, St
             _ => continue,
         }
     }
-    // TLC checks the value each constant invariant, then each constant property, computed
-    // to as it reads the cfg, before the ASSUMEs; one that failed to compute is checked on
-    // each state instead
-    for c in &prog.constant_checks {
-        match m.call_global(c.op, &[], &None, &Ctx::CONSTANT) {
-            Ok(Value::Bool(false)) => {
-                return Err(Stop::Config(format!(
-                    "The {} of {} is equal to FALSE",
-                    c.kind.word(),
-                    c.name
-                )));
-            }
-            // a value that is no Boolean is TLC's evaluation error on the first state
-            Ok(_) | Err(Fault::Eval(_) | Fault::Assert(_)) => continue,
-            Err(u) => return Err(stop(u)),
-        }
+    // TLC reads the cfg in `SpecProcessor.processConfig`'s order: the value each constant
+    // invariant computed to, the SPECIFICATION's constant conjuncts, the value each constant
+    // property computed to, then whether there is an initial predicate, all before the
+    // ASSUMEs
+    constant_checks(m, prog, CheckKind::Invariant)?;
+    for c in &prog.spec_checks {
+        let name = match c {
+            SpecConstant::False(n) => n,
+            SpecConstant::Def(n, op) => match m.call_global(*op, &[], &None, &Ctx::CONSTANT) {
+                Ok(Value::Bool(true)) => continue,
+                Ok(Value::Bool(false)) => n,
+                Ok(_) | Err(Fault::Eval(_) | Fault::Assert(_)) => {
+                    return Err(Stop::Unsupported(format!(
+                        "the SPECIFICATION's conjunct {n}, a constant TLC does not read as \
+                         TRUE or FALSE"
+                    )));
+                }
+                Err(u) => return Err(stop(u)),
+            },
+        };
+        return Err(Stop::Config(format!(
+            "The spec is trivially false because {name} is false."
+        )));
     }
+    constant_checks(m, prog, CheckKind::Property)?;
+    let Some(init) = &prog.init else {
+        return Err(Stop::Config(
+            "The configuration file did not specify the initial state predicate.".into(),
+        ));
+    };
     for (at, e) in &prog.assumes {
         let message = match m.eval(e, &None, &Ctx::CONSTANT) {
             Ok(Value::Bool(true)) => continue,
@@ -270,6 +337,7 @@ fn run_with(m: &Machine<'_>, prog: &Program, limits: Limits) -> Result<Found, St
     let mut s = Search {
         m,
         prog,
+        init,
         nodes: Vec::new(),
         seen: HashSet::new(),
         perms,
@@ -425,21 +493,41 @@ enum Failure {
     Deadlock(u32),
     /// An invariant's code (index + 1, `EVAL` set for an evaluation error), where, and why
     Invariant(u32, At, String),
-    /// A kept state whose successors failed to compute, in the action named, and whether a
-    /// false Assert raised it
-    Next(u32, Option<Rc<str>>, String, bool),
+    /// A kept state whose successors failed to compute
+    Next(Broken),
     /// The index of the PROPERTY part that fails, into the program's list of its kind
     Property(PropertyKind, usize, At),
 }
 
+/// Computing the successors of kept state `from` failed
+struct Broken {
+    from: u32,
+    /// The action TLC names it in
+    action: Option<Rc<str>>,
+    message: String,
+    cause: NextCause,
+    /// The successor TLC traces after `from`, `None` where Next left a variable unassigned,
+    /// with its action; none for an error evaluating Next itself
+    successor: Option<(Rc<[Option<Value>]>, Label)>,
+}
+
+/// How a successor fares with the CONSTRAINTs and ACTION_CONSTRAINTs
+enum InModel {
+    Kept,
+    Pruned,
+    /// One is not a Boolean, with TLC's words for it
+    NotBoolean(String),
+}
+
 impl<'m, 'p> Search<'m, 'p> {
-    /// The key a state is told apart by: its VIEW, or under SYMMETRY the least of its
-    /// permutations
-    fn key(&self, t: &Rc<[Value]>) -> R<Value> {
+    /// The key state `t`, at TLC level `level`, is told apart by: its VIEW, which reads that
+    /// level, or under SYMMETRY the least of its permutations
+    fn key(&self, t: &Rc<[Value]>, level: u64) -> R<Value> {
         if let Some(v) = &self.prog.view {
             if !self.perms.is_empty() {
                 return Err(Fault::unsupported("a VIEW together with a SYMMETRY"));
             }
+            self.m.level.set(level);
             return self.m.eval(v, &None, &Ctx::state(t))?.normalized();
         }
         let plain = Value::Seq(t.clone());
@@ -515,11 +603,21 @@ impl<'m, 'p> Search<'m, 'p> {
 
     /// Whether `t`, a state at TLC level `level`, passes the CONSTRAINTs and, from `s`, the
     /// ACTION_CONSTRAINTs
-    fn in_model(&self, s: Option<&[Value]>, t: &[Value], level: u64) -> R<bool> {
+    fn in_model(&self, s: Option<&[Value]>, t: &[Value], level: u64) -> R<InModel> {
+        let holds = |c: &'p Expr, cx: &Ctx| -> R<Option<InModel>> {
+            Ok(match self.m.eval(c, &None, cx)? {
+                Value::Bool(true) => None,
+                Value::Bool(false) => Some(InModel::Pruned),
+                v => Some(InModel::NotBoolean(format!(
+                    "A non-boolean expression ({}) was used as a formula",
+                    v.describe()
+                ))),
+            })
+        };
         self.m.level.set(level);
         for c in &self.prog.constraints {
-            if !self.m.bool(c, &None, &Ctx::state(t))? {
-                return Ok(false);
+            if let Some(out) = holds(c, &Ctx::state(t))? {
+                return Ok(out);
             }
         }
         if let Some(s) = s {
@@ -527,12 +625,12 @@ impl<'m, 'p> Search<'m, 'p> {
             // as it evaluates Next
             self.m.level.set(level.saturating_sub(1));
             for c in &self.prog.action_constraints {
-                if !self.m.bool(c, &None, &Ctx::step(s, t))? {
-                    return Ok(false);
+                if let Some(out) = holds(c, &Ctx::step(s, t))? {
+                    return Ok(out);
                 }
             }
         }
-        Ok(true)
+        Ok(InModel::Kept)
     }
 
     /// Keeps `node`, a distinct state, unless `--slots` has no slot left for it, where the
@@ -569,7 +667,7 @@ impl<'m, 'p> Search<'m, 'p> {
         // on each, a repeat too, and checks each distinct one it keeps once.
         // TLCGet("level") is 0 computing Init and 1 checking an initial state
         let mut uniq: HashSet<Rc<[Value]>> = HashSet::new();
-        let (m, prog) = (self.m, self.prog);
+        let (m, prog, init) = (self.m, self.prog, self.init);
         let mut next = vec![None; prog.vars.len()];
         m.level.set(0);
         let res = {
@@ -590,7 +688,7 @@ impl<'m, 'p> Search<'m, 'p> {
                 Ok(found.is_none())
             };
             let mut sink = Sink::new(&mut emit);
-            enumerate_init(m, &prog.init, &mut next, &mut sink)
+            enumerate_init(m, init, &mut next, &mut sink)
         };
         self.stats.distinct = self.nodes.len() as u64;
         match res {
@@ -637,15 +735,21 @@ impl<'m, 'p> Search<'m, 'p> {
                 self.stats.generated += count;
                 self.stats.distinct = self.nodes.len() as u64;
                 buf.iter_mut().for_each(|x| *x = None);
-                match res {
-                    Ok(()) => {}
-                    Err((Fault::Unsupported(w), _)) => return Err(Fault::Unsupported(w)),
-                    Err((Fault::Eval(why), act)) => {
-                        return self.failed(Failure::Next(i, act, why, false));
-                    }
-                    Err((Fault::Assert(why), act)) => {
-                        return self.failed(Failure::Next(i, act, why, true));
-                    }
+                if let Err(f) = res {
+                    let (message, cause) = match (f.fault, &f.partial) {
+                        (Fault::Unsupported(w), _) => return Err(Fault::Unsupported(w)),
+                        (Fault::Eval(why), Some(_)) => (why, NextCause::Incomplete),
+                        (Fault::Eval(why), None) => (why, NextCause::Eval),
+                        (Fault::Assert(why), _) => (why, NextCause::Assert),
+                    };
+                    let successor = f.partial.map(|p| (Rc::from(p.vars), p.label));
+                    return self.failed(Failure::Next(Broken {
+                        from: i,
+                        action: f.action,
+                        message,
+                        cause,
+                        successor,
+                    }));
                 }
                 if let Some(f) = found {
                     return self.failed(f);
@@ -665,9 +769,11 @@ impl<'m, 'p> Search<'m, 'p> {
     fn initial(&mut self, t: Rc<[Value]>, level: &mut Vec<u32>) -> R<Option<Failure>> {
         // an error evaluating the CONSTRAINT or VIEW of an initial state stops the run as
         // one computing Init does
-        let kept = self
-            .in_model(None, &t, 1)
-            .and_then(|k| k.then(|| self.key(&t)).transpose())?;
+        let kept = match self.in_model(None, &t, 1)? {
+            InModel::Kept => Some(self.key(&t, 1)?),
+            InModel::Pruned => None,
+            InModel::NotBoolean(why) => return Err(Fault::Eval(why)),
+        };
         let at = match kept {
             Some(key) => {
                 if !self.seen.insert(key) {
@@ -709,14 +815,39 @@ impl<'m, 'p> Search<'m, 'p> {
         next_level: &mut Vec<u32>,
     ) -> R<Option<Failure>> {
         let t: Rc<[Value]> = Rc::from(t);
-        // an error evaluating a constraint is one computing the successor
-        let at = if !self.in_model(Some(s), &t, depth)? {
+        // TLC traces the successor a constraint failed to evaluate on; its exit code for an
+        // error other than a false Assert or a value that is not a Boolean follows the Java
+        // class of the exception (255 for `\div` by 0, 75 for a value outside a domain), which
+        // the interpreter does not tell apart
+        let broken = |message: String, cause| {
+            Ok(Some(Failure::Next(Broken {
+                from: i,
+                action: Some(act.name.clone()),
+                message,
+                cause,
+                successor: Some((t.iter().cloned().map(Some).collect(), act.label())),
+            })))
+        };
+        let kept = match self.in_model(Some(s), &t, depth) {
+            Ok(InModel::Kept) => true,
+            Ok(InModel::Pruned) => false,
+            Ok(InModel::NotBoolean(why)) => return broken(why, NextCause::ConstraintNotBoolean),
+            Err(Fault::Assert(why)) => return broken(why, NextCause::ConstraintAssert),
+            Err(Fault::Eval(why)) => {
+                return Err(Fault::unsupported(format!(
+                    "an error evaluating a CONSTRAINT or ACTION_CONSTRAINT on a successor, \
+                     whose exit code TLC takes from the kind of error: {why}"
+                )));
+            }
+            Err(u) => return Err(u),
+        };
+        let at = if !kept {
             At::Pruned {
                 parent: Some(i),
                 state: t.clone(),
                 action: Some(act.label()),
             }
-        } else if !self.seen.insert(self.key(&t)?) {
+        } else if !self.seen.insert(self.key(&t, depth)?) {
             At::Seen {
                 parent: i,
                 state: t.clone(),
@@ -779,15 +910,16 @@ impl<'m, 'p> Search<'m, 'p> {
                 let t = self.render(&self.path(&at), Head::Property(kind, &property));
                 (Verdict::PropertyViolated { kind, property }, Some(t))
             }
-            Failure::Next(i, act, message, assert) => {
-                let path = self.path(&At::Kept(i));
-                let action = act.map(|a| a.to_string());
-                let t = self.render(&path, Head::Next(action.as_deref()));
+            Failure::Next(b) => {
+                let path = self.path(&At::Kept(b.from));
+                let action = b.action.map(|a| a.to_string());
+                let head = Head::Next(action.as_deref(), b.cause);
+                let t = self.render_with(&path, b.successor.as_ref(), head);
                 (
                     Verdict::NextError {
                         action,
-                        message,
-                        assert,
+                        message: b.message,
+                        cause: b.cause,
                     },
                     Some(t),
                 )
@@ -827,6 +959,30 @@ impl<'m, 'p> Search<'m, 'p> {
     }
 
     fn render(&self, path: &[Step], head: Head<'_>) -> Trace {
+        self.render_with(path, None, head)
+    }
+
+    /// [`Self::render`], with `last` after `path`: the successor computing it failed on,
+    /// `None` where Next left a variable unassigned, as TLC traces it
+    fn render_with(
+        &self,
+        path: &[Step],
+        last: Option<&(Rc<[Option<Value>]>, Label)>,
+        head: Head<'_>,
+    ) -> Trace {
+        let rows: Vec<Row<'_>> = path
+            .iter()
+            .map(|(s, label, pruned)| Row {
+                vars: s.iter().map(Some).collect(),
+                label: label.as_ref(),
+                pruned: *pruned,
+            })
+            .chain(last.map(|(vars, label)| Row {
+                vars: vars.iter().map(Option::as_ref).collect(),
+                label: Some(label),
+                pruned: false,
+            }))
+            .collect();
         let n = path.len();
         let (kind, name, mut text) = match head {
             Head::Deadlock => ("deadlock", None, "Error: Deadlock reached.".to_string()),
@@ -850,22 +1006,35 @@ impl<'m, 'p> Search<'m, 'p> {
                 Some(x),
                 format!("Error: Action property {x} is violated"),
             ),
-            Head::Next(Some(a)) => (
-                "encoding overflow",
-                Some(a),
-                format!(
-                    "Error: Encoding overflow computing a successor of state {n} with action {a}"
-                ),
-            ),
-            Head::Next(None) => (
-                "encoding overflow",
-                None,
-                format!("Error: Encoding overflow computing a successor of state {n}"),
-            ),
+            Head::Next(a, cause) => {
+                let with = a.map(|a| format!(" with action {a}")).unwrap_or_default();
+                if cause.assert() {
+                    (
+                        "assert",
+                        a,
+                        format!(
+                            "Error: The first argument of Assert evaluated to FALSE computing a successor of state {n}{with}"
+                        ),
+                    )
+                } else {
+                    (
+                        "next evaluation",
+                        a,
+                        format!(
+                            "Error: Evaluating Next failed computing a successor of state {n}{with}"
+                        ),
+                    )
+                }
+            }
         };
         let mut steps = Vec::new();
-        for (i, (s, label, pruned)) in path.iter().enumerate() {
-            let action = label.as_ref().map_or("Initial predicate", |l| &*l.name);
+        for (i, row) in rows.iter().enumerate() {
+            let Row {
+                vars: s,
+                label,
+                pruned,
+            } = row;
+            let action = label.map_or("Initial predicate", |l| &*l.name);
             let initial = matches!(
                 head,
                 Head::Violated(_) | Head::Property(PropertyKind::Initial, _)
@@ -893,12 +1062,16 @@ impl<'m, 'p> Search<'m, 'p> {
                 if many {
                     text.push_str("/\\ ");
                 }
+                // TLC shows a variable Next left unassigned as null
                 let mut shown = String::new();
-                v.write_tla(&mut shown);
+                match v {
+                    Some(v) => v.write_tla(&mut shown),
+                    None => shown.push_str("null"),
+                }
                 text.push_str(var);
                 text.push_str(" = ");
                 text.push_str(&shown);
-                vars.insert(var.clone(), v.to_json());
+                vars.insert(var.clone(), v.map_or(Json::Null, |v| v.to_json()));
                 tla.insert(var.clone(), Json::String(shown));
             }
             text.push_str("\n\n");
@@ -909,7 +1082,7 @@ impl<'m, 'p> Search<'m, 'p> {
                 "vars": Json::Object(vars),
             });
             // the dumps read an action's context from the arguments it was applied to
-            if let Some(call) = label.as_ref().and_then(Label::call) {
+            if let Some(call) = label.and_then(Label::call) {
                 step["call"] = json!(call);
             }
             if *pruned {
@@ -934,7 +1107,7 @@ enum Head<'a> {
     Violated(&'a str),
     InvariantError(&'a str),
     Property(PropertyKind, &'a str),
-    Next(Option<&'a str>),
+    Next(Option<&'a str>, NextCause),
 }
 
 /// `v` with every object's keys sorted, as the runner writes its JSON

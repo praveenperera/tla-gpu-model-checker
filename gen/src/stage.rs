@@ -619,6 +619,12 @@ pub struct Gen<'a> {
     pub actions: RefCell<Vec<String>>,
     /// The actions among `actions` with a branch a guard proves false, which builds no slot
     pub dead_actions: RefCell<BTreeSet<String>>,
+    /// Whether a primeless fork folded into one slot (`Cx::mult`) writes a register in its
+    /// branches: TLC builds and checks the successor of each branch before it evaluates the
+    /// next, where the slot runs every branch's write before its one successor is checked
+    pub forked_sets: Cell<bool>,
+    /// Whether a CONSTRAINT or ACTION_CONSTRAINT may raise TLC's error on a successor
+    pub constraint_raises: Cell<bool>,
     /// The TLC and CommunityModules operators TLC implements in Java that the generator
     /// evaluates on constants (`const_eval`), with their seed, registers and prints
     pub builtins: crate::const_eval::Builtins,

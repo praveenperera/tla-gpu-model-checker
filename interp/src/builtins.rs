@@ -17,6 +17,16 @@ fn int(n: i64, what: &str) -> R<Value> {
     Ok(Value::Int(n))
 }
 
+/// The size `n` of a set as TLC's 32-bit integer, which TLC fails to compute past `i32::MAX`
+/// however large `n` is, `u64::MAX` too
+fn count(n: u64, what: &str) -> R<Value> {
+    i32::try_from(n).map(|n| Value::Int(n.into())).map_err(|_| {
+        Fault::eval(format!(
+            "Overflow when computing the value of {what}: TLC's integers are 32-bit"
+        ))
+    })
+}
+
 /// SubSeq's first argument: a string's UTF-16 units, or a sequence's members
 enum Chars {
     Str(Vec<u16>),
@@ -319,9 +329,9 @@ impl<'p> Machine<'p> {
                 ))),
             },
             Bi::Cardinality => match ev(0)? {
-                Value::Set(xs) => Ok(Value::Int(xs.len() as i64)),
+                Value::Set(xs) => count(xs.len() as u64, "Cardinality"),
                 Value::Lazy(l) => match lazy_len(&l)? {
-                    Some(n) => int(n as i64, "Cardinality"),
+                    Some(n) => count(n, "Cardinality"),
                     None if is_infinite(&l) => Err(Fault::eval(format!(
                         "Attempted to compute the cardinality of the infinite set {}",
                         Value::Lazy(l.clone())

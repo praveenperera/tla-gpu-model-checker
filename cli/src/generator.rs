@@ -232,6 +232,11 @@ pub struct Generated {
     /// older than them
     #[serde(default)]
     pub sites: Vec<crate::widen::Site>,
+    /// Whether a CONSTRAINT or ACTION_CONSTRAINT may raise TLC's error on a successor (the
+    /// `constraint-raises` line), which the runner reports as Next's error: TLC traces the
+    /// successor it evaluated and exits by the kind of error
+    #[serde(default)]
+    pub constraint_raises: bool,
     /// Time the generator took; zero for a recorded generation
     #[serde(skip)]
     pub seconds: f64,
@@ -517,6 +522,7 @@ fn run(
         actions,
         under_symmetry,
         sites,
+        constraint_raises: text.lines().any(|l| l == "constraint-raises"),
         seconds,
         io_record: record.filter(|r| r.is_file()).map(Path::to_path_buf),
     })

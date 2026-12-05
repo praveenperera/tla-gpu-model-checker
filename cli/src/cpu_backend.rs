@@ -7,8 +7,8 @@ use std::fmt;
 /// The CPU backend a check asks for
 #[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
 pub enum CpuBackendChoice {
-    /// The interpreter first on a cold check, up to its limits, then Cranelift when the
-    /// model lowers to warpspec-lir, else rustc
+    /// The interpreter first on a cold check, up to its limits, then Cranelift, with the
+    /// interpreter again for a model Cranelift cannot run; never cargo or rustc
     Auto,
     /// Cranelift only: refuses a model it cannot compile
     #[value(alias = "cranelift")]

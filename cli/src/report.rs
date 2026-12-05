@@ -138,6 +138,9 @@ pub struct Draft {
     pub symmetry_liveness: Option<SymmetryRun>,
     /// The overflow sites of the model the check ran, from its generation
     pub overflow_sites: Vec<crate::widen::Site>,
+    /// Whether the model's CONSTRAINT or ACTION_CONSTRAINT may raise TLC's error on a
+    /// successor, which the runner reports as Next's, from its generation
+    pub constraint_raises: bool,
     /// A successor overflowed in the level where the reported invariant failed
     pub level_overflow: bool,
     /// Evaluating the constants read or wrote outside the spec and cfg
@@ -187,6 +190,7 @@ impl Draft {
             postcondition: None,
             symmetry_liveness: None,
             overflow_sites: Vec::new(),
+            constraint_raises: false,
             level_overflow: false,
             effects: false,
             auto_widen: None,
@@ -509,7 +513,11 @@ impl Report {
                     Some(t) => println!("{t}"),
                     None => println!("{}", describe(&self.verdict)),
                 }
-                let cause = self.overflow_cause();
+                // the cause a compiled run left describes only its own overflow, not the
+                // verdict tier 0 reached after it
+                let cause = self
+                    .overflow_cause()
+                    .filter(|_| matches!(e, EvalError::EncodingOverflow(_)));
                 if let Some(c) = cause.filter(|c| **c != crate::widen::Cause::Unknown) {
                     println!("The successor stopped the run because {}.", c.describe());
                 }

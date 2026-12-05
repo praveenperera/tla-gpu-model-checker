@@ -30,6 +30,16 @@ fn int_code(v: &V) -> String {
     }
 }
 
+/// A SPECIFICATION split into its parts, each in the order written
+struct SpecWalk<'a> {
+    /// The conjuncts that are neither temporal nor fairness
+    inits: Vec<&'a Ast>,
+    /// The `Next` of its `[][Next]_v`
+    next: Option<&'a Ast>,
+    /// Its fairness conjuncts
+    fair: Vec<&'a Ast>,
+}
+
 /// Action composition
 pub const CDOT: &str = "\\cdot";
 
@@ -86,7 +96,11 @@ impl<'a> Gen<'a> {
     /// branches, which all yield the same successor, stay one slot
     fn count_guard(&self, mut br: Cx, env: &Env<'a>, e: &'a Ast) -> R<Option<Cx>> {
         br.used_prime = false;
+        let sets = self.rt.sets();
         let m = self.mult(&mut br, env, e)?;
+        if self.rt.sets() > sets && !matches!(m, V::C(CV::Int(0 | 1))) {
+            self.forked_sets.set(true);
+        }
         match m {
             V::C(CV::Int(0)) => self.guard(br, V::C(CV::Bool(false))),
             V::C(CV::Int(1)) => Ok(Some(br)),
@@ -1337,6 +1351,31 @@ impl<'a> Gen<'a> {
     /// fairness conjuncts; several state predicates are conjoined into one Init, and none
     /// leaves Init out, which TLC refuses only when the spec has variables
     pub fn spec_parts(&self, spec: &str) -> R<(Option<&'a Ast>, &'a Ast, Vec<&'a Ast>)> {
+        let SpecWalk { inits, next, fair } = self.spec_walk(spec)?;
+        let init: Option<&'a Ast> = match inits.len() {
+            0 => None,
+            1 => Some(inits[0]),
+            // the generator runs once per model, so leaking the joined Init is free
+            _ => Some(Box::leak(Box::new(Ast::And(
+                inits.into_iter().cloned().collect(),
+            )))),
+        };
+        Ok((
+            init,
+            next.ok_or("SPECIFICATION has no [][Next]_vars")?,
+            fair,
+        ))
+    }
+
+    /// The conjuncts of the cfg's SPECIFICATION that are neither temporal nor fairness, in
+    /// order, which TLC reads one by one: a constant among them by its value, the rest as
+    /// its initial predicate
+    pub fn spec_inits(&self, spec: &str) -> R<Vec<&'a Ast>> {
+        Ok(self.spec_walk(spec)?.inits)
+    }
+
+    /// The state predicates, `[][Next]_v` and fairness conjuncts of the SPECIFICATION
+    fn spec_walk(&self, spec: &str) -> R<SpecWalk<'a>> {
         let d = self
             .spec_def(spec)
             .ok_or_else(|| format!("no definition {spec} without parameters"))?;
@@ -1434,19 +1473,7 @@ impl<'a> Gen<'a> {
             }
         }
         walk(self, &d.body, &mut inits, &mut next, &mut fair, 0)?;
-        let init: Option<&'a Ast> = match inits.len() {
-            0 => None,
-            1 => Some(inits[0]),
-            // the generator runs once per model, so leaking the joined Init is free
-            _ => Some(Box::leak(Box::new(Ast::And(
-                inits.into_iter().cloned().collect(),
-            )))),
-        };
-        Ok((
-            init,
-            next.ok_or("SPECIFICATION has no [][Next]_vars")?,
-            fair,
-        ))
+        Ok(SpecWalk { inits, next, fair })
     }
 
     /// Whether every argument evaluates to a constant outside any state

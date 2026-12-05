@@ -52,6 +52,7 @@
 - Prints and file writes in constant definitions and `ASSUME`s happen exactly once under the default backend, and an `ASSUME` that calls a Java operator warpspec cannot compute stops as unsupported (exit 1) instead of failing as false.
 - A constant `INIT` or `NEXT`, as in a spec without variables, a constant FALSE `PROPERTY` and a cfg `<-` by an operator of another arity are TLC's cfg errors (exit 151), `D!:` ignores a cfg replacement of D, a violated `[]P` `PROPERTY` conjunct is named as TLC names it, and repeated initial states count as generated. `[][]P`, which TLC checks through its tableau, a LET definition that calls `TLCSet`, and a recursive `SPECIFICATION` or `PROPERTY` are refused instead of checked unlike TLC. A `SYMMETRY` set of fewer than two elements is ignored, as TLC does, and `--skip-liveness` keeps checking a `[]P` `PROPERTY` conjunct beside one it skips.
 - Spec text that spells a generated helper's name no longer breaks the build, and deeply nested expressions no longer overflow the JIT's stack.
+- A SPECIFICATION with a FALSE constant conjunct is TLC's cfg error instead of a pass with no states, `PROPERTIES` report the first failed property in the cfg's order, and a cfg can no longer name another module's `LOCAL` definition.
 
 ## [0.2.1] - 2026-12-03
 

@@ -62,8 +62,12 @@ pub struct Program {
     /// The state variables, in TLC's order
     pub(crate) vars: Vec<String>,
     pub(crate) ops: Vec<OpDef>,
-    /// The initial predicate
-    pub(crate) init: Expr,
+    /// The initial predicate, none where the SPECIFICATION conjoins no state predicate, which
+    /// TLC reports once it has checked `spec_checks`
+    pub(crate) init: Option<Expr>,
+    /// The SPECIFICATION's conjuncts that name a constant, in order, which TLC evaluates as it
+    /// reads the spec
+    pub(crate) spec_checks: Vec<SpecConstant>,
     /// The next-state action
     pub(crate) next: Expr,
     /// The cfg's INVARIANTs, then each `[]P` of a PROPERTY, with the name a violation reports
@@ -90,6 +94,27 @@ pub struct Program {
     pub(crate) slots: Option<u64>,
     /// Why each PROPERTY is checked as it is, as the generator words it
     pub(crate) notes: Vec<String>,
+}
+
+/// A conjunct of the SPECIFICATION that names a constant, which TLC evaluates as it reads the
+/// spec (`SpecProcessor.processConfigSpec`): it drops one that is TRUE and stops with "The
+/// spec is trivially false" on one that is FALSE
+#[derive(Clone, Debug)]
+pub(crate) enum SpecConstant {
+    /// `FALSE`, or a constant the cfg gives the value FALSE, by the name the spec gives it
+    False(String),
+    /// A constant definition TLC computes at startup, by the name the spec gives it
+    Def(String, OpId),
+}
+
+/// How TLC reads a conjunct of the SPECIFICATION that is not temporal
+enum SpecConjunct {
+    /// A state predicate, part of the initial predicate
+    State,
+    /// A constant TRUE, which TLC drops
+    Dropped,
+    /// A constant TLC evaluates at startup
+    Check(SpecConstant),
 }
 
 /// An INVARIANT or PROPERTY whose definition is constant, which TLC computes as it reads
@@ -132,6 +157,10 @@ enum Part<'a> {
     Action(&'a str, &'a Ast),
     /// A temporal conjunct beyond these, which only a liveness check decides
     Live,
+    /// A conjunct under a quantifier, an operator's application, a LET or another form the
+    /// split does not see through, which may hold a `[]P` TLC checks as an invariant even
+    /// with liveness skipped
+    Opaque,
 }
 
 /// How to load and check a spec, beyond the spec and cfg themselves
@@ -262,11 +291,72 @@ pub fn load(spec: &Path, cfg_path: &Path, opts: &Options) -> L<Program> {
     let mut skipped = HashSet::new();
     load_module(&sources, checked.root(), &mut out, &mut skipped)?;
     let locals = local_names(&sources, checked.root());
+    // the cfg sees only what the root module defines or imports, never another module's
+    // LOCAL definition
+    let visible = visible_names(&sources, checked.root());
+    let hidden: HashSet<String> = locals.difference(&visible).cloned().collect();
 
     let interner = Interner::with_order(
         cfg_names(&cfg).chain(warpspec_syntax::tlc_interned_names(spec, &library)),
     );
-    Loader::new(&cfg, &out, skipped, &locals, interner)?.finish(&cfg, opts)
+    Loader::new(&cfg, &out, skipped, &locals, hidden, interner)?.finish(&cfg, opts)
+}
+
+/// The definitions the root module `root` sees: its own, LOCAL ones too, and what each
+/// module it extends or instantiates without a name exports, which leaves out a LOCAL one
+fn visible_names(sources: &HashMap<String, Result<Module, String>>, root: &str) -> HashSet<String> {
+    // what module `name` exports to a module that extends or instantiates it
+    fn exported(
+        sources: &HashMap<String, Result<Module, String>>,
+        name: &str,
+        seen: &mut HashSet<String>,
+        out: &mut HashSet<String>,
+    ) {
+        if !seen.insert(name.to_string()) {
+            return;
+        }
+        let Some(Ok(m)) = sources.get(name) else {
+            return;
+        };
+        for d in &m.decls {
+            match d {
+                Decl::Sym {
+                    name, local: false, ..
+                } => {
+                    out.insert(name.clone());
+                }
+                Decl::Instance {
+                    name,
+                    module,
+                    local: false,
+                } if name.is_empty() => exported(sources, module, seen, out),
+                _ => {}
+            }
+        }
+        for e in &m.extends {
+            exported(sources, e, seen, out);
+        }
+    }
+    let mut out = HashSet::new();
+    let Some(Ok(m)) = sources.get(root) else {
+        return out;
+    };
+    let mut seen = HashSet::from([root.to_string()]);
+    for d in &m.decls {
+        match d {
+            Decl::Sym { name, .. } => {
+                out.insert(name.clone());
+            }
+            Decl::Instance { name, module, .. } if name.is_empty() => {
+                exported(sources, module, &mut seen, &mut out)
+            }
+            _ => {}
+        }
+    }
+    for e in &m.extends {
+        exported(sources, e, &mut seen, &mut out);
+    }
+    out
 }
 
 /// The names a module other than the root defines LOCALly, itself or by a LOCAL INSTANCE,
@@ -514,6 +604,8 @@ struct Loader<'a> {
     consts: HashMap<String, Value>,
     replace: HashMap<String, String>,
     skipped: HashSet<String>,
+    /// The definitions another module makes LOCAL, which the cfg cannot name
+    hidden: HashSet<String>,
     interner: Interner,
 }
 
@@ -523,6 +615,7 @@ impl<'a> Loader<'a> {
         modules: &'a [Module],
         skipped: HashSet<String>,
         locals: &HashSet<String>,
+        hidden: HashSet<String>,
         interner: Interner,
     ) -> L<Self> {
         let mut l = Loader {
@@ -536,6 +629,7 @@ impl<'a> Loader<'a> {
             consts: HashMap::new(),
             replace: HashMap::new(),
             skipped,
+            hidden,
             interner,
         };
         for m in modules {
@@ -729,6 +823,14 @@ impl<'a> Loader<'a> {
         crate::compile::builtin(n).map(|(_, k)| k)
     }
 
+    /// The definition the cfg names `n`, which is never another module's LOCAL one
+    fn cfg_def(&self, n: &str) -> Option<(OpId, &Rc<Def>)> {
+        if self.hidden.contains(n) {
+            return None;
+        }
+        self.def_named(n)
+    }
+
     fn def_named(&self, n: &str) -> Option<(OpId, &Rc<Def>)> {
         if self.consts.contains_key(n) || self.ambiguous.contains_key(n) {
             return None;
@@ -856,28 +958,39 @@ impl<'a> Loader<'a> {
             }
         }
         let named = |what: &str, n: &cfg::Name| -> L<OpId> {
-            match self.def_named(n.as_str()) {
+            match self.cfg_def(n.as_str()) {
                 Some((id, d)) if d.params.is_empty() => Ok(id),
                 _ => Err(config(format!(
                     "the {what} {n} named in the cfg is not defined in the spec"
                 ))),
             }
         };
+        let mut spec_checks = Vec::new();
         let (init, next) = match (&cfg.specification, &cfg.init, &cfg.next) {
             (Some(s), _, _) => {
                 let (_, d) = self
-                    .def_named(s.as_str())
+                    .cfg_def(s.as_str())
                     .filter(|(_, d)| d.params.is_empty())
                     .ok_or_else(|| {
                         config(format!(
                             "the SPECIFICATION {s} named in the cfg is not defined in the spec"
                         ))
                     })?;
-                let (inits, next) = self.spec_parts(&d.body)?;
+                let (conjuncts, next) = self.spec_parts(&d.body)?;
+                let mut inits = Vec::new();
+                for a in conjuncts {
+                    match self.spec_conjunct(a, &ops)? {
+                        SpecConjunct::State => inits.push(a),
+                        SpecConjunct::Dropped => {}
+                        SpecConjunct::Check(c) => spec_checks.push(c),
+                    }
+                }
+                // TLC reports a missing initial predicate once it has checked the constant
+                // conjuncts, so the check does
                 let init = match inits.len() {
-                    0 => return Err(unsupported("a SPECIFICATION with no initial predicate")),
-                    1 => top(inits[0]),
-                    _ => top(&Ast::And(inits.into_iter().cloned().collect())),
+                    0 => None,
+                    1 => Some(top(inits[0])),
+                    _ => Some(top(&Ast::And(inits.into_iter().cloned().collect()))),
                 };
                 (init, top(next))
             }
@@ -898,7 +1011,10 @@ impl<'a> Loader<'a> {
                         "The next state action {n} cannot be a constant."
                     )));
                 }
-                (Expr::Call(init, Vec::new()), Expr::Call(next, Vec::new()))
+                (
+                    Some(Expr::Call(init, Vec::new())),
+                    Expr::Call(next, Vec::new()),
+                )
             }
             (None, None, None) if self.var_names.is_empty() => {
                 let listed = [
@@ -914,7 +1030,7 @@ impl<'a> Loader<'a> {
                     )));
                 }
                 // with no variables and no behavior, TLC checks the ASSUMEs and finds no state
-                (Expr::Lit(Value::FALSE), Expr::Lit(Value::FALSE))
+                (Some(Expr::Lit(Value::FALSE)), Expr::Lit(Value::FALSE))
             }
             _ => {
                 return Err(config(
@@ -923,14 +1039,23 @@ impl<'a> Loader<'a> {
             }
         };
         // TLC finds no state for a spec with no variables, whatever its Init; one that might
-        // print or set a register computing Init is left to the compiled tier
+        // print or set a register computing Init is left to the compiled tier. With no Init
+        // TLC passes where the cfg lists no INVARIANT or PROPERTY and otherwise reads each by
+        // its level, which the interpreter leaves to the compiled tier
         let (init, next) = if self.var_names.is_empty() {
-            if has_effects(&init) || ops.iter().any(|op| has_effects(&op.body)) {
+            if init.as_ref().is_some_and(has_effects) || ops.iter().any(|op| has_effects(&op.body))
+            {
                 return Err(unsupported(
                     "an Init with effects on a spec with no variables",
                 ));
             }
-            (Expr::Lit(Value::FALSE), Expr::Lit(Value::FALSE))
+            if init.is_none() && !(cfg.invariants.is_empty() && cfg.properties.is_empty()) {
+                return Err(unsupported(
+                    "an INVARIANT or PROPERTY of a SPECIFICATION with no initial predicate and \
+                     no variables",
+                ));
+            }
+            (Some(Expr::Lit(Value::FALSE)), Expr::Lit(Value::FALSE))
         } else {
             (init, next)
         };
@@ -945,13 +1070,19 @@ impl<'a> Loader<'a> {
             }
             Ok(Expr::Call(id, Vec::new()))
         };
-        // a declared constant the cfg gives a value may name an INVARIANT or PROPERTY: TLC
-        // checks nothing for TRUE and stops on any other value as it reads the cfg
+        // a declared constant or a definition the cfg gives a value may name an INVARIANT or
+        // PROPERTY: the value outranks the definition, and TLC checks nothing for TRUE and
+        // stops on any other value as it reads the cfg
         let valued = |what: &str, n: &cfg::Name| -> L<bool> {
-            let declared = self.modules.iter().any(|m| m.constants.contains(&n.name));
+            let named = self.modules.iter().any(|m| m.constants.contains(&n.name))
+                || (self.index.contains_key(&n.name) && !self.hidden.contains(&n.name));
             match self.consts.get(&n.name) {
-                Some(Value::Bool(true)) if declared => Ok(true),
-                Some(_) if declared => Err(config(format!("The {what} of {n} is equal to FALSE"))),
+                Some(Value::Bool(true)) if named => Ok(true),
+                Some(v) if named => {
+                    let mut shown = String::new();
+                    v.write_tla(&mut shown);
+                    Err(config(format!("The {what} of {n} is equal to {shown}")))
+                }
                 _ => Ok(false),
             }
         };
@@ -984,7 +1115,7 @@ impl<'a> Loader<'a> {
                 continue;
             }
             let (id, d) = self
-                .def_named(n.as_str())
+                .cfg_def(n.as_str())
                 .filter(|(_, d)| d.params.is_empty())
                 .ok_or_else(|| {
                     config(format!(
@@ -999,6 +1130,13 @@ impl<'a> Loader<'a> {
             };
             let mut parts = Vec::new();
             self.safety_parts(n.as_str(), &d.body, &mut parts, 0)?;
+            if parts.iter().any(|p| matches!(p, Part::Opaque)) {
+                return Err(unsupported(format!(
+                    "the PROPERTY {n}, which conjoins a temporal formula under a quantifier, \
+                     an operator's arguments or a LET, whose invariants TLC checks scoped as \
+                     written"
+                )));
+            }
             if opts.skip_liveness {
                 // only []P stays checked, as an invariant; initial, action and temporal
                 // conjuncts are left to a check with liveness on, as the compiled tier does
@@ -1018,7 +1156,7 @@ impl<'a> Loader<'a> {
                     Part::Always(name, p) => (name, top(p), 1, &mut always),
                     Part::Init(name, p) => (name, top(p), 1, &mut inits),
                     Part::Action(name, a) => (name, top(a), 2, &mut actions),
-                    Part::Live => return Err(liveness()),
+                    Part::Live | Part::Opaque => return Err(liveness()),
                 };
                 if level(&e) > most {
                     return Err(liveness());
@@ -1089,7 +1227,7 @@ impl<'a> Loader<'a> {
         {
             named("ALIAS", n)?;
         }
-        if level(&init) > 1 {
+        if init.as_ref().is_some_and(|i| level(i) > 1) {
             return Err(unsupported(
                 "an initial predicate that is not a state predicate",
             ));
@@ -1123,6 +1261,7 @@ impl<'a> Loader<'a> {
             init,
             next,
             invariants,
+            spec_checks,
             constant_checks,
             init_props,
             action_props,
@@ -1196,6 +1335,44 @@ impl<'a> Loader<'a> {
         }
     }
 
+    /// The conjunct `a` of a SPECIFICATION as TLC reads one that names a constant: `TRUE` and
+    /// a cfg value TRUE are dropped, `FALSE` and a constant definition are checked at startup;
+    /// another value TLC words its own way, so it is refused
+    fn spec_conjunct(&self, a: &Ast, ops: &[OpDef]) -> L<SpecConjunct> {
+        let n = match a {
+            Ast::Bool(true) => return Ok(SpecConjunct::Dropped),
+            Ast::Bool(false) => {
+                return Ok(SpecConjunct::Check(SpecConstant::False("FALSE".into())));
+            }
+            Ast::Ident(n) if !self.vars.contains_key(n) => n,
+            _ => return Ok(SpecConjunct::State),
+        };
+        let refuse = || {
+            Err(unsupported(format!(
+                "the SPECIFICATION's conjunct {n}, a constant TLC does not read as TRUE or FALSE"
+            )))
+        };
+        if let Some(v) = self.consts.get(n) {
+            return match v {
+                Value::Bool(true) => Ok(SpecConjunct::Dropped),
+                Value::Bool(false) => Ok(SpecConjunct::Check(SpecConstant::False(n.clone()))),
+                _ => refuse(),
+            };
+        }
+        match self.def_named(n) {
+            Some((id, d))
+                if d.params.is_empty() && !self.above_constant(a, &mut HashSet::new()) =>
+            {
+                if ops[id as usize].kept && !self.replace.contains_key(n) {
+                    Ok(SpecConjunct::Check(SpecConstant::Def(n.clone(), id)))
+                } else {
+                    refuse()
+                }
+            }
+            _ => Ok(SpecConjunct::State),
+        }
+    }
+
     fn spec_def(&self, n: &str) -> Option<&Rc<Def>> {
         self.def_named(n)
             .map(|(_, d)| d)
@@ -1236,8 +1413,9 @@ impl<'a> Loader<'a> {
     }
 
     /// The conjuncts of `a`, through definitions without parameters, as TLC checks them: `[]P`
-    /// and state predicates P, free of temporal operators and primes, `[][A]_v`, and
-    /// [`Part::Live`] for each other conjunct, which only a liveness check decides
+    /// and state predicates P, free of temporal operators and primes, `[][A]_v`, [`Part::Live`]
+    /// for each other temporal conjunct, which only a liveness check decides, and
+    /// [`Part::Opaque`] for a form the split does not see through
     fn safety_parts<'b>(
         &'b self,
         name: &'b str,
@@ -1260,7 +1438,7 @@ impl<'a> Loader<'a> {
                     // deadlock or an error there comes first; it is not the invariant `[]P`
                     Ast::Temporal("[]", _) => out.push(Part::Live),
                     Ast::BoxAction(..) => out.push(Part::Action(inner, x)),
-                    _ if self.primeless(&xs[0], 0) => {
+                    _ if self.primeless(&xs[0]) => {
                         // TLC names a violated []P by P when P is a bare name, one step only,
                         // be it a definition, variable, constant or TRUE and FALSE, and
                         // otherwise by the definition holding the `[]`
@@ -1280,8 +1458,10 @@ impl<'a> Loader<'a> {
                 self.safety_parts(inner, x, out, depth + 1)?
             }
             Ast::Temporal(..) | Ast::BoxAction(..) => out.push(Part::Live),
-            _ if self.primeless(a, 0) => out.push(Part::Init(name, a)),
-            _ => out.push(Part::Live),
+            _ if self.primeless(a) => out.push(Part::Init(name, a)),
+            // TLC expands `\A k \in S: [](x # k)`, `Check(0)` and `LET P == .. IN []P`
+            // into the invariants they hold, scoped as written, which the split does not
+            _ => out.push(Part::Opaque),
         }
         Ok(())
     }
@@ -1301,21 +1481,31 @@ impl<'a> Loader<'a> {
         (name, a)
     }
 
-    /// Whether `a` holds no prime, action or temporal operator, through zero-parameter
-    /// definitions; the compiled predicate's level is checked again after
-    fn primeless(&self, a: &Ast, depth: u32) -> bool {
-        if depth > 64 {
+    /// Whether `a` holds no prime, action or temporal operator, through the definitions it
+    /// names or applies; the compiled predicate's level is checked again after
+    fn primeless(&self, a: &Ast) -> bool {
+        self.primeless_in(a, &mut HashSet::new(), 0)
+    }
+
+    /// [`Self::primeless`], where a definition in `seen` was or is being checked already
+    fn primeless_in<'b>(&'b self, a: &'b Ast, seen: &mut HashSet<&'b str>, depth: u32) -> bool {
+        if depth > 256 {
             return false;
         }
+        let def = |n: &'b str, seen: &mut HashSet<&'b str>| match self.def_named(n) {
+            Some((_, d)) if seen.insert(n) => self.primeless_in(&d.body, seen, depth + 1),
+            _ => true,
+        };
         match a {
             Ast::Prime(_) | Ast::Unchanged(_) | Ast::BoxAction(..) | Ast::Temporal(..) => false,
-            Ast::Ident(n) if !self.vars.contains_key(n) => match self.def_named(n) {
-                Some((_, d)) if d.params.is_empty() => self.primeless(&d.body, depth + 1),
-                _ => true,
-            },
+            Ast::Ident(n) if !self.vars.contains_key(n) => def(n, seen),
+            // `Check(0)` with `Check(k) == [](x # k)` is as temporal as its body
+            Ast::Apply(n, args) => {
+                def(n, seen) && args.iter().all(|c| self.primeless_in(c, seen, depth + 1))
+            }
             _ => lower::children(a)
                 .into_iter()
-                .all(|c| self.primeless(c, depth + 1)),
+                .all(|c| self.primeless_in(c, seen, depth + 1)),
         }
     }
 }

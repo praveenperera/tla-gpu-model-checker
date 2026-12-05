@@ -58,3 +58,6 @@ mod fixed_table;
 
 #[path = "soundness_audit/same_level.rs"]
 mod same_level;
+
+#[path = "soundness_audit/cfg_reading.rs"]
+mod cfg_reading;

@@ -148,11 +148,31 @@ struct Enum<'m, 'p, 's, 'k> {
     /// Testing ENABLED: an action that completes is a witness, whatever it left unassigned,
     /// as TLC's `enabled` takes it
     witness: bool,
+    /// The successor Next completed with a variable unassigned, which stopped it
+    partial: Option<Partial>,
+}
+
+/// A successor Next completed with a variable unassigned, which TLC reports as an error and
+/// traces with `null` for each such variable
+#[derive(Clone, Debug)]
+pub(crate) struct Partial {
+    pub vars: Vec<Option<Value>>,
+    pub label: Label,
+}
+
+/// Why enumerating a state's successors stopped
+#[derive(Debug)]
+pub(crate) struct NextFault {
+    pub fault: Fault,
+    /// The action it was raised in, innermost first
+    pub action: Option<Rc<str>>,
+    /// The successor left incomplete, when that is what raised it
+    pub partial: Option<Partial>,
 }
 
 /// Enumerates the successors of state `s` under action `a`, from the partial next state
 /// `next` (all unassigned on entry), naming them from `Act::new(start)`; an error comes with
-/// the name of the action it was raised in
+/// the name of the action it was raised in, and the successor it left incomplete
 pub(crate) fn enumerate_named<'p>(
     m: &Machine<'p>,
     a: &'p Expr,
@@ -161,7 +181,7 @@ pub(crate) fn enumerate_named<'p>(
     next: &mut Vec<Option<Value>>,
     start: &str,
     sink: &mut Sink<'_>,
-) -> Result<(), (Fault, Option<Rc<str>>)> {
+) -> Result<(), NextFault> {
     let mut e = Enum {
         m,
         s,
@@ -170,10 +190,15 @@ pub(crate) fn enumerate_named<'p>(
         init: false,
         failed_in: None,
         witness: false,
+        partial: None,
     };
     match e.go(a, env, None, &Act::new(start)) {
         Ok(_) => Ok(()),
-        Err(f) => Err((f, e.failed_in.take())),
+        Err(fault) => Err(NextFault {
+            fault,
+            action: e.failed_in.take(),
+            partial: e.partial.take(),
+        }),
     }
 }
 
@@ -193,6 +218,7 @@ pub(crate) fn enumerate_init<'p>(
         init: true,
         failed_in: None,
         witness: false,
+        partial: None,
     };
     e.go(a, &None, None, &Act::new("Init"))?;
     Ok(())
@@ -216,6 +242,7 @@ pub(crate) fn witnesses<'p>(
         init: false,
         failed_in: None,
         witness: true,
+        partial: None,
     };
     e.go(a, env, None, &Act::new("Next"))?;
     Ok(())
@@ -360,9 +387,23 @@ impl<'m, 'p, 's, 'k> Enum<'m, 'p, 's, 'k> {
                         .filter(|(_, v)| v.is_none())
                         .map(|(j, _)| self.m.prog.vars[j].as_str())
                         .collect();
+                    if self.init {
+                        return Err(Fault::eval(format!(
+                            "Successor state is not completely specified by action {}. The following variables are not assigned: {}.",
+                            act.name,
+                            missing.join(", ")
+                        )));
+                    }
+                    self.partial = Some(Partial {
+                        vars: self.next.clone(),
+                        label: act.label(),
+                    });
+                    let (noun, verb) = match missing.len() {
+                        1 => ("variable", "is"),
+                        _ => ("variables", "are"),
+                    };
                     return Err(Fault::eval(format!(
-                        "Successor state is not completely specified by action {}. The following variables are not assigned: {}.",
-                        act.name,
+                        "Successor state is not completely specified by the next-state action. The following {noun} {verb} not defined: {}.",
                         missing.join(", ")
                     )));
                 }
@@ -389,11 +430,15 @@ impl<'m, 'p, 's, 'k> Enum<'m, 'p, 's, 'k> {
 
     fn step(&mut self, e: &'p Expr, env: &Env<'p>, k: Option<&Cont<'_, 'p>>, act: &Act) -> R<bool> {
         let _g = self.m.enter()?;
-        // once Init or Next has assigned every variable TLC evaluates the rest as a Boolean
-        // rather than walking its branches, so `x = 0 /\ (TRUE \/ TRUE)` generates one state
-        // and a TLCSet in each of two later disjuncts runs once (with no variables TLC gives
-        // no initial state at all)
-        if !self.next.is_empty() && self.next.iter().all(Option::is_some) {
+        // once Init has assigned every variable TLC's getInitStates evaluates the rest as a
+        // Boolean rather than walking its branches, so `x = 0 /\ (TRUE \/ TRUE)` gives one
+        // initial state (with no variables TLC gives no initial state at all); Next keeps
+        // walking, so `x' = x /\ (TRUE \/ TRUE)` generates two successors and a TLCSet in each
+        // of two later disjuncts runs once per branch
+        if (self.init || self.witness)
+            && !self.next.is_empty()
+            && self.next.iter().all(Option::is_some)
+        {
             return self.guard(e, env, k, act);
         }
         match e {

@@ -4,7 +4,9 @@
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use warpspec_interp::{Limits, Options, PropertyKind, Report, Stop, Verdict, check};
+use serde_json::{Value as Json, json};
+
+use warpspec_interp::{Limits, NextCause, Options, PropertyKind, Report, Stop, Verdict, check};
 
 fn spec(name: &str) -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(format!("tests/specs/{name}.tla"))
@@ -221,10 +223,30 @@ fn an_unused_action_argument_is_never_evaluated() {
 }
 
 #[test]
-fn next_is_a_boolean_once_every_variable_is_assigned() {
-    // the TLCSet disjuncts after x' run once a step, so the register counts 2 at x = 2,
-    // where TLC finds Inv violated in 3 generated states
-    assert_eq!(violated(run("AfterAssigned")), "Inv");
+fn next_walks_its_branches_after_every_variable_is_assigned() {
+    // unlike Init, TLC keeps walking Next's disjunctions once x' is assigned: `x' = x /\
+    // (TRUE \/ TRUE)` generates 2 successors (TLC: 3 generated, 1 distinct, depth 1)
+    assert_eq!(passed("NextAfterPlain"), (1, 3, 1));
+    // each TLCSet disjunct runs, and Inv reads the register as TLC checks each new
+    // successor, 3 at the first x = 2 (TLC: exit 0, 5 generated, 3 distinct, depth 3)
+    assert_eq!(passed("AfterAssigned"), (3, 5, 3));
+    // the second branch leaves the register at 2, so x = 1 steps to x = 2 (TLC: exit 12 on
+    // 0 -> 1 -> 2)
+    let r = run("NextEffectsPass").expect("NextEffectsPass checks");
+    assert_eq!(
+        r.verdict,
+        Verdict::Violated {
+            invariant: "Inv".into()
+        }
+    );
+    let trace = r.trace.expect("a trace");
+    let xs: Vec<&Json> = trace.json["trace"]
+        .as_array()
+        .expect("trace states")
+        .iter()
+        .map(|t| &t["vars"]["x"])
+        .collect();
+    assert_eq!(xs, [&json!(0), &json!(1), &json!(2)]);
 }
 
 #[test]
@@ -252,10 +274,10 @@ fn a_false_assert_in_next_is_told_apart() {
     // TLC exits 14 for it, rather than its 75 for another error computing a successor
     match run("AssertNext") {
         Ok(Report {
-            verdict: Verdict::NextError { action, assert, .. },
+            verdict: Verdict::NextError { action, cause, .. },
             ..
         }) => {
-            assert!(assert);
+            assert_eq!(cause, NextCause::Assert);
             assert_eq!(action.as_deref(), Some("Next"));
         }
         other => panic!("expected Assert's error, got {other:?}"),
@@ -554,4 +576,194 @@ fn slots_fill_where_the_compiled_checkers_table_does() {
         violated(run_with("SlotsFull", "SlotsFull", &with(6))),
         "Inv"
     );
+}
+
+#[test]
+fn skipping_liveness_refuses_a_box_it_cannot_split() {
+    // TLC checks `\A k \in {0, 1}: [](x # k)`, `Check(0)` and `LET P == x # 0 IN []P` as
+    // invariants, all false at x = 0 (TLC: exit 12), where dropping them would pass
+    let opts = Options {
+        skip_liveness: true,
+        ..Options::default()
+    };
+    for name in ["SkipForall", "SkipParam", "SkipLet"] {
+        match run_with(name, name, &opts) {
+            Err(Stop::Unsupported(m)) => {
+                assert!(m.contains("under a quantifier"), "{name}: {m}")
+            }
+            other => panic!("expected {name} refused, got {other:?}"),
+        }
+    }
+}
+
+#[test]
+fn a_view_reads_the_level_of_the_state_it_fingerprints() {
+    // `<<x, min(TLCGet("level"), 3)>>` tells the self-loop's states apart up to level 3,
+    // with or without an ACTION_CONSTRAINT (TLC: 3 distinct, 4 generated, depth 3)
+    assert_eq!(passed("FiniteViewLevel"), (3, 4, 3));
+    assert_eq!(passed("FiniteViewLevelAC"), (3, 4, 3));
+}
+
+#[test]
+fn a_constant_conjunct_of_the_specification_is_read_as_tlc_reads_it() {
+    // `FALSE /\ Init /\ [][Next]_x` and `CF /\ ..` with `CF == FALSE` are trivially false,
+    // and `TRUE /\ [][Next]_x` has no initial predicate (TLC: exit 151 for each)
+    assert_eq!(
+        config_error(run("InitSpecFalse")),
+        "The spec is trivially false because FALSE is false."
+    );
+    assert_eq!(
+        config_error(run("SpecFalseDef")),
+        "The spec is trivially false because CF is false."
+    );
+    assert_eq!(
+        config_error(run("SpecConstant")),
+        "The configuration file did not specify the initial state predicate."
+    );
+    // with no variables a FALSE conjunct is still trivially false, but a missing initial
+    // predicate finds no state (TLC: exit 151, then exit 0 with 0 states)
+    assert_eq!(
+        config_error(run("NoVarFalse")),
+        "The spec is trivially false because FALSE is false."
+    );
+    assert_eq!(passed("NoVarNoInit"), (0, 0, 0));
+    // TLC reads a constant invariant's value, the SPECIFICATION, a constant property's value,
+    // then wants an initial predicate (TLC: exit 151 for each)
+    assert_eq!(
+        config_error(run("SpecOrderInv")),
+        "The invariant of Inv is equal to FALSE"
+    );
+    assert_eq!(
+        config_error(run("SpecOrderProp")),
+        "The spec is trivially false because FALSE is false."
+    );
+    assert_eq!(
+        config_error(run("NoInitProp")),
+        "The property of P is equal to FALSE"
+    );
+}
+
+#[test]
+fn the_cfg_never_names_another_modules_local_definition() {
+    // the helper's `LOCAL Hidden == x = 0` is no invariant the root's cfg can name (TLC:
+    // exit 151, "The invariant Hidden specified in the configuration file is not defined")
+    assert_eq!(
+        config_error(run("LocalCfg")),
+        "the INVARIANT Hidden named in the cfg is not defined in the spec"
+    );
+}
+
+#[test]
+fn a_cardinality_past_tlcs_integers_is_tlcs_overflow() {
+    // the product of seven intervals holds 2^64 - 1 tuples, which TLC fails to count at
+    // x = 0 (exit 75) rather than wrap to -1 and pass
+    match run("CardWrap") {
+        Ok(Report {
+            verdict:
+                Verdict::InvariantError {
+                    invariant,
+                    message,
+                    initial: true,
+                },
+            ..
+        }) => {
+            assert_eq!(invariant, "Inv");
+            assert!(message.contains("Overflow"), "{message}");
+        }
+        other => panic!("expected TLC's overflow, got {other:?}"),
+    }
+}
+
+/// The states of a check's trace, each as `x=v` joined by spaces, `null` for a variable
+/// Next left unassigned
+fn trace_states(r: &Report) -> Vec<String> {
+    let t = r.trace.as_ref().expect("a trace");
+    t.json["trace"]
+        .as_array()
+        .expect("trace states")
+        .iter()
+        .map(|s| {
+            let tla = s["tla"].as_object().expect("the state's values");
+            tla.iter()
+                .map(|(k, v)| format!("{k}={}", v.as_str().expect("TLA+ text")))
+                .collect::<Vec<_>>()
+                .join(" ")
+        })
+        .collect()
+}
+
+#[test]
+fn a_successor_error_traces_the_successor_tlc_traces() {
+    // TLC exits 255 for `\div` by 0 in a CONSTRAINT, and 75 for most other errors there,
+    // by the Java class of the exception, which the interpreter does not tell apart
+    match run("ConstraintError") {
+        Err(Stop::Unsupported(m)) => assert!(m.contains("CONSTRAINT"), "{m}"),
+        other => panic!("expected ConstraintError refused, got {other:?}"),
+    }
+    // a CONSTRAINT that is no Boolean on x = 1 (TLC: exit 75), a false Assert in one
+    // (exit 14), each tracing 0 -> 1
+    for (name, cause, last) in [
+        ("ConstraintFlag", NextCause::ConstraintNotBoolean, "x=1"),
+        ("ConstraintAssert", NextCause::ConstraintAssert, "x=1 y=0"),
+    ] {
+        let r = run(name).unwrap_or_else(|e| panic!("{name} checks: {e:?}"));
+        match &r.verdict {
+            Verdict::NextError { cause: c, .. } => assert_eq!(*c, cause, "{name}"),
+            other => panic!("expected {name}'s error, got {other:?}"),
+        }
+        assert_eq!(
+            trace_states(&r).last().map(String::as_str),
+            Some(last),
+            "{name}"
+        );
+        assert_eq!(trace_states(&r).len(), 2, "{name}");
+    }
+    // `x < 2 => x' = x + 1` leaves x unassigned at x = 2 (TLC: exit 75, 0 -> 1 -> 2 -> null),
+    // and `TRUE /\ (x < 1 => x' = x + 1)` leaves y and z unassigned at once
+    for (name, want) in [
+        ("ImpliedAssign", vec!["x=0", "x=1", "x=2", "x=null"]),
+        ("ImpliedTwo", vec!["x=0 y=0 z=0", "x=1 y=null z=null"]),
+    ] {
+        let r = run(name).unwrap_or_else(|e| panic!("{name} checks: {e:?}"));
+        match &r.verdict {
+            Verdict::NextError { cause, message, .. } => {
+                assert_eq!(*cause, NextCause::Incomplete, "{name}");
+                assert!(
+                    message.starts_with(
+                        "Successor state is not completely specified by the next-state action."
+                    ),
+                    "{name}: {message}"
+                );
+            }
+            other => panic!("expected {name}'s error, got {other:?}"),
+        }
+        assert_eq!(trace_states(&r), want, "{name}");
+    }
+    let r = run("ImpliedTwo").expect("ImpliedTwo checks");
+    match r.verdict {
+        Verdict::NextError { message, .. } => assert!(
+            message.ends_with("The following variables are not defined: y, z."),
+            "{message}"
+        ),
+        other => panic!("expected an error, got {other:?}"),
+    }
+}
+
+#[test]
+fn a_cfg_value_outranks_the_invariant_it_names() {
+    // `CONSTANT Inv = TRUE` for a defined `Inv == x = 1` checks nothing (TLC: exit 0, 2
+    // generated, 1 distinct), and `CONSTANT Inv = 5` is TLC's cfg error
+    assert_eq!(passed("CfgValuedDef"), (1, 2, 1));
+    assert_eq!(
+        config_error(run("CfgValuedFive")),
+        "The invariant of Inv is equal to 5"
+    );
+}
+
+#[test]
+fn properties_are_checked_in_the_cfgs_order() {
+    // `PROPERTIES P Q` with `P == []A /\ x = 0` and `Q == []B`, both false at x = 0: TLC
+    // reports A, and P for the inline `[](x = 1)` (exit 12)
+    assert_eq!(violated(run("PropOrderNamed")), "A");
+    assert_eq!(violated(run("PropOrder")), "P");
 }

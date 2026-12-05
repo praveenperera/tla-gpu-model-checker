@@ -263,11 +263,10 @@ const CASES: &[Case] = &[
     ),
     case(&["cli/tests/specs/tlc/SortSeqVariable"], 151),
     // a false Assert exits 14 wherever TLC evaluates it: in a [][A]_v conjunct on a step the
-    // CONSTRAINT prunes, before an Append past the sequence's capacity, and in a CONSTRAINT or
-    // ACTION_CONSTRAINT
+    // CONSTRAINT prunes and before an Append past the sequence's capacity (in a CONSTRAINT or
+    // ACTION_CONSTRAINT, see `a_false_assert_in_a_constraint_traces_the_successor`)
     case(&["cli/tests/specs/tlc/PrunedAssert"], 14),
     case(&["cli/tests/specs/tlc/CutOrder"], 14),
-    case(&["cli/tests/specs/tlc/RuntimeAssert"], 14),
     // and in a quantifier over a set held as interned handles
     case(&["cli/tests/specs/tlc/InternAssert"], 14),
     // an Assert that reads a register its own action wrote fails in the trace's replay too
@@ -292,22 +291,6 @@ const CASES: &[Case] = &[
     // a temporal atom that fails on an initial state is evaluated only after Init, whose
     // error stops TLC first
     case(&["cli/tests/specs/tlc/InitTemporalFault"], 75),
-    case(
-        &[
-            "-config",
-            "ConstraintAssertState.cfg",
-            "cli/tests/specs/tlc/ConstraintAssert",
-        ],
-        14,
-    ),
-    case(
-        &[
-            "-config",
-            "ConstraintAssertStep.cfg",
-            "cli/tests/specs/tlc/ConstraintAssert",
-        ],
-        14,
-    ),
     case(&["cli/tests/specs/tlc/AssumeNotBoolean"], 10),
     // -simulate checks an action property on each step, and a temporal one over each
     // behavior, its states stuttering
@@ -611,6 +594,65 @@ fn tlc_continue_exits_as_tlc_does() {
         "{text}"
     );
     assert!(!text.contains("Assert"), "{text}");
+}
+
+/// A false Assert in a CONSTRAINT or ACTION_CONSTRAINT on a successor exits 14 with that
+/// successor in the trace, as TLC traces it: the generator refuses the model, and the default
+/// backend checks it on tier 0
+#[test]
+fn a_false_assert_in_a_constraint_traces_the_successor() {
+    const DIR: &str = "cli/tests/specs/tlc";
+    // (spec, cfg, TLC's trace of x)
+    let cases: &[(&str, &str, &[&str])] = &[
+        ("RuntimeAssert", "RuntimeAssert", &["0", "1"]),
+        (
+            "ConstraintAssert",
+            "ConstraintAssertState",
+            &["0", "1", "2"],
+        ),
+        ("ConstraintAssert", "ConstraintAssertStep", &["0", "1", "2"]),
+    ];
+    let run = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_warpspec"))
+            .args(args)
+            .env("WARPSPEC_GEN", generator())
+            .env("WARPSPEC_CACHE_DIR", cache_dir())
+            .env("WARPSPEC_NO_GPU", "1")
+            .env_remove("WARPSPEC_TIER0")
+            .current_dir(repo())
+            .output()
+            .expect("run warpspec")
+    };
+    for &(spec, cfg, trace) in cases {
+        let (s, c) = (format!("{DIR}/{spec}"), format!("{cfg}.cfg"));
+        let out = run(&["tlc", "-config", &c, &s]);
+        let text = stdout(&out);
+        assert_eq!(out.status.code(), Some(14), "{cfg}: {text}");
+        let last = trace.last().expect("a state");
+        assert!(
+            text.contains(&format!("<Next>\nx = {last}")),
+            "{cfg}: {text}"
+        );
+
+        let (s, c) = (format!("{s}.tla"), format!("{DIR}/{c}"));
+        let out = run(&["check", &s, &c, "--cpu", "--no-cache", "--json"]);
+        let v = json(&out);
+        assert_eq!(out.status.code(), Some(14), "{cfg}: {v}");
+        let xs: Vec<&str> = v["trace"]
+            .as_array()
+            .expect("a trace")
+            .iter()
+            .map(|t| t["tla"]["x"].as_str().expect("x"))
+            .collect();
+        assert_eq!(xs, trace, "{cfg}: {v}");
+
+        // the compiled tier alone refuses it rather than trace only the states before
+        let c = format!("{cfg}.cfg");
+        let out = check(&["-config", &c, &format!("{DIR}/{spec}")]);
+        let v = json(&out);
+        assert_eq!(out.status.code(), Some(1), "{cfg}: {v}");
+        assert_eq!(v["error"]["kind"], "generation", "{cfg}: {v}");
+    }
 }
 
 #[test]

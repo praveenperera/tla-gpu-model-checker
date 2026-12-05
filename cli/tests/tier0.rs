@@ -450,7 +450,6 @@ fn both_tiers_agree_with_tlc_on_the_review_repros() {
         ("InitDup", "InitDup", None, 0, ""),
         ("NativeOverride", "NativeOverride", None, 12, "Inv"),
         ("LabelUnusedPass", "LabelUnusedPass", None, 12, "Inv"),
-        ("AfterAssigned", "AfterAssigned", None, 12, "Inv"),
         (
             "AssertNext",
             "AssertNext",
@@ -570,6 +569,8 @@ fn tier0_refuses_the_options_the_compiled_tier_refuses() {
     let dir = tempfile::tempdir().expect("temp dir");
     let same = dir.path().join("trace.out");
     let same = same.to_str().expect("utf-8 temp dir");
+    let spill = dir.path().join("spill");
+    let spill = spill.to_str().expect("utf-8 temp dir");
     let s = spec("Lambda");
     for (extra, why) in [
         (
@@ -577,6 +578,10 @@ fn tier0_refuses_the_options_the_compiled_tier_refuses() {
             "would both be written to",
         ),
         (vec!["--lib", "/nonexistent-lib-dir"], "is not a directory"),
+        (
+            vec!["--skip-liveness", "--spill", spill],
+            "spills the liveness pass's state graph",
+        ),
     ] {
         for backend in ["interp", "auto"] {
             let mut args = vec!["check", &s, "--cpu", "--no-cache", "--json"];
@@ -592,4 +597,275 @@ fn tier0_refuses_the_options_the_compiled_tier_refuses() {
         }
     }
     assert!(!dir.path().join("trace.out").exists());
+    assert!(!dir.path().join("spill").exists());
+}
+
+/// What one tier answers on a review repro
+#[derive(Clone, Copy, Debug)]
+enum Answer {
+    /// TLC's pass with its distinct, generated and depth
+    Pass((u64, u64, u64)),
+    /// TLC's violation of the property, with the trace's values of `x`
+    Violation(&'static str, &'static [&'static str]),
+    /// TLC's error exit with the trace's values of `x`, `null` for one Next left unassigned
+    Error(i32, &'static [&'static str]),
+    /// TLC's config error
+    Config(&'static str),
+    /// a stop at a value past the compiled encoding, with exit 75 but not TLC's trace
+    Overflow,
+    /// a refusal before the search
+    Refused,
+}
+
+/// Repros where a tier once answered unlike TLC: each tier gives TLC's exit code, counts or
+/// trace, or refuses
+#[test]
+fn every_tier_gives_tlcs_verdict_or_refuses_on_the_r9_repros() {
+    use Answer::{Config, Error, Overflow, Pass, Refused, Violation};
+    const SPECS: &str = "interp/tests/specs";
+    let skip: &[&str] = &["--skip-liveness"];
+    // (module, extra flags, interp, auto, jit), confirmed with TLC 2026.12.01
+    let cases: &[(&str, &[&str], Answer, Answer, Answer)] = &[
+        // Next walks its later disjuncts after every variable is assigned, which the JIT
+        // cannot order against the invariants that read its registers
+        (
+            "AfterAssigned",
+            &[],
+            Pass((3, 5, 3)),
+            Pass((3, 5, 3)),
+            Refused,
+        ),
+        (
+            "NextEffectsPass",
+            &[],
+            Violation("Inv", &["0", "1", "2"]),
+            Violation("Inv", &["0", "1", "2"]),
+            Violation("Inv", &["0", "1", "2"]),
+        ),
+        // a box under a quantifier, an operator's argument or a LET, which --skip-liveness
+        // cannot split into TLC's invariants
+        (
+            "SkipForall",
+            skip,
+            Refused,
+            Violation("", &[]),
+            Violation("", &[]),
+        ),
+        (
+            "SkipParam",
+            skip,
+            Refused,
+            Violation("", &[]),
+            Violation("", &[]),
+        ),
+        (
+            "SkipLet",
+            skip,
+            Refused,
+            Violation("", &[]),
+            Violation("", &[]),
+        ),
+        // a VIEW reads TLCGet("level") of the successor it fingerprints
+        (
+            "FiniteViewLevel",
+            &[],
+            Pass((3, 4, 3)),
+            Pass((3, 4, 3)),
+            Refused,
+        ),
+        // a constant conjunct of the SPECIFICATION
+        (
+            "InitSpecFalse",
+            &[],
+            Config("The spec is trivially false because FALSE is false."),
+            Config("The spec is trivially false because FALSE is false."),
+            Refused,
+        ),
+        (
+            "SpecFalseDef",
+            &[],
+            Config("The spec is trivially false because CF is false."),
+            Config("The spec is trivially false because CF is false."),
+            Refused,
+        ),
+        (
+            "SpecConstant",
+            &[],
+            Config("The configuration file did not specify the initial state predicate."),
+            Config("The configuration file did not specify the initial state predicate."),
+            Refused,
+        ),
+        // a constant conjunct the compiled model would read as an Init with no state, and
+        // TLC's order: the INVARIANTs' values, the SPECIFICATION, then the PROPERTYs' values
+        (
+            "SpecFalseTyped",
+            &[],
+            Config("The spec is trivially false because CF is false."),
+            Config("The spec is trivially false because CF is false."),
+            Refused,
+        ),
+        (
+            "NoVarFalse",
+            &[],
+            Config("The spec is trivially false because FALSE is false."),
+            Config("The spec is trivially false because FALSE is false."),
+            Refused,
+        ),
+        (
+            "NoVarNoInit",
+            &[],
+            Pass((0, 0, 0)),
+            Pass((0, 0, 0)),
+            Pass((0, 0, 0)),
+        ),
+        (
+            "SpecOrderInv",
+            &[],
+            Config("The invariant of Inv is equal to FALSE"),
+            Config("The invariant of Inv is equal to FALSE"),
+            Config("The invariant of Inv is equal to FALSE"),
+        ),
+        (
+            "SpecOrderProp",
+            &[],
+            Config("The spec is trivially false because FALSE is false."),
+            Config("The spec is trivially false because FALSE is false."),
+            Refused,
+        ),
+        (
+            "NoInitProp",
+            &[],
+            Config("The property of P is equal to FALSE"),
+            Config("The property of P is equal to FALSE"),
+            Config("The property of P is equal to FALSE"),
+        ),
+        // the cfg cannot name another module's LOCAL definition
+        (
+            "LocalCfg",
+            &[],
+            Config("the INVARIANT Hidden named in the cfg is not defined in the spec"),
+            Config("the INVARIANT Hidden named in the cfg is not defined in the spec"),
+            Config("the INVARIANT Hidden named in the cfg is not defined in the spec"),
+        ),
+        // a CONSTRAINT error, whose exit code TLC takes from the kind of error, and a
+        // non-Boolean one, which TLC traces into the successor
+        ("ConstraintError", &[], Refused, Refused, Refused),
+        (
+            "ConstraintFlag",
+            &[],
+            Error(75, &["0", "1"]),
+            Error(75, &["0", "1"]),
+            Refused,
+        ),
+        // TLC traces the successor Next left incomplete
+        (
+            "ImpliedAssign",
+            &[],
+            Error(75, &["0", "1", "2", "null"]),
+            Error(75, &["0", "1", "2", "null"]),
+            Overflow,
+        ),
+        // a cfg value outranks the invariant it names
+        (
+            "CfgValuedDef",
+            &[],
+            Pass((1, 2, 1)),
+            Pass((1, 2, 1)),
+            Pass((1, 2, 1)),
+        ),
+        // PROPERTIES are checked in the cfg's order, so the first box TLC checks fails
+        (
+            "PropOrderNamed",
+            &[],
+            Violation("A", &["0"]),
+            Violation("A", &["0"]),
+            Violation("A", &["0"]),
+        ),
+    ];
+    for &(module, flags, interp, auto, jit) in cases {
+        for (backend, answer) in [("interp", interp), ("auto", auto), ("jit", jit)] {
+            let (s, c) = (
+                format!("{SPECS}/{module}.tla"),
+                format!("{SPECS}/{module}.cfg"),
+            );
+            let mut args = vec!["check", &s, &c, "--cpu", "--no-cache", "--json"];
+            args.extend(["--cpu-backend", backend]);
+            args.extend(flags);
+            let out = tier0(&args).output().expect("run warpspec");
+            let v = json(&out);
+            let at = format!("{module} under {backend}: {v}");
+            let xs = || -> Vec<String> {
+                v["trace"]
+                    .as_array()
+                    .expect("a trace")
+                    .iter()
+                    .map(|t| t["tla"]["x"].as_str().expect("x").to_owned())
+                    .collect()
+            };
+            match answer {
+                Pass(c) => {
+                    assert_eq!(out.status.code(), Some(0), "{at}");
+                    assert_eq!(counts(&v), c, "{at}");
+                }
+                Violation(property, trace) => {
+                    assert_eq!(out.status.code(), Some(12), "{at}");
+                    if !property.is_empty() {
+                        assert_eq!(v["violation"]["property"], property, "{at}");
+                        assert_eq!(xs(), trace, "{at}");
+                    }
+                }
+                Error(code, trace) => {
+                    assert_eq!(out.status.code(), Some(code), "{at}");
+                    assert_eq!(xs(), trace, "{at}");
+                }
+                Config(message) => {
+                    assert_eq!(out.status.code(), Some(151), "{at}");
+                    assert_eq!(v["error"]["message"], message, "{at}");
+                }
+                Overflow => {
+                    assert_eq!(out.status.code(), Some(75), "{at}");
+                    assert_eq!(v["error"]["kind"], "encoding_overflow", "{at}");
+                }
+                Refused => {
+                    assert_eq!(out.status.code(), Some(1), "{at}");
+                    assert_eq!(v["error"]["kind"], "generation", "{at}");
+                }
+            }
+        }
+    }
+
+    // a table --slots fills stops the run, cold or promoted, rather than falling back to an
+    // interpreter that ignores the bound
+    let s = format!("{SPECS}/SlotsFallback.tla");
+    for max in [None, Some("0")] {
+        let mut cmd = tier0(&["check", &s, "--cpu", "--no-cache", "--json", "--slots", "1"]);
+        if let Some(max) = max {
+            cmd.env("WARPSPEC_TIER0_MAX_STATES", max);
+        }
+        let out = cmd.output().expect("run warpspec");
+        let v = json(&out);
+        assert_eq!(out.status.code(), Some(1), "{max:?}: {v}");
+        assert_eq!(v["error"]["kind"], "capacity", "{max:?}: {v}");
+    }
+
+    // --tlc-ints needs no generator on a cold check
+    let s = format!("{SPECS}/TlcIntsMissingGen.tla");
+    for backend in ["interp", "auto"] {
+        let out = tier0(&[
+            "check",
+            &s,
+            "--cpu",
+            "--no-cache",
+            "--json",
+            "--tlc-ints",
+            "--cpu-backend",
+            backend,
+        ])
+        .env("WARPSPEC_GEN", "/nonexistent/tla-gpu-gen")
+        .output()
+        .expect("run warpspec");
+        let v = json(&out);
+        assert_eq!(out.status.code(), Some(0), "{backend}: {v}");
+        assert_eq!(counts(&v), (1, 2, 1), "{backend}: {v}");
+    }
 }
