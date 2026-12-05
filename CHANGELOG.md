@@ -50,6 +50,7 @@
 - Comparing sets of functions or records, and the keys of `@@`, raises TLC's error where TLC does.
 - Prints and file writes in constant definitions and `ASSUME`s happen exactly once under the default backend, and an `ASSUME` that calls a Java operator warpspec cannot compute stops as unsupported (exit 1) instead of failing as false.
 - Spec text that spells a generated helper's name no longer breaks the build, and deeply nested expressions no longer overflow the JIT's stack.
+- `TLCGet("-Dtlc2.tool.impl.Tool.cdot")` reads `"true"`, as under the TLC run whose `\cdot` warpspec matches, so `MCCRDT` and `MCReplicatedLog` from `tlaplus/Examples` pass their `ASSUME`.
 
 ## [0.2.1] - 2026-12-03
 

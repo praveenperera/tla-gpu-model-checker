@@ -1017,8 +1017,7 @@ impl Builtins {
                         eval_error(format!("TLCGet(\"{s}\") of a register never set"))
                     })
                 }
-                // a Java system property; the generator has none, so TLC's default, the key
-                _ if s.starts_with("-D") => Ok(CV::Str(s.clone())),
+                _ if s.starts_with("-D") => Ok(jvm_property(s)),
                 _ => Err(format!("TLCGet(\"{s}\") is not supported")),
             },
             _ => Err(eval_error(format!("TLCGet of {k}"))),
@@ -1054,7 +1053,7 @@ impl Builtins {
                 (None, Some(why)) => Err(format!("TLCGet(\"stats\") in a POSTCONDITION: {why}")),
                 (None, None) => Err(eval_error(format!("TLCGet({s}) was undefined."))),
             },
-            _ if s.starts_with("-D") => Ok(CV::Str(s.clone())),
+            _ if s.starts_with("-D") => Ok(jvm_property(s)),
             _ => match (run.counters.get(s.as_str()), &run.missing) {
                 (Some(v), _) => Ok(v.clone()),
                 (None, Some(why)) if COUNTERS.contains(&s.as_str()) => {
@@ -3420,6 +3419,21 @@ fn java_format(template: &str, params: &[String]) -> R<String> {
 /// A byte string as the sequence of its bytes, each 0..255, as ToCBOR gives it
 fn bytes_tuple(bytes: Vec<u8>) -> CV {
     CV::Tup(bytes.into_iter().map(|b| CV::Int(b.into())).collect())
+}
+
+/// The Java system properties of the TLC run whose semantics warpspec implements, as
+/// `TLCGet("-D<name>")` reads them: warpspec evaluates `\cdot` as TLC does only with
+/// `-Dtlc2.tool.impl.Tool.cdot=true` (without it TLC refuses the operator)
+const JVM_PROPERTIES: &[(&str, &str)] = &[("tlc2.tool.impl.Tool.cdot", "true")];
+
+/// `TLCGet(key)` of a `-D` key: the property's value, or, for a property TLC would run
+/// without, TLC's default, the key itself
+fn jvm_property(key: &str) -> CV {
+    let name = key.strip_prefix("-D").unwrap_or(key);
+    match JVM_PROPERTIES.iter().find(|(n, _)| *n == name) {
+        Some((_, v)) => CV::Str((*v).to_string()),
+        None => CV::Str(key.to_string()),
+    }
 }
 
 #[cfg(test)]
