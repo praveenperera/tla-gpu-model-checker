@@ -30,11 +30,15 @@ fn main() {
                 println!("print: {}", p.join("  "));
             }
             println!("{:?}", r.verdict);
+            let init = match r.stats.init {
+                Some(i) => format!("{} of {}", i.distinct, i.generated),
+                None => "unfinished".to_string(),
+            };
             println!(
-                "init {} distinct {} generated {} depth {} widest {} in {:.3} ms",
-                r.stats.init,
+                "init {init} distinct {} generated {} queue {} depth {} widest {} in {:.3} ms",
                 r.stats.distinct,
                 r.stats.generated,
+                r.stats.queue,
                 r.stats.depth,
                 r.stats.widest_level,
                 r.stats.seconds * 1e3

@@ -24,7 +24,9 @@ use crate::cache::Cache;
 use crate::check::{CheckOptions, Inputs};
 use crate::cpu_backend::{CpuBackend, CpuBackendChoice};
 use crate::generator::{self, AfterCheck, Ints, Lowering};
-use crate::outcome::{EvalError, Raised, SearchStats, Stats, Stop, StopKind, Verdict};
+use crate::outcome::{
+    EvalError, InitTotals, Raised, SearchStats, Stats, Stop, StopKind, StoppedBfs, Verdict,
+};
 use crate::report::Draft;
 use crate::runtime;
 
@@ -55,6 +57,11 @@ pub struct Tier0 {
     pub reason: Option<String>,
     /// Loading and searching, in seconds
     pub seconds: f64,
+    /// The evaluation error, one TLC raises too, that a cold check met and handed to the
+    /// compiled pipeline to report in TLC's words, which that pipeline must then report as
+    /// an error too
+    #[serde(skip)]
+    pub handed_error: Option<String>,
 }
 
 /// What became of a check tier 0 took part in, as the report's `tier0.outcome` names it
@@ -340,6 +347,43 @@ pub(crate) fn fallback(
     }
 }
 
+/// The error behind an interpreter's error verdict, in the interpreter's words
+fn error_message(v: &warpspec_interp::Verdict) -> String {
+    use warpspec_interp::Verdict as V;
+    match v {
+        V::InvariantError {
+            invariant, message, ..
+        } => format!("evaluating {invariant}: {message}"),
+        V::NextError { message, .. } | V::InitError { message } | V::Assumption { message } => {
+            message.clone()
+        }
+        v => format!("{v:?}"),
+    }
+}
+
+/// The compiled pipeline's verdict `v` on a cold check, unless tier 0 met an evaluation
+/// error TLC raises too and handed it on, and `v` is no error: the two disagree, and the
+/// check stops rather than give an answer TLC does not
+pub(crate) fn agree(report: &Draft, v: Verdict) -> Verdict {
+    let Some(met) = report.tier0.as_ref().and_then(|t| t.handed_error.as_ref()) else {
+        return v;
+    };
+    if matches!(v, Verdict::Error(_) | Verdict::Stopped(_)) {
+        return v;
+    }
+    Verdict::Stopped(
+        Stop::new(
+            StopKind::Runner,
+            format!(
+                "the tier-0 interpreter met an evaluation error TLC raises ({met}), where the \
+                 compiled pipeline found `{}`; the two disagree, so the check gives neither",
+                v.label()
+            ),
+        )
+        .with_hint("check this spec with TLC"),
+    )
+}
+
 fn first_line(s: &str) -> &str {
     s.lines().next().unwrap_or(s)
 }
@@ -356,6 +400,7 @@ fn adopt(report: &mut Draft, tried: Draft) {
     report.trace = tried.trace;
     report.lasso_trace = None;
     report.trace_text = tried.trace_text;
+    report.stopped_bfs = tried.stopped_bfs;
     report.timings.run_s = tried.timings.run_s;
     report.timings.search_s = tried.timings.search_s;
     report.notes.extend(tried.notes);
@@ -385,6 +430,7 @@ fn run(
         outcome,
         reason,
         seconds,
+        handed_error: None,
     };
     let declined = |report: &mut Draft, outcome, why: String| {
         if opts.progress {
@@ -435,11 +481,15 @@ fn run(
             | warpspec_interp::Verdict::Deadlock
     );
     if how == Use::Cold && error {
-        return declined(
+        declined(
             report,
             Outcome::Declined,
             "it met an evaluation error, which the compiled pipeline reports".to_string(),
-        );
+        )?;
+        if let Some(t) = report.tier0.as_mut() {
+            t.handed_error = Some(error_message(&r.verdict));
+        }
+        return Ok(None);
     }
     report.spec = Some(inputs.spec.clone());
     report.cfg = Some(inputs.cfg.clone());
@@ -495,6 +545,7 @@ fn run(
     {
         crate::check::note_to(report, opts, format!("TLC's error: {message}"));
     }
+    report.stopped_bfs = stopped(&r.verdict, &r.stats);
     let v = verdict(r.verdict, &r.stats);
     *after = after_check(opts, inputs, report.trace.is_some(), &v)?;
     // the trace's heading is the verdict's, which the JSON and the exit code read too
@@ -543,6 +594,32 @@ fn verdict(v: warpspec_interp::Verdict, s: &warpspec_interp::Stats) -> Verdict {
     }
 }
 
+/// The totals TLC closes with after the failure `v` stopped the search, counted where it
+/// stopped. TLC prints none for an initial state that violates an invariant, which it
+/// reports as Init finds it, and none after a pass, whose stats are the verdict's
+fn stopped(v: &warpspec_interp::Verdict, s: &warpspec_interp::Stats) -> Option<StoppedBfs> {
+    use warpspec_interp::Verdict as V;
+    match v {
+        V::Passed | V::Assumption { .. } => None,
+        // TLC prints no totals for a violation on an initial state
+        V::Violated { .. } | V::PropertyViolated { .. } if s.init.is_none() => None,
+        _ => Some(StoppedBfs {
+            depth: s.depth,
+            generated: s.generated,
+            distinct: s.distinct,
+            queue: s.queue,
+            init: s.init.map(init_totals),
+        }),
+    }
+}
+
+fn init_totals(i: warpspec_interp::InitCount) -> InitTotals {
+    InitTotals {
+        distinct: i.distinct,
+        generated: i.generated,
+    }
+}
+
 fn stats(s: &warpspec_interp::Stats) -> Stats {
     let per = |n: u64| {
         if s.seconds > 0.0 {
@@ -556,7 +633,7 @@ fn stats(s: &warpspec_interp::Stats) -> Stats {
         generated: s.generated,
         depth: s.depth,
         search: SearchStats {
-            init: s.init,
+            init: s.init.map(init_totals).unwrap_or_default(),
             widest_level: s.widest_level,
             seconds: s.seconds,
             distinct_per_s: per(s.distinct),
@@ -581,6 +658,7 @@ mod tests {
             outcome: Outcome::Promoted,
             reason: Some("more than 10 distinct states".into()),
             seconds: 0.5,
+            handed_error: None,
         };
         assert_eq!(
             json(&t),
@@ -590,6 +668,7 @@ mod tests {
             outcome: Outcome::Checked,
             reason: None,
             seconds: 0.0,
+            handed_error: None,
         };
         assert_eq!(
             json(&checked),

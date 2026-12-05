@@ -412,6 +412,7 @@ pub fn run(mut opts: CheckOptions) -> Report {
         // only where it refuses the spec too
         if compiled {
             verdict = crate::interp::fallback(&opts, &mut draft, &mut after, verdict);
+            verdict = crate::interp::agree(&draft, verdict);
         }
         if let Some(failed) = unsettled
             && matches!(verdict, Verdict::Error(EvalError::EncodingOverflow(_)))
@@ -1777,7 +1778,7 @@ pub fn gen_only(
     out: &Path,
     flags: &GenFlags,
     cache_dir: Option<&Path>,
-) -> Result<(), Verdict> {
+) -> Result<(), Box<Verdict>> {
     let inputs = Inputs::resolve(spec, Some(cfg))?;
     let gen_bin = generator::locate()?;
     let cache =
@@ -1806,7 +1807,7 @@ pub fn gen_only(
     for line in prints {
         eprintln!("{line}");
     }
-    let g = g.map_err(|f| *f.verdict)?;
+    let g = g.map_err(|f| f.verdict)?;
     eprintln!(
         "{}: {}",
         out.display(),

@@ -327,6 +327,7 @@ impl Report {
             "threads": self.draft.threads,
             "device": self.draft.device,
             "stats": stats,
+            "stopped_bfs": self.draft.stopped_bfs,
             "simulation": self.draft.simulation.as_ref().map(Simulation::to_json),
             "violation": violation,
             "trace": self.draft.trace,

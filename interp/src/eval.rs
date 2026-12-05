@@ -26,14 +26,100 @@ pub(crate) enum Binding<'p> {
     /// variables that only later conjuncts assign
     Thunk(&'p Expr, Env<'p>),
     /// An argument an expression passes to an operator, evaluated where the body first uses
-    /// it, as TLC passes a `LazyValue`, so one the body never reads never runs; its value in
-    /// the unprimed state is kept, as the state is the call's own throughout
-    Arg(&'p Expr, Env<'p>, RefCell<Option<Value>>),
+    /// it, as TLC passes a `LazyValue`, so one the body never reads never runs; its value is
+    /// kept for the states it was computed in
+    Arg(&'p Expr, Env<'p>, Memo),
     /// An operator argument
     Op(Closure<'p>),
-    /// A LET definition of the group whose frame holds it, with how the frame was entered; a
-    /// kept value is for the primed context it was computed in
-    Let(&'p LetDef, LetFrom, RefCell<Option<(bool, Value)>>),
+    /// A LET definition of the group whose frame holds it, with how the frame was entered,
+    /// and the value it keeps for the states it was computed in
+    Let(&'p LetDef, LetFrom, Memo),
+}
+
+/// The value a lazy argument or LET definition keeps, as TLC's `LazyValue` caches one: with
+/// the states and control it was computed under, and reused only under the same control where
+/// each variable those states assigned holds the same value. So a value computed for one
+/// partial successor, or outside an ENABLED, is never read for another successor or inside
+/// an ENABLED's witness
+#[derive(Default)]
+pub(crate) struct Memo(RefCell<Option<Kept>>);
+
+struct Kept {
+    value: Value,
+    enabled: bool,
+    /// The variables of the current state, then of the next, `None` where unassigned, as TLC
+    /// copies both states into a `LazyValue`'s cache; one allocation, as a value is kept at
+    /// every first use of an argument
+    seen: Vec<Option<Value>>,
+    /// Where the next state's variables start in `seen`
+    split: usize,
+}
+
+/// Appends the variables `st` assigns, `None` where it assigns none
+fn snapshot(st: St<'_>, out: &mut Vec<Option<Value>>) {
+    match st {
+        St::None => {}
+        St::Full(s) => out.extend(s.iter().cloned().map(Some)),
+        St::Partial(s) => out.extend_from_slice(s),
+    }
+}
+
+/// Whether `st` assigns each variable `kept` assigns the same value, as TLC's
+/// `TLCState.isSubset`: a pair TLC cannot compare is not the same
+fn within(kept: &[Option<Value>], st: St<'_>) -> bool {
+    for (i, k) in kept.iter().enumerate() {
+        let Some(k) = k else { continue };
+        let now = match st {
+            St::None => None,
+            St::Full(s) => s.get(i),
+            St::Partial(s) => s.get(i).and_then(Option::as_ref),
+        };
+        if !now.is_some_and(|now| value::same(now, k)) {
+            return false;
+        }
+    }
+    true
+}
+
+/// How many variables `st` holds a slot for
+fn width(st: St<'_>) -> usize {
+    match st {
+        St::None => 0,
+        St::Full(s) => s.len(),
+        St::Partial(s) => s.len(),
+    }
+}
+
+impl Memo {
+    /// The value kept for evaluating in `cx`, if one may be reused there. TLC evaluates a
+    /// primed expression with no next state, where it never caches
+    fn get(&self, cx: &Ctx) -> Option<Value> {
+        if cx.primed {
+            return None;
+        }
+        let kept = self.0.borrow();
+        let k = kept.as_ref()?;
+        let (cur, next) = k.seen.split_at(k.split);
+        (k.enabled == cx.enabled && within(cur, cx.cur) && within(next, cx.next))
+            .then(|| k.value.clone())
+    }
+
+    /// Keeps `v`, computed in `cx`, in place of any value kept before
+    fn put(&self, cx: &Ctx, v: &Value) {
+        if cx.primed {
+            return;
+        }
+        let mut seen = Vec::with_capacity(width(cx.cur) + width(cx.next));
+        snapshot(cx.cur, &mut seen);
+        let split = seen.len();
+        snapshot(cx.next, &mut seen);
+        *self.0.borrow_mut() = Some(Kept {
+            value: v.clone(),
+            enabled: cx.enabled,
+            seen,
+            split,
+        });
+    }
 }
 
 /// How a LET's frame was entered, which decides whether TLC keeps the values of its
@@ -81,6 +167,8 @@ pub(crate) struct Ctx<'a> {
     pub next: St<'a>,
     /// Inside `e'`, where `cur` is the next state
     pub primed: bool,
+    /// Inside an ENABLED's witness, where TLC evaluates under its `Enabled` control
+    pub enabled: bool,
 }
 
 impl<'a> Ctx<'a> {
@@ -88,6 +176,7 @@ impl<'a> Ctx<'a> {
         cur: St::None,
         next: St::None,
         primed: false,
+        enabled: false,
     };
 
     pub fn state(s: &'a [Value]) -> Self {
@@ -95,6 +184,7 @@ impl<'a> Ctx<'a> {
             cur: St::Full(s),
             next: St::None,
             primed: false,
+            enabled: false,
         }
     }
 
@@ -103,6 +193,17 @@ impl<'a> Ctx<'a> {
             cur: St::Full(s),
             next: St::Full(t),
             primed: false,
+            enabled: false,
+        }
+    }
+
+    /// The context of `e'` evaluated in this one: the next state read as the current one
+    pub fn primed(&self) -> Ctx<'a> {
+        Ctx {
+            cur: self.next,
+            next: St::None,
+            primed: true,
+            enabled: self.enabled,
         }
     }
 }
@@ -269,11 +370,7 @@ impl<'p> Machine<'p> {
                 if cx.primed {
                     return Err(Fault::unsupported("a primed expression inside a prime"));
                 }
-                let pcx = Ctx {
-                    cur: cx.next,
-                    next: St::None,
-                    primed: true,
-                };
+                let pcx = cx.primed();
                 self.eval(x, env, &pcx)
             }
             Expr::Call(id, args) => self.call_global(*id, args, env, cx),
@@ -332,13 +429,11 @@ impl<'p> Machine<'p> {
             }
             Expr::In(a, b) => {
                 let x = self.eval(a, env, cx)?;
-                let s = self.eval(b, env, cx)?;
-                Ok(Value::Bool(value::member(&x, &s)?))
+                self.member_of(&x, b, env, cx).map(Value::Bool)
             }
             Expr::NotIn(a, b) => {
                 let x = self.eval(a, env, cx)?;
-                let s = self.eval(b, env, cx)?;
-                Ok(Value::Bool(!value::member(&x, &s)?))
+                self.member_of(&x, b, env, cx).map(|m| Value::Bool(!m))
             }
             Expr::If(c, a, b) => {
                 if self.bool(c, env, cx)? {
@@ -546,11 +641,7 @@ impl<'p> Machine<'p> {
                     return Err(Fault::unsupported("UNCHANGED inside a prime"));
                 }
                 let now = self.eval(x, env, cx)?;
-                let pcx = Ctx {
-                    cur: cx.next,
-                    next: St::None,
-                    primed: true,
-                };
+                let pcx = cx.primed();
                 let then = self.eval(x, env, &pcx)?;
                 Ok(Value::Bool(value::eq(&now, &then)?))
             }
@@ -581,14 +672,31 @@ impl<'p> Machine<'p> {
         }
     }
 
+    /// Whether `x` is a member of the set `set` evaluates to. TLC tests a set it has just
+    /// enumerated, which it has not sorted, member by member in the order written, so it
+    /// compares `x` with each member until one equals it and fails only on a member it
+    /// reaches that it cannot compare, where sorting the set would fail before any
+    fn member_of(&self, x: &Value, set: &'p Expr, env: &Env<'p>, cx: &Ctx) -> R<bool> {
+        let Expr::SetEnum(xs) = set else {
+            let s = self.eval(set, env, cx)?;
+            return value::member(x, &s);
+        };
+        let members = xs
+            .iter()
+            .map(|e| self.eval(e, env, cx))
+            .collect::<R<Vec<_>>>()?;
+        for m in &members {
+            if value::eq(m, x)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     /// Whether `v` is unchanged from the current state to the next
     fn unchanged_value(&self, v: &'p Expr, env: &Env<'p>, cx: &Ctx) -> R<bool> {
         let now = self.eval(v, env, cx)?;
-        let pcx = Ctx {
-            cur: cx.next,
-            next: St::None,
-            primed: true,
-        };
+        let pcx = cx.primed();
         let then = self.eval(v, env, &pcx)?;
         value::eq(&now, &then)
     }
@@ -599,14 +707,11 @@ impl<'p> Machine<'p> {
             Binding::Val(v) => Ok(v.clone()),
             Binding::Thunk(x, tenv) => self.eval(x, tenv, cx),
             Binding::Arg(x, tenv, memo) => {
-                if cx.primed {
-                    return self.eval(x, tenv, cx);
-                }
-                if let Some(v) = &*memo.borrow() {
-                    return Ok(v.clone());
+                if let Some(v) = memo.get(cx) {
+                    return Ok(v);
                 }
                 let v = self.eval(x, tenv, cx)?;
-                *memo.borrow_mut() = Some(v.clone());
+                memo.put(cx, &v);
                 Ok(v)
             }
             Binding::Let(d, from, memo) => {
@@ -616,16 +721,13 @@ impl<'p> Machine<'p> {
                 // an expression's LET keeps every value, as TLC keeps it, effects and all;
                 // one an action walks keeps only a value that cannot differ between uses
                 let keep = d.memo || *from == LetFrom::Expression;
-                if keep
-                    && let Some((p, v)) = &*memo.borrow()
-                    && *p == cx.primed
-                {
-                    return Ok(v.clone());
+                if keep && let Some(v) = memo.get(cx) {
+                    return Ok(v);
                 }
                 let fenv = Some(frame.clone());
                 let v = self.eval(&d.body, &fenv, cx)?;
                 if keep {
-                    *memo.borrow_mut() = Some((cx.primed, v.clone()));
+                    memo.put(cx, &v);
                 }
                 Ok(v)
             }
@@ -728,7 +830,7 @@ impl<'p> Machine<'p> {
         let _ = cx;
         Ok(match defer {
             Defer::EachUse => Binding::Thunk(a, env.clone()),
-            Defer::FirstUse => Binding::Arg(a, env.clone(), RefCell::new(None)),
+            Defer::FirstUse => Binding::Arg(a, env.clone(), Memo::default()),
         })
     }
 
@@ -1001,7 +1103,7 @@ pub(crate) fn let_frame<'p>(g: &'p LetGroup, env: &Env<'p>, from: LetFrom) -> En
         env,
         g.defs
             .iter()
-            .map(|d| Binding::Let(d, from, RefCell::new(None)))
+            .map(|d| Binding::Let(d, from, Memo::default()))
             .collect(),
     )
 }

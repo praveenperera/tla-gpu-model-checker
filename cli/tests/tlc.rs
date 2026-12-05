@@ -2229,3 +2229,98 @@ fn nowarning_walks_next_after_every_variable_is_assigned() {
         );
     }
 }
+
+/// `tlc(args)` checked by the tier-0 interpreter alone
+fn tlc_interp(args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_warpspec"))
+        .arg("tlc")
+        .args(args)
+        .env("WARPSPEC_CPU_BACKEND", "interp")
+        .env("WARPSPEC_GEN", "/nonexistent/tla-gpu-gen")
+        .env("WARPSPEC_CACHE_DIR", cache_dir())
+        .env("WARPSPEC_NO_GPU", "1")
+        .current_dir(repo())
+        .output()
+        .expect("run warpspec tlc")
+}
+
+#[test]
+fn tier0_closes_a_failure_with_tlcs_totals_where_it_stopped() {
+    // (module, exit, Init's message, the closing totals and depth), each as TLC 2026.11.28
+    // prints them with one worker; TLC prints none of them for an initial state that violates
+    // an invariant, and no Init message for an error before Init finished
+    type Case = (
+        &'static str,
+        i32,
+        Option<(u16, &'static str)>,
+        Option<(&'static str, &'static str)>,
+    );
+    let cases: &[Case] = &[
+        (
+            "ViolationCounts",
+            12,
+            Some((2190, "1 distinct state generated")),
+            Some((
+                "2 states generated, 2 distinct states found, 0 states left on queue.",
+                "The depth of the complete state graph search is 2.",
+            )),
+        ),
+        (
+            "DeadL2",
+            11,
+            Some((2190, "2 distinct states generated")),
+            Some((
+                "5 states generated, 5 distinct states found, 1 states left on queue.",
+                "The depth of the complete state graph search is 3.",
+            )),
+        ),
+        (
+            "DeadInitDup",
+            11,
+            Some((2191, "3 states generated, with 2 of them distinct")),
+            Some((
+                "3 states generated, 2 distinct states found, 1 states left on queue.",
+                "The depth of the complete state graph search is 1.",
+            )),
+        ),
+        (
+            "NoInitCounts",
+            0,
+            Some((2191, "1 state generated, with 0 of them distinct")),
+            Some((
+                "1 states generated, 0 distinct states found, 0 states left on queue.",
+                "The depth of the complete state graph search is 1.",
+            )),
+        ),
+        (
+            "ViewCounts",
+            0,
+            Some((2191, "2 states generated, with 1 of them distinct")),
+            Some((
+                "3 states generated, 1 distinct states found, 0 states left on queue.",
+                "The depth of the complete state graph search is 1.",
+            )),
+        ),
+        ("InitViol", 12, None, None),
+    ];
+    for &(module, code, init, closing) in cases {
+        let spec = format!("interp/tests/specs/{module}");
+        let out = tlc_interp(&["-tool", "-workers", "1", &spec]);
+        let text = stdout(&out);
+        assert_eq!(out.status.code(), Some(code), "{module}: {text}");
+        let f = frames(&text);
+        let msg = |c: u16| -> Option<&str> {
+            f.iter()
+                .find(|(code, ..)| *code == c)
+                .map(|(.., t)| t.as_str())
+        };
+        let got_init = [2190, 2191].into_iter().find_map(|c| {
+            msg(c).map(|t| {
+                let t = t.trim_start_matches("Finished computing initial states: ");
+                (c, t.split(" at ").next().unwrap_or(t).trim_end_matches('.'))
+            })
+        });
+        assert_eq!(got_init, init, "{module}: {text}");
+        assert_eq!(msg(2199).zip(msg(2194)), closing, "{module}: {text}");
+    }
+}

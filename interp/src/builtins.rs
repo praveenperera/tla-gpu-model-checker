@@ -446,7 +446,7 @@ impl<'p> Machine<'p> {
                 let v = ev(0)?;
                 Ok(Value::Str(self.prog.interner.atom(&v.to_string())))
             }
-            Bi::TlcEval => ev(0),
+            Bi::TlcEval => tlc_eval(ev(0)?),
             Bi::JavaTime | Bi::RandomElement | Bi::Any => Err(Fault::unsupported(format!(
                 "{bi:?}, which TLC computes from the clock or randomness"
             ))),
@@ -500,5 +500,21 @@ fn permute(idx: &mut Vec<usize>, k: usize, f: &mut dyn FnMut(&[usize])) {
         idx.swap(k, i);
         permute(idx, k + 1, f);
         idx.swap(k, i);
+    }
+}
+
+/// `TLCEval(v)` as TLC forces it: a set it holds lazily is listed, an interval too, and `Nat`,
+/// `Int`, `STRING` and `Seq(S)`, which TLC never lists, stay as they are. Listing any other
+/// infinite set is TLC's error
+fn tlc_eval(v: Value) -> R<Value> {
+    let Value::Lazy(l) = &v else {
+        return Ok(v);
+    };
+    match &**l {
+        Lazy::Nat | Lazy::Int | Lazy::Strings | Lazy::Seq(_) => Ok(v),
+        l if is_unlisted(l) => Err(Fault::eval(format!(
+            "Attempted to enumerate the non-enumerable set {v} computing TLCEval"
+        ))),
+        l => value::materialize(l),
     }
 }

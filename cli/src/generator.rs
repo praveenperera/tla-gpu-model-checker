@@ -327,7 +327,7 @@ pub fn generate(
         bin, spec, cfg, out, gpu, lowering, flags, effects, bundled, cancel, &mut said,
     )
     .map_err(|verdict| Failed {
-        verdict: Box::new(verdict),
+        verdict,
         prints: said.prints,
         effects: said.effects,
     })
@@ -374,7 +374,7 @@ fn run(
     bundled: &Path,
     cancel: Option<&crate::proc::Cancel>,
     said: &mut Said,
-) -> Result<Generated, Verdict> {
+) -> Result<Generated, Box<Verdict>> {
     let dir = spec_dir(spec);
     let mut cmd = Command::new(bin);
     cmd.arg(spec)
@@ -470,10 +470,10 @@ fn run(
         .collect();
     if !output.status.success() {
         let v = parse_generator_failure(&stderr, output.status.code());
-        return Err(match flags.ints {
+        return Err(Box::new(match flags.ints {
             Ints::Tlc => init_overflow(v),
             Ints::Default | Ints::Bits(_) => v,
-        });
+        }));
     }
 
     let notes = text

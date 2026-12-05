@@ -1058,3 +1058,134 @@ fn non_enumerable_subseteq_and_seq_empty_never_report_false_success() {
         assert_eq!(outcome(&v), "refused", "{name} auto promoted: {v}");
     }
 }
+
+/// The r12 repros on tier 0, alone and as a cold check runs it: TLC's exit, trace and the
+/// totals it closes with, which the JSON report carries as `stopped_bfs` after a failure
+#[test]
+fn tier0_gives_tlcs_verdict_trace_and_totals_on_the_r12_repros() {
+    const SPECS: &str = "interp/tests/specs";
+    // (module, exit, the trace's states as `var=value` joined by spaces, then generated,
+    // distinct, left on the queue and depth after a failure), TLC 2026.11.28
+    type Case = (
+        &'static str,
+        i32,
+        &'static [&'static str],
+        Option<(u64, u64, u64, u64)>,
+    );
+    let cases: &[Case] = &[
+        // a nested ENABLED reads its own witness, so Test holds and x = 0 deadlocks
+        ("NestedEnabledArg", 11, &["x=0"], Some((1, 1, 0, 1))),
+        ("NestedEnabledLet", 11, &["x=0"], Some((1, 1, 0, 1))),
+        ("NestedEnabledLetDirect", 11, &["x=0"], Some((1, 1, 0, 1))),
+        ("NestedEnabledPartial", 11, &["x=0"], Some((1, 1, 0, 1))),
+        // TLCEval lists 1..2, which a state keeps as written
+        ("ForceInterval", 12, &["x=0"], None),
+        ("KeepInterval", 12, &["x=1..2"], None),
+        (
+            "IntervalTrace",
+            12,
+            &["x=1..2", "x=1..3"],
+            Some((2, 2, 0, 2)),
+        ),
+        ("ViolationCounts", 12, &["x=0", "x=1"], Some((2, 2, 0, 2))),
+        ("QueueViol", 12, &["x=0", "x=10"], Some((4, 4, 2, 2))),
+    ];
+    for &(module, code, trace, stopped) in cases {
+        for backend in ["interp", "auto"] {
+            let s = format!("{SPECS}/{module}.tla");
+            let out = tier0(&[
+                "check",
+                &s,
+                "--cpu",
+                "--no-cache",
+                "--json",
+                "--cpu-backend",
+                backend,
+            ])
+            .output()
+            .expect("run warpspec");
+            let v = json(&out);
+            let at = format!("{module} under {backend}: {v}");
+            assert_eq!(out.status.code(), Some(code), "{at}");
+            assert_eq!(outcome(&v), "checked", "{at}");
+            let states: Vec<String> = v["trace"]
+                .as_array()
+                .expect("a trace")
+                .iter()
+                .map(|t| {
+                    let tla = t["tla"].as_object().expect("the state's values");
+                    tla.iter()
+                        .map(|(k, x)| format!("{k}={}", x.as_str().expect("TLA+ text")))
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                })
+                .collect();
+            assert_eq!(states, trace, "{at}");
+            let b = &v["stopped_bfs"];
+            if let Some((generated, distinct, queue, depth)) = stopped {
+                let n = |k: &str| b[k].as_u64();
+                assert_eq!(
+                    (n("generated"), n("distinct"), n("queue"), n("depth")),
+                    (Some(generated), Some(distinct), Some(queue), Some(depth)),
+                    "{at}"
+                );
+            }
+        }
+    }
+
+    // an initial state that violates the invariant stops Init, after which TLC prints no
+    // totals
+    let s = format!("{SPECS}/InitViol.tla");
+    let out = tier0(&["check", &s, "--cpu", "--no-cache", "--json"])
+        .output()
+        .expect("run warpspec");
+    let v = json(&out);
+    assert_eq!(out.status.code(), Some(12), "{v}");
+    assert!(v["stopped_bfs"].is_null(), "{v}");
+
+    // an invariant that fails to evaluate on the second initial state stops with every
+    // initial state kept so far still queued, the failing one included
+    let s = format!("{SPECS}/InitInvErr.tla");
+    let out = tier0(&[
+        "check",
+        &s,
+        "--cpu",
+        "--no-cache",
+        "--json",
+        "--cpu-backend",
+        "interp",
+    ])
+    .output()
+    .expect("run warpspec");
+    let v = json(&out);
+    assert_eq!(out.status.code(), Some(75), "{v}");
+    let b = &v["stopped_bfs"];
+    let n = |k: &str| b[k].as_u64();
+    assert_eq!(
+        (n("generated"), n("distinct"), n("queue"), n("depth")),
+        (Some(2), Some(2), Some(2), Some(1)),
+        "{v}"
+    );
+
+    // `0 \notin {1, TRUE}` is TLC's error (exit 75): tier 0 alone reports it, and a cold check
+    // whose compiled pipeline passes it stops rather than pass
+    let s = format!("{SPECS}/TypedSetTail.tla");
+    for (backend, code, kind) in [("interp", 75, None), ("auto", 1, Some("runner"))] {
+        let out = tier0(&[
+            "check",
+            &s,
+            "--cpu",
+            "--no-cache",
+            "--json",
+            "--cpu-backend",
+            backend,
+        ])
+        .output()
+        .expect("run warpspec");
+        let v = json(&out);
+        assert_eq!(out.status.code(), Some(code), "{backend}: {v}");
+        if let Some(kind) = kind {
+            assert_eq!(v["error"]["kind"], kind, "{backend}: {v}");
+        }
+    }
+}

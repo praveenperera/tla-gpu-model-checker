@@ -7,7 +7,8 @@ use std::time::{Duration, Instant};
 use serde_json::{Value as Json, json};
 
 use warpspec_interp::{
-    AfterAssigned, Limits, NextCause, Options, PropertyKind, Report, Stop, Verdict, check,
+    AfterAssigned, InitCount, Limits, NextCause, Options, PropertyKind, Report, Stop, Verdict,
+    check,
 };
 
 fn spec(name: &str) -> PathBuf {
@@ -181,9 +182,19 @@ fn repeated_initial_states_count_as_generated() {
             r.stats.init,
             r.stats.generated,
             r.stats.distinct,
-            r.stats.depth
+            r.stats.depth,
+            r.stats.queue
         ),
-        (3, 8, 3, 1)
+        (
+            Some(InitCount {
+                generated: 5,
+                distinct: 3
+            }),
+            8,
+            3,
+            1,
+            0
+        )
     );
 }
 
@@ -572,11 +583,30 @@ fn an_operator_argument_named_in_two_modules_is_refused() {
 #[test]
 fn the_constraint_runs_on_every_initial_state_a_repeat_too() {
     // the second `x = 0` passes `Allow` once the first raised the register to 1, so x = 1
-    // is reached (TLC: exit 12, 3 generated, 2 distinct)
+    // is reached (TLC: exit 12; Init 2 generated, 1 distinct; then 3 generated, 2 distinct,
+    // 0 left on queue, depth 2)
     let r = run("DupInitSwallow");
     let stats = r.as_ref().map(|r| r.stats.clone()).unwrap_or_default();
     assert_eq!(violated(r), "Safe");
-    assert_eq!((stats.init, stats.generated, stats.distinct), (1, 3, 2));
+    assert_eq!(
+        (
+            stats.init,
+            stats.generated,
+            stats.distinct,
+            stats.queue,
+            stats.depth
+        ),
+        (
+            Some(InitCount {
+                generated: 2,
+                distinct: 1
+            }),
+            3,
+            2,
+            0,
+            2
+        )
+    );
 }
 
 #[test]
@@ -883,4 +913,158 @@ fn seq_empty_stays_non_enumerable_while_keeping_membership_and_finiteness() {
         );
     }
     assert_eq!(passed("SeqEmptyCompat"), (1, 2, 1));
+}
+
+/// A report's totals where the search stopped: Init's generated and distinct states once it
+/// finished, then generated, distinct, left on the queue and depth
+type Totals = (Option<(u64, u64)>, u64, u64, u64, u64);
+
+fn totals(r: &Report) -> Totals {
+    let s = &r.stats;
+    (
+        s.init.map(|i| (i.generated, i.distinct)),
+        s.generated,
+        s.distinct,
+        s.queue,
+        s.depth,
+    )
+}
+
+#[test]
+fn a_kept_argument_or_let_value_is_never_read_in_another_successor_or_witness() {
+    // Test(x') with `(p = 0) /\ ENABLED (x' = 1 /\ p = 1)` and its LET forms: p is 0 in the
+    // step and 1 in ENABLED's witness, so Test holds, ~Test fails and x = 0 deadlocks; a
+    // witness that tries x' = 1 then x' = 2 reads p again in the second (TLC: exit 11, 1
+    // generated, 1 distinct, 0 left, depth 1, trace x = 0)
+    for name in [
+        "NestedEnabledArg",
+        "NestedEnabledLet",
+        "NestedEnabledLetDirect",
+        "NestedEnabledParamThunk",
+        "NestedEnabledPartial",
+        "NestedEnabledLetPartial",
+    ] {
+        let r = run(name).unwrap_or_else(|e| panic!("{name} checks: {e:?}"));
+        assert_eq!(r.verdict, Verdict::Deadlock, "{name}");
+        assert_eq!(trace_xs(&r), vec![json!(0)], "{name}");
+        assert_eq!(totals(&r), (Some((1, 1)), 1, 1, 0, 1), "{name}");
+    }
+    // a value is reused in a witness that only assigned more variables since, as TLC's cache
+    // is, so the argument's PrintT runs once (TLC: exit 0, one print)
+    let r = run("NestedEnabledReuse").expect("NestedEnabledReuse checks");
+    assert_eq!(r.verdict, Verdict::Passed);
+    assert_eq!(r.prints, vec![vec!["<<\"p\", 1>>".to_string()]]);
+}
+
+#[test]
+fn tlc_eval_lists_an_interval_and_keeps_what_tlc_keeps() {
+    // ToString(TLCEval(1..2)) is "{1, 2}" (TLC: exit 12 at x = 0)
+    assert_eq!(violated(run("ForceInterval")), "Inv");
+    // only the top set is listed: <<1..2>>, {1..2}, Nat and Seq({1}) stay (TLC: exit 0)
+    let r = run("TlcEvalKeeps").expect("TlcEvalKeeps checks");
+    assert_eq!(r.verdict, Verdict::Passed);
+    // TLC fails to list Nat \cup {-1} (exit 75 on the initial state)
+    let r = run("TlcEvalUnlisted").expect("TlcEvalUnlisted checks");
+    assert!(
+        matches!(&r.verdict, Verdict::InvariantError { invariant, initial: true, .. } if invariant == "Inv"),
+        "{:?}",
+        r.verdict
+    );
+}
+
+#[test]
+fn a_state_keeps_an_interval_as_written_and_identifies_it_by_its_members() {
+    // x = 1..2 prints as 1..2 (TLC: exit 12 at x = 1..2)
+    let r = run("KeepInterval");
+    let t = trace_states(r.as_ref().expect("KeepInterval checks"));
+    assert_eq!(violated(r), "Inv");
+    assert_eq!(t, ["x=1..2"]);
+    // TLC traces 1..2 then 1..3
+    let r = run("IntervalTrace");
+    let t = trace_states(r.as_ref().expect("IntervalTrace checks"));
+    assert_eq!(violated(r), "Inv");
+    assert_eq!(t, ["x=1..2", "x=1..3"]);
+    // inside a tuple and a record too
+    let r = run("IntervalTuple");
+    let t = trace_states(r.as_ref().expect("IntervalTuple checks"));
+    assert_eq!(violated(r), "Inv");
+    assert_eq!(t, ["x=<<1..2, [a |-> 2..3]>>"]);
+    // every lazy set but an interval is listed, wherever it is (TLC: exit 12)
+    let r = run("Kinds");
+    let t = trace_states(r.as_ref().expect("Kinds checks"));
+    assert_eq!(violated(r), "Inv");
+    assert_eq!(
+        t,
+        [
+            "a=1..2 b={<<2>>} c={[f1 |-> 1]} d={<<1, 2>>} e={{}, {1}} f=<<1..2>> \
+             g=[r |-> 1..2] h={1..2, 3..4} i=<<1..1, 1..2>>"
+        ]
+    );
+    // {1, 2} after 1..2 is a new state only for n, and keeps its own form (TLC: exit 12,
+    // 2 generated, 2 distinct)
+    let r = run("IntervalSame");
+    let (t, n) = {
+        let r = r.as_ref().expect("IntervalSame checks");
+        (trace_states(r), totals(r))
+    };
+    assert_eq!(violated(r), "Inv");
+    assert_eq!(t, ["n=0 x=1..2", "n=1 x={1, 2}"]);
+    assert_eq!(n, (Some((1, 1)), 2, 2, 0, 2));
+    // x' = 1..2 from x = {1, 2} is the state seen, which keeps {1, 2} (TLC: exit 0, 2
+    // generated, 1 distinct)
+    let r = run("SetSame").expect("SetSame checks");
+    assert_eq!(r.verdict, Verdict::Passed);
+    assert_eq!(totals(&r), (Some((1, 1)), 2, 1, 0, 1));
+}
+
+#[test]
+fn a_failure_stops_with_tlcs_totals_where_it_stopped() {
+    // (module, TLC's Init generated and distinct when Init finished, then generated,
+    // distinct, left on the queue and depth), TLC 2026.11.28 with one worker
+    let cases: &[(&str, Totals)] = &[
+        // a successor violates the invariant: it is distinct, and never queued
+        ("ViolationCounts", (Some((1, 1)), 2, 2, 0, 2)),
+        // two initial states still queued
+        ("QueueViol", (Some((3, 3)), 4, 4, 2, 2)),
+        // a deadlock at level 2, a level-3 state queued
+        ("DeadL2", (Some((2, 2)), 5, 5, 1, 3)),
+        // a repeated initial state is generated, not distinct
+        ("DeadInitDup", (Some((3, 2)), 3, 2, 1, 1)),
+        // a pruned successor that violates the invariant counts as generated only
+        ("PrunedViol", (Some((2, 1)), 3, 1, 0, 1)),
+        // an error computing x = 1's successors, after x = 0's
+        ("NextErr", (Some((3, 3)), 4, 4, 2, 2)),
+        // errors before Init finished: the states kept so far are all queued
+        ("InitInvErr", (None, 2, 2, 2, 1)),
+        ("InitErr", (None, 1, 1, 1, 1)),
+        // the CONSTRAINT prunes every initial state: depth 1, as one was generated
+        ("NoInitCounts", (Some((1, 0)), 1, 0, 0, 1)),
+        // VIEW 0 makes both initial states one
+        ("ViewCounts", (Some((2, 1)), 3, 1, 0, 1)),
+    ];
+    for &(name, want) in cases {
+        let r = run(name).unwrap_or_else(|e| panic!("{name} checks: {e:?}"));
+        assert_eq!(totals(&r), want, "{name}: {:?}", r.verdict);
+    }
+    // an initial state that violates the invariant stops Init before it finishes
+    let r = run("InitViol").expect("InitViol checks");
+    assert_eq!(
+        r.verdict,
+        Verdict::Violated {
+            invariant: "Inv".into()
+        }
+    );
+    assert_eq!(r.stats.init, None);
+}
+
+#[test]
+fn membership_in_a_set_written_out_compares_its_members_in_order() {
+    // `0 \notin {1, TRUE}` compares 0 with 1, then TRUE, which TLC cannot (exit 75 on the
+    // initial state), where sorting the set first would refuse it
+    let r = run("TypedSetTail").expect("TypedSetTail checks");
+    assert!(
+        matches!(&r.verdict, Verdict::InvariantError { invariant, initial: true, .. } if invariant == "Inv"),
+        "{:?}",
+        r.verdict
+    );
 }

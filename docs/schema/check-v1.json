@@ -39,6 +39,10 @@
     "stats": {
       "oneOf": [{ "type": "null" }, { "$ref": "#/$defs/stats" }]
     },
+    "stopped_bfs": {
+      "description": "Where a breadth-first search stopped on a failure, the totals TLC closes with: tier 0 counts them at the failure, a compiled search as the failing level started. Null after a pass, and for an initial state that violates an invariant or property, after which TLC prints no totals",
+      "oneOf": [{ "type": "null" }, { "$ref": "#/$defs/stopped_bfs" }]
+    },
     "simulation": {
       "oneOf": [{ "type": "null" }, { "$ref": "#/$defs/simulation" }]
     },
@@ -262,6 +266,10 @@
         "generated": { "$ref": "#/$defs/count", "description": "TLC's states generated" },
         "depth": { "$ref": "#/$defs/count" },
         "init": { "$ref": "#/$defs/count" },
+        "init_generated": {
+          "$ref": "#/$defs/count",
+          "description": "Every state Init generated, repeats and pruned ones included, when the search counted them apart from the distinct ones"
+        },
         "widest_level": { "$ref": "#/$defs/count" },
         "seconds": { "$ref": "#/$defs/seconds" },
         "distinct_per_s": { "$ref": "#/$defs/rate" },
@@ -275,6 +283,21 @@
             "deadlock": { "type": "boolean" }
           }
         }
+      }
+    },
+    "stopped_bfs": {
+      "type": "object",
+      "required": ["depth", "generated", "distinct", "queue", "init"],
+      "properties": {
+        "depth": { "$ref": "#/$defs/count" },
+        "generated": { "$ref": "#/$defs/count" },
+        "distinct": { "$ref": "#/$defs/count" },
+        "queue": { "$ref": "#/$defs/count" },
+        "init": {
+          "oneOf": [{ "type": "null" }, { "$ref": "#/$defs/count" }],
+          "description": "Distinct initial states, null when the search stopped computing them"
+        },
+        "init_generated": { "$ref": "#/$defs/count" }
       }
     },
     "simulation": {

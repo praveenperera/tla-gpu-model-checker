@@ -38,6 +38,10 @@ pub enum Tlc<'a> {
     Violated(&'a str, &'a [Value]),
     /// Exit 13 for the named action property, with each state's variables
     ActionViolated(&'a str, &'a [Value]),
+    /// Exit 11, with each state's variables
+    Deadlock(&'a [Value]),
+    /// Exit 75, an evaluation error TLC raises too
+    Evaluation,
     /// Exit 151 with TLC's message
     Config(&'a str),
     /// Exit 1, refused before the search
@@ -198,6 +202,14 @@ pub fn assert_report(at: &str, code: Option<i32>, v: Value, want: &Tlc) -> Value
             assert_eq!(code, Some(13), "{at}");
             assert_eq!(v["violation"]["property"], *prop, "{at}");
             assert_eq!(states(), *trace, "{at}");
+        }
+        Tlc::Deadlock(trace) => {
+            assert_eq!(code, Some(11), "{at}");
+            assert_eq!(states(), *trace, "{at}");
+        }
+        Tlc::Evaluation => {
+            assert_eq!(code, Some(75), "{at}");
+            assert_eq!(v["error"]["kind"], "evaluation", "{at}");
         }
         Tlc::Config(m) => {
             assert_eq!(code, Some(151), "{at}");

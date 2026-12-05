@@ -256,12 +256,14 @@ impl<'m, 'p, 's, 'k> Enum<'m, 'p, 's, 'k> {
                 cur: St::Partial(self.next),
                 next: St::None,
                 primed: false,
+                enabled: false,
             };
         }
         Ctx {
             cur: St::Full(self.s),
             next: St::Partial(self.next),
             primed: false,
+            enabled: self.witness,
         }
     }
 
@@ -805,11 +807,7 @@ impl<'m, 'p, 's, 'k> Enum<'m, 'p, 's, 'k> {
                 let same = {
                     let cx = self.cx();
                     let now = self.m.eval(x, env, &cx)?;
-                    let pcx = Ctx {
-                        cur: cx.next,
-                        next: St::None,
-                        primed: true,
-                    };
+                    let pcx = cx.primed();
                     let then = self.m.eval(x, env, &pcx)?;
                     value::eq(&now, &then)?
                 };

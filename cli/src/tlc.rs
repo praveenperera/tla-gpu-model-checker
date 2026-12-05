@@ -25,8 +25,8 @@ use crate::cpu_backend::{self, CpuBackendChoice};
 use crate::generator::{GenFlags, Ints};
 use crate::java::ModulePath;
 use crate::outcome::{
-    self, EvalError, Found, IntError, OverflowAt, OverflowSite, Raised, Stop, StopKind, StoppedBfs,
-    Verdict,
+    self, EvalError, Found, InitTotals, IntError, OverflowAt, OverflowSite, Raised, Stop, StopKind,
+    StoppedBfs, Verdict,
 };
 use crate::progress;
 use crate::report::{self, Draft, Mode, Report};
@@ -834,17 +834,34 @@ pub struct Live {
     pub init: bool,
 }
 
-/// TLC's message that the initial states are computed
-fn init_done(init: u64, at: SystemTime) -> Msg {
-    Msg::new(
-        2190,
-        Class::Info,
-        format!(
-            "Finished computing initial states: {init} distinct state{} generated at {}.",
-            if init == 1 { "" } else { "s" },
-            timestamp(at, ' ')
+/// TLC's message that the initial states are computed: `init` distinct of the `generated`
+/// Init gave, when known, which TLC words apart when they differ
+fn init_done(init: InitTotals, at: SystemTime) -> Msg {
+    let plural = |n: u64| if n == 1 { "" } else { "s" };
+    let InitTotals {
+        distinct: init,
+        generated: g,
+    } = init;
+    match g != init {
+        true => Msg::new(
+            2191,
+            Class::Info,
+            format!(
+                "Finished computing initial states: {g} state{} generated, with {init} of them distinct at {}.",
+                plural(g),
+                timestamp(at, ' ')
+            ),
         ),
-    )
+        false => Msg::new(
+            2190,
+            Class::Info,
+            format!(
+                "Finished computing initial states: {init} distinct state{} generated at {}.",
+                plural(init),
+                timestamp(at, ' ')
+            ),
+        ),
+    }
 }
 
 /// TLC's message that a depth-first search computed its initial states, which TLC prints
@@ -884,7 +901,7 @@ impl progress::Render for Progress {
         }
         match (live.init, snap) {
             (false, progress::Snapshot::Bfs { init: Some(n), .. }) => {
-                out.push(init_done(*n, SystemTime::now()));
+                out.push(init_done(InitTotals::counted_once(*n), SystemTime::now()));
                 live.init = true;
             }
             (false, progress::Snapshot::Dfid { init: Some(n), .. }) => {
@@ -1302,7 +1319,7 @@ fn lines(out: &mut Lines, report: &Report, inv: &Invocation, clock: &Clock, live
     if searched && dfid {
         // TLC's depth-first search announces Init only once it is done
         if let (false, Some(s)) = (live.init, counted) {
-            out.push(dfid_init_done(s.search.init));
+            out.push(dfid_init_done(s.search.init.distinct));
         }
     } else if searched && draft.mode != Mode::Simulate {
         if !live.head {
@@ -1314,10 +1331,8 @@ fn lines(out: &mut Lines, report: &Report, inv: &Invocation, clock: &Clock, live
                 found_failure(out, f, dfid, report.overflow_cause(), &draft.notes);
             }
         }
-        if let (false, Some(init)) = (
-            live.init,
-            closing(verdict, draft, searched).and_then(|s| s.init),
-        ) {
+        let closed = closing(verdict, draft, searched);
+        if let (false, Some(init)) = (live.init, closed.and_then(|s| s.init)) {
             out.push(init_done(init, clock.finished));
         }
     }

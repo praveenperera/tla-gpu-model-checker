@@ -292,11 +292,21 @@ impl Value {
         matches!(self, Value::Seq(_) | Value::Rec(_) | Value::Fun(_))
     }
 
-    /// The value listed when it is a lazy set
-    pub fn normalized(self) -> R<Value> {
+    /// The value as TLC keeps it in a state or inside another value: an interval as it is,
+    /// which TLC prints as written (`1..2`), and any other lazy set listed
+    pub fn normalized(mut self) -> R<Value> {
+        normalize_in_place(&mut self)?;
+        Ok(self)
+    }
+
+    /// The ends of an interval
+    fn interval(&self) -> Option<(i64, i64)> {
         match self {
-            Value::Lazy(l) => materialize(&l),
-            v => Ok(v),
+            Value::Lazy(l) => match **l {
+                Lazy::Interval(a, b) => Some((a, b)),
+                _ => None,
+            },
+            _ => None,
         }
     }
 
@@ -428,6 +438,8 @@ impl Value {
                 out.push(')');
             }
             Value::Lazy(l) => match &**l {
+                // TLC prints an empty interval as the empty set
+                Lazy::Interval(a, b) if b < a => out.push_str("{}"),
                 Lazy::Interval(a, b) => {
                     let _ = write!(out, "{a}..{b}");
                 }
@@ -533,9 +545,19 @@ impl fmt::Debug for Value {
     }
 }
 
-// Structural equality and hashing, which on canonical (listed) values is TLA+ equality
+// Structural equality and hashing, which on canonical (listed) values is TLA+ equality. An
+// interval, which a value or state keeps as written, equals and hashes as its listed set, so
+// a state's identity never depends on how its sets were built
 impl PartialEq for Value {
     fn eq(&self, other: &Self) -> bool {
+        if matches!(self, Value::Lazy(_)) || matches!(other, Value::Lazy(_)) {
+            match (self.interval(), other.interval()) {
+                (Some((a, b)), Some((c, d))) => return (b < a && d < c) || (a == c && b == d),
+                (Some((a, b)), None) => return lists_interval(other, a, b),
+                (None, Some((c, d))) => return lists_interval(self, c, d),
+                (None, None) => {}
+            }
+        }
         match (self, other) {
             (Value::Bool(a), Value::Bool(b)) => a == b,
             (Value::Int(a), Value::Int(b)) => a == b,
@@ -602,12 +624,58 @@ impl Hash for Value {
                     v.hash(state);
                 }
             }
-            Value::Lazy(l) => {
-                state.write_u8(8);
-                l.hash(state);
-            }
+            Value::Lazy(l) => match **l {
+                // as the set it lists, which equals it
+                Lazy::Interval(a, b) => {
+                    state.write_u8(4);
+                    state.write_usize(interval_len(a, b) as usize);
+                    for i in a..=b {
+                        Value::Int(i).hash(state);
+                    }
+                }
+                _ => {
+                    state.write_u8(8);
+                    l.hash(state);
+                }
+            },
         }
     }
+}
+
+/// How many members `a..b` has
+fn interval_len(a: i64, b: i64) -> u64 {
+    if b < a {
+        0
+    } else {
+        (i128::from(b) - i128::from(a) + 1) as u64
+    }
+}
+
+/// Whether `v` is the listed set of the members of `a..b`
+fn lists_interval(v: &Value, a: i64, b: i64) -> bool {
+    match v {
+        Value::Set(xs) => {
+            xs.len() as u64 == interval_len(a, b)
+                && xs
+                    .iter()
+                    .zip(a..=b)
+                    .all(|(x, i)| matches!(x, Value::Int(n) if *n == i))
+        }
+        _ => false,
+    }
+}
+
+/// Whether `a` and `b` are equal as TLC's `equals` finds them, the same where TLC cannot
+/// compare them being unequal
+pub fn same(a: &Value, b: &Value) -> bool {
+    let shared = match (a, b) {
+        (Value::Set(x), Value::Set(y)) | (Value::Seq(x), Value::Seq(y)) => Rc::ptr_eq(x, y),
+        (Value::Rec(x), Value::Rec(y)) => Rc::ptr_eq(x, y),
+        (Value::Fun(x), Value::Fun(y)) => Rc::ptr_eq(x, y),
+        (Value::Lazy(x), Value::Lazy(y)) => Rc::ptr_eq(x, y),
+        _ => false,
+    };
+    shared || eq(a, b).unwrap_or(false)
 }
 
 impl PartialOrd for Value {
@@ -1090,10 +1158,22 @@ pub(crate) fn fun_sorted(kv: Vec<(Value, Value)>) -> Value {
     Value::Fun(Rc::from(kv))
 }
 
+/// `v` as TLC keeps it inside a value or a state: see [`Value::normalized`]. An interval
+/// kept is one the interpreter could list, as it lists it to compare or hash it
 fn normalize_in_place(v: &mut Value) -> R<()> {
-    if let Value::Lazy(l) = v {
-        *v = materialize(l)?;
+    let Value::Lazy(l) = v else {
+        return Ok(());
+    };
+    if let Lazy::Interval(a, b) = **l {
+        let n = interval_len(a, b);
+        if n > LIST_LIMIT {
+            return Err(Fault::unsupported(format!(
+                "keeping the interval {a}..{b} of {n} members, more than the interpreter lists"
+            )));
+        }
+        return Ok(());
     }
+    *v = materialize(l)?;
     Ok(())
 }
 
@@ -1110,7 +1190,7 @@ pub fn lazy_len(l: &Lazy) -> R<Option<u64>> {
         }
     };
     Ok(match l {
-        Lazy::Interval(a, b) => Some(if b < a { 0 } else { (b - a + 1) as u64 }),
+        Lazy::Interval(a, b) => Some(interval_len(*a, *b)),
         Lazy::Nat | Lazy::Int | Lazy::Strings | Lazy::Seq(_) | Lazy::Cup(..) | Lazy::Diff(..) => {
             None
         }

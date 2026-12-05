@@ -14,7 +14,7 @@ use crate::error::{Fault, R};
 use crate::eval::{Ctx, Machine};
 use crate::ir::Expr;
 use crate::load::{CheckKind, Program, SpecConstant};
-use crate::value::{Atom, Value};
+use crate::value::{Atom, Lazy, Value};
 
 /// When the interpreter gives a search up for the compiled pipeline
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -25,17 +25,31 @@ pub struct Limits {
     pub max_elapsed: Option<Duration>,
 }
 
-/// What a finished search counted, as the runner's summary counts it
+/// What a search counted where it stopped, as TLC's closing totals count it: for a failure,
+/// up to and with the state that failed
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Stats {
-    /// Initial states, before the CONSTRAINT
-    pub init: u64,
+    /// What computing the initial states counted, none when the search stopped before it
+    /// finished computing them
+    pub init: Option<InitCount>,
     pub distinct: u64,
     pub generated: u64,
-    /// The levels expanded
+    /// The depth TLC reports: the level of the deepest state kept, at least 1 once any state
+    /// was generated, and 0 when none was
     pub depth: u64,
+    /// States kept and not yet expanded, the one that failed never among them
+    pub queue: u64,
     pub widest_level: u64,
     pub seconds: f64,
+}
+
+/// What computing the initial states counted, as TLC's message on finishing them reports
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct InitCount {
+    /// Every state Init gave, a repeat and one the CONSTRAINT prunes too
+    pub generated: u64,
+    /// The distinct ones kept, told apart by their VIEW or under SYMMETRY
+    pub distinct: u64,
 }
 
 /// How a search ended
@@ -184,6 +198,8 @@ struct Node {
     /// The state it was generated from, none for an initial state
     parent: Option<u32>,
     action: Option<Label>,
+    /// Its level, 1 for an initial state
+    level: u64,
 }
 
 /// A failed invariant: its code (index + 1, `EVAL` set for an evaluation error) and the state
@@ -222,6 +238,17 @@ struct Search<'m, 'p> {
     limit: Option<String>,
     /// Whether the search kept as many states as `--slots` allows and met another
     full: bool,
+}
+
+/// The id of the node at `index` of the search's nodes, refused past what a `u32` numbers
+/// rather than wrapped onto a node already kept
+fn node_id(index: usize) -> R<u32> {
+    u32::try_from(index).map_err(|_| {
+        Fault::unsupported(format!(
+            "more than {} distinct states, past the interpreter's node ids",
+            u64::from(u32::MAX) + 1
+        ))
+    })
 }
 
 /// Checks `prog`, giving up past `limits`
@@ -495,6 +522,8 @@ fn permute(v: &Value, p: &HashMap<Atom, Value>) -> R<Value> {
                 .map(|(k, x)| Ok((permute(k, p)?, permute(x, p)?)))
                 .collect::<R<_>>()?,
         )?,
+        // an interval holds no model value, and a state keeps it as written
+        Value::Lazy(l) if matches!(**l, Lazy::Interval(..)) => v.clone(),
         Value::Lazy(_) => permute(&v.clone().normalized()?, p)?,
     })
 }
@@ -509,6 +538,18 @@ enum Failure {
     Next(Broken),
     /// The index of the PROPERTY part that fails, into the program's list of its kind
     Property(PropertyKind, usize, At),
+}
+
+impl Failure {
+    /// The state it was met at when the search kept it, a new successor TLC never queues
+    fn kept(&self) -> Option<u32> {
+        match self {
+            Failure::Invariant(_, At::Kept(id), _) | Failure::Property(_, _, At::Kept(id)) => {
+                Some(*id)
+            }
+            _ => None,
+        }
+    }
 }
 
 /// Computing the successors of kept state `from` failed
@@ -648,13 +689,24 @@ impl<'m, 'p> Search<'m, 'p> {
     /// Keeps `node`, a distinct state, unless `--slots` has no slot left for it, where the
     /// compiled checker's fixed table fills before it checks the state, and the search stops
     fn keep(&mut self, node: Node) -> R<u32> {
-        let id = self.nodes.len() as u32;
-        if self.prog.slots.is_some_and(|n| u64::from(id) >= n) {
+        let index = self.nodes.len();
+        if self.prog.slots.is_some_and(|n| index as u64 >= n) {
             self.full = true;
             return Err(Fault::Unsupported("table full".into()));
         }
+        let id = node_id(index)?;
         self.nodes.push(node);
+        self.stats.distinct = self.nodes.len() as u64;
         Ok(id)
+    }
+
+    /// The depth TLC reports: 0 when nothing was generated, else the level of the last state
+    /// kept, the deepest in a breadth-first search, and at least 1
+    fn depth(&self) -> u64 {
+        if self.stats.generated == 0 {
+            return 0;
+        }
+        self.nodes.last().map_or(1, |n| n.level.max(1))
     }
 
     /// Stops the search past its limits
@@ -670,7 +722,23 @@ impl<'m, 'p> Search<'m, 'p> {
         Err(Fault::Unsupported(why))
     }
 
+    /// The search, its counts left where it stopped
     fn search(&mut self) -> R<(Verdict, Option<Trace>)> {
+        let r = self.levels();
+        // TLC prints no totals for a violation on an initial state, where the depth is 0 as
+        // the compiled pipeline reports it
+        let at_init = matches!(
+            r,
+            Ok((
+                Verdict::Violated { .. } | Verdict::PropertyViolated { .. },
+                _
+            ))
+        ) && self.stats.init.is_none();
+        self.stats.depth = if at_init { 0 } else { self.depth() };
+        r
+    }
+
+    fn levels(&mut self) -> R<(Verdict, Option<Trace>)> {
         let mut found: Option<Failure> = None;
         let mut level: Vec<u32> = Vec::new();
 
@@ -678,7 +746,6 @@ impl<'m, 'p> Search<'m, 'p> {
         // TLC counts every state Init gives as generated, a repeat too, runs the CONSTRAINT
         // on each, a repeat too, and checks each distinct one it keeps once.
         // TLCGet("level") is 0 computing Init and 1 checking an initial state
-        let mut uniq: HashSet<Rc<[Value]>> = HashSet::new();
         let (m, prog, init) = (self.m, self.prog, self.init);
         let mut next = vec![None; prog.vars.len()];
         m.level.set(0);
@@ -688,9 +755,6 @@ impl<'m, 'p> Search<'m, 'p> {
             let mut emit = |t: &[Value], _: &crate::action::Act| -> R<bool> {
                 let t: Rc<[Value]> = Rc::from(t);
                 this.stats.generated += 1;
-                if uniq.insert(t.clone()) {
-                    this.stats.init += 1;
-                }
                 *found = this.initial(t, level)?;
                 this.m.level.set(0);
                 // the limits hold within Init, which may give more states than they allow
@@ -702,7 +766,8 @@ impl<'m, 'p> Search<'m, 'p> {
             let mut sink = Sink::new(&mut emit);
             enumerate_init(m, init, &mut next, &mut sink)
         };
-        self.stats.distinct = self.nodes.len() as u64;
+        // TLC queues each initial state it keeps as it keeps it, before checking it
+        self.stats.queue = level.len() as u64;
         match res {
             Ok(()) => {}
             Err(Fault::Eval(message) | Fault::Assert(message)) => {
@@ -713,20 +778,24 @@ impl<'m, 'p> Search<'m, 'p> {
         if let Some(f) = found {
             return self.failed(f);
         }
+        self.stats.init = Some(InitCount {
+            generated: self.stats.generated,
+            distinct: self.stats.distinct,
+        });
         self.within_limits()?;
 
         let start: Rc<str> = Rc::from("Next");
         let mut buf = vec![None; self.prog.vars.len()];
+        let mut depth = 0;
         while !level.is_empty() {
-            self.stats.depth += 1;
+            depth += 1;
             self.stats.widest_level = self.stats.widest_level.max(level.len() as u64);
             let mut next_level = Vec::new();
-            for &i in &level {
+            for (at, &i) in level.iter().enumerate() {
                 let s = self.nodes[i as usize].state.clone();
                 let mut count = 0u64;
                 let (m, prog) = (self.m, self.prog);
                 // TLCGet("level") expanding a state is its level, the depth it was found at
-                let depth = self.stats.depth;
                 m.level.set(depth);
                 let res = {
                     let this = &mut *self;
@@ -745,7 +814,15 @@ impl<'m, 'p> Search<'m, 'p> {
                     enumerate_named(m, &prog.next, &None, &s, &mut buf, &start, &mut sink)
                 };
                 self.stats.generated += count;
-                self.stats.distinct = self.nodes.len() as u64;
+                // TLC's queue holds the rest of this level and the successors kept so far,
+                // never a successor that failed, which it queues only once it passes
+                // (the scan for that successor runs only on a failure, which ends the search)
+                let failed = found
+                    .as_ref()
+                    .and_then(Failure::kept)
+                    .is_some_and(|id| next_level.contains(&id));
+                let queued = next_level.len() - usize::from(failed);
+                self.stats.queue = (level.len() - at - 1 + queued) as u64;
                 buf.iter_mut().for_each(|x| *x = None);
                 if let Err(f) = res {
                     let (message, cause) = match (f.fault, &f.partial) {
@@ -773,6 +850,7 @@ impl<'m, 'p> Search<'m, 'p> {
             }
             level = next_level;
         }
+        self.stats.queue = 0;
         Ok((Verdict::Passed, None))
     }
 
@@ -795,6 +873,7 @@ impl<'m, 'p> Search<'m, 'p> {
                     state: t.clone(),
                     parent: None,
                     action: None,
+                    level: 1,
                 })?;
                 level.push(id);
                 At::Kept(id)
@@ -870,6 +949,7 @@ impl<'m, 'p> Search<'m, 'p> {
                 state: t.clone(),
                 parent: Some(i),
                 action: Some(act.label()),
+                level: depth,
             })?;
             next_level.push(id);
             At::Kept(id)
@@ -1146,6 +1226,17 @@ mod tests {
             serde_json::to_string(&v).unwrap(),
             r#"{"a":0,"b":{"x":[{"c":2,"d":1}],"y":1}}"#
         );
+    }
+
+    #[test]
+    fn a_node_id_past_u32_is_refused_rather_than_wrapped() {
+        let last = u32::MAX as usize;
+        assert_eq!(node_id(last).ok(), Some(u32::MAX));
+        assert_eq!(node_id(0).ok(), Some(0));
+        match node_id(last + 1) {
+            Err(Fault::Unsupported(m)) => assert!(m.contains("4294967296"), "{m}"),
+            other => panic!("expected a refusal, got {other:?}"),
+        }
     }
 
     #[test]

@@ -3,6 +3,7 @@
 
 use std::path::PathBuf;
 
+use serde::ser::{SerializeMap, Serializer};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -22,6 +23,42 @@ pub struct Stats {
     pub dfid: Option<DepthBound>,
 }
 
+/// What Init gave: the distinct initial states, and every state it generated, repeats and
+/// the ones a CONSTRAINT pruned included, which TLC's summary tells apart when they differ
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct InitTotals {
+    pub distinct: u64,
+    pub generated: u64,
+}
+
+impl InitTotals {
+    /// `n` distinct initial states, as a search that counts no repeat apart reports them,
+    /// which TLC's summary words as all distinct
+    pub fn counted_once(n: u64) -> Self {
+        Self {
+            distinct: n,
+            generated: n,
+        }
+    }
+
+    fn write<M: SerializeMap>(&self, m: &mut M) -> Result<(), M::Error> {
+        m.serialize_entry("init", &self.distinct)?;
+        if self.generated != self.distinct {
+            m.serialize_entry("init_generated", &self.generated)?;
+        }
+        Ok(())
+    }
+}
+
+/// `init`, and `init_generated` only where it differs
+impl Serialize for InitTotals {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        let mut m = s.serialize_map(None)?;
+        self.write(&mut m)?;
+        m.end()
+    }
+}
+
 /// The bound of a depth-first iterative deepening search
 #[derive(Clone, Debug, Serialize, PartialEq, Eq)]
 pub struct DepthBound {
@@ -37,7 +74,9 @@ pub struct DepthBound {
 /// A search's measurements beyond TLC's totals
 #[derive(Clone, Debug, Serialize, PartialEq)]
 pub struct SearchStats {
-    pub init: u64,
+    /// The states Init gave, reported as `init` and `init_generated`
+    #[serde(flatten)]
+    pub init: InitTotals,
     pub widest_level: u64,
     /// Search time, without setup or compilation
     pub seconds: f64,
@@ -628,6 +667,13 @@ impl From<Stop> for Verdict {
     }
 }
 
+/// For the paths that box a verdict, as it is large and failure is their rare case
+impl From<Stop> for Box<Verdict> {
+    fn from(s: Stop) -> Self {
+        Box::new(Verdict::Stopped(s))
+    }
+}
+
 /// Removes ANSI escape sequences, which color-eyre writes even into a pipe
 pub fn strip_ansi(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
@@ -801,18 +847,35 @@ pub struct RunnerOutcome {
     pub prints: Vec<String>,
 }
 
-/// A breadth-first search's counts as the level a failure stopped it in started, which TLC
-/// reports as its totals after the failure
+/// Where a breadth-first search stopped on a failure, the totals TLC closes with: tier 0
+/// counts them at the failure, as TLC does, and a compiled search gives its counts as the
+/// failing level started
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct StoppedBfs {
-    /// The level being expanded
+    /// The depth TLC reports
     pub depth: u64,
     pub generated: u64,
     pub distinct: u64,
     /// States left to expand
     pub queue: u64,
-    /// Distinct initial states, once level 1 started
-    pub init: Option<u64>,
+    /// What Init gave, once it was done
+    pub init: Option<InitTotals>,
+}
+
+/// The totals, with `init` null while Init was not done
+impl Serialize for StoppedBfs {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        let mut m = s.serialize_map(None)?;
+        m.serialize_entry("depth", &self.depth)?;
+        m.serialize_entry("generated", &self.generated)?;
+        m.serialize_entry("distinct", &self.distinct)?;
+        m.serialize_entry("queue", &self.queue)?;
+        match &self.init {
+            Some(i) => i.write(&mut m)?,
+            None => m.serialize_entry("init", &None::<u64>)?,
+        }
+        m.end()
+    }
 }
 
 impl StoppedBfs {
@@ -824,7 +887,7 @@ impl StoppedBfs {
             generated: u("generated")?,
             distinct: u("distinct")?,
             queue: u("queue")?,
-            init: u("init"),
+            init: u("init").map(InitTotals::counted_once),
         })
     }
 }
@@ -1239,7 +1302,7 @@ fn stats_of(v: &Value) -> Option<Stats> {
         generated: u("generated_all")?,
         depth: u("depth")?,
         search: SearchStats {
-            init: u("init")?,
+            init: InitTotals::counted_once(u("init")?),
             widest_level: u("widest_level").unwrap_or(0),
             seconds: f("seconds")?,
             distinct_per_s: f("distinct_per_s").unwrap_or(0.0),
