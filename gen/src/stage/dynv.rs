@@ -695,10 +695,10 @@ impl Gen<'_> {
     /// `x \in s` where either is a handle, or `s` is a constant with no listing
     pub fn h_mem(&self, cx: &mut Cx, x: &V, s: &V) -> R<V> {
         let xh = self.lift(cx, x)?;
-        if let V::C(c) = s
-            && self.tests_lazily(c)?
+        if let Some(c) = self.const_cv(s)
+            && self.tests_lazily(&c)?
         {
-            let l = self.h_lazy(c)?;
+            let l = self.h_lazy(&c)?;
             return Ok(V::B(self.h_call(
                 cx,
                 "bool",
@@ -724,10 +724,10 @@ impl Gen<'_> {
     /// `x \subseteq c` for the interned set `x` and a constant `c` tested lazily
     pub fn h_subseteq(&self, cx: &mut Cx, x: &V, y: &V) -> R<V> {
         let a = self.lift(cx, x)?;
-        if let V::C(c) = y
-            && self.tests_lazily(c)?
+        if let Some(c) = self.const_cv(y)
+            && self.tests_lazily(&c)?
         {
-            let l = self.h_lazy(c)?;
+            let l = self.h_lazy(&c)?;
             return Ok(V::B(self.h_call(
                 cx,
                 "bool",

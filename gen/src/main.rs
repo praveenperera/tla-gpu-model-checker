@@ -1388,7 +1388,12 @@ fn startup_value(g: &Gen, body: &Ast) -> Startup {
         _ if cx.checks.iter().any(|(c, k)| c == "false" && k.raises()) => {
             Startup::Error(String::new())
         }
-        Ok(V::C(c)) if cx.checks.is_empty() => Startup::Value(c),
+        Ok(v)
+            if cx.checks.is_empty()
+                && let Some(c) = g.const_cv(&v) =>
+        {
+            Startup::Value(c)
+        }
         _ => Startup::Unknown,
     }
 }
@@ -2007,12 +2012,13 @@ impl<'a> Gen<'a> {
                 self.sym_gens(env, r, out)
             }
             Ast::Apply(p, args) if p == "Permutations" && args.len() == 1 => {
-                match self.ev(&mut Cx::default(), env, &args[0])? {
-                    V::C(s) => {
+                let v = self.ev(&mut Cx::default(), env, &args[0])?;
+                match self.const_cv(&v) {
+                    Some(s) => {
                         out.extend(sym::generators(&s.elems()?)?);
                         Ok(())
                     }
-                    v => Err(format!("Permutations of a non-constant set {v:?}")),
+                    None => Err(format!("Permutations of a non-constant set {v:?}")),
                 }
             }
             Ast::Ident(n)
@@ -2024,15 +2030,18 @@ impl<'a> Gen<'a> {
             {
                 self.sym_gens(env, &self.defs[n.as_str()].body, out)
             }
-            _ => match self.ev(&mut Cx::default(), env, a)? {
-                V::C(s) => {
-                    for f in s.elems()? {
-                        out.push(sym::from_fun(&f)?);
+            _ => {
+                let v = self.ev(&mut Cx::default(), env, a)?;
+                match self.const_cv(&v) {
+                    Some(s) => {
+                        for f in s.elems()? {
+                            out.push(sym::from_fun(&f)?);
+                        }
+                        Ok(())
                     }
-                    Ok(())
+                    None => Err(format!("not a constant set of permutations: {v:?}")),
                 }
-                v => Err(format!("not a constant set of permutations: {v:?}")),
-            },
+            }
         }
     }
 
@@ -2046,7 +2055,7 @@ impl<'a> Gen<'a> {
                 let (v, mut p) = self.state_path(env, f)?;
                 let mut cx = Cx::default();
                 match self.ev(&mut cx, env, &args[0]) {
-                    Ok(V::C(k)) => {
+                    Ok(val) if let Some(k) = self.const_cv(&val) => {
                         p.push(Step::Key(k));
                         Some((v, p))
                     }
@@ -2650,6 +2659,7 @@ fn new_gen<'a>(
         dead_actions: Default::default(),
         quiet_sets: Default::default(),
         var_doms: Default::default(),
+        var_set_reps: Default::default(),
         quiet_mem: Default::default(),
         cont: Default::default(),
         cdot,
@@ -2947,8 +2957,8 @@ fn compile_staged(
                     let mut m: HashMap<String, Vec<CV>> = HashMap::new();
                     for b in &brs {
                         for (n, x) in &b.assigns {
-                            if let V::C(c) = x {
-                                m.entry(n.clone()).or_default().push(c.clone());
+                            if let Some(c) = g.const_cv(x) {
+                                m.entry(n.clone()).or_default().push(c);
                             }
                         }
                     }
@@ -3272,7 +3282,7 @@ fn compile_staged(
         }
         start.append(&mut cx.effects.take_start());
         for (n, _) in &lay.vars {
-            if !matches!(b.assigns.get(n), Some(V::C(_))) {
+            if !b.assigns.get(n).is_some_and(|v| g.const_cv(v).is_some()) {
                 bail!("Init leaves {n} unassigned or not constant")
             }
         }
@@ -3327,10 +3337,12 @@ fn compile_staged(
                 let vals = lay
                     .vars
                     .iter()
-                    .map(|(n, _)| match b.assigns.get(n) {
-                        Some(V::C(c)) => c.clone(),
-                        _ => unreachable!("checked constant above"),
-                    })
+                    .map(
+                        |(n, _)| match b.assigns.get(n).and_then(|v| g.const_cv(v)) {
+                            Some(c) => c,
+                            _ => unreachable!("checked constant above"),
+                        },
+                    )
                     .collect();
                 init_pruned.push((f, vals));
             }
@@ -3349,13 +3361,13 @@ fn compile_staged(
             // such as a false Assert
             let ev = match g.ev(&mut cx, &None, body) {
                 _ if vc.ok == "false" => Err(cv::eval_error("it fails on every state".into())),
-                Ok(V::C(_)) if !cx.checks.is_empty() => {
+                Ok(v) if !cx.checks.is_empty() && g.const_cv(&v).is_some() => {
                     Err(cv::eval_error(format!("a check fails: {}", cx.checks[0].0)))
                 }
                 r => r,
             };
             match ev {
-                Ok(V::C(v)) => {
+                Ok(v) if let Some(v) = g.const_cv(&v) => {
                     let mut vw = vec![0u64; vc.words];
                     g.pack_const(&vc.lay, &v, &mut vw)
                         .map_err(|m| eyre!("VIEW {n} of an initial state: {m}"))?;
@@ -3376,10 +3388,10 @@ fn compile_staged(
             }
         }
         for (n, l) in &lay.vars {
-            let Some(V::C(v)) = b.assigns.get(n) else {
+            let Some(v) = b.assigns.get(n).and_then(|v| g.const_cv(v)) else {
                 unreachable!()
             };
-            g.pack_const(l, v, &mut words).map_err(e)?;
+            g.pack_const(l, &v, &mut words).map_err(e)?;
         }
         if seen.insert(words.clone()) {
             init.push(words);
@@ -3945,10 +3957,7 @@ fn compile_staged(
         let consts = |b: &Cx| -> Option<BTreeMap<String, CV>> {
             g.vars
                 .iter()
-                .map(|v| match b.assigns.get(v)? {
-                    V::C(c) => Some((v.clone(), c.clone())),
-                    _ => None,
-                })
+                .map(|v| g.const_cv(b.assigns.get(v)?).map(|c| (v.clone(), c)))
                 .collect()
         };
         if let Some(s) = init_brs.iter().find_map(consts) {
@@ -5462,7 +5471,10 @@ fn typed_by_key<'a>(g: &Gen<'a>, inv_conj: &[(&'a Ast, Env<'a>)], v: &str, t: &m
             continue;
         }
         let mut cx = Cx::default();
-        let (Ok(V::C(k)), Ok(V::C(s))) = (g.ev(&mut cx, env, k), g.ev(&mut cx, env, r)) else {
+        let (Ok(kv_v), Ok(sv_v)) = (g.ev(&mut cx, env, k), g.ev(&mut cx, env, r)) else {
+            continue;
+        };
+        let (Some(k), Some(s)) = (g.const_cv(&kv_v), g.const_cv(&sv_v)) else {
             continue;
         };
         let s = match *op {
@@ -5767,11 +5779,17 @@ fn view_code<'a>(
         // TLC evaluates a constant-level view once, at startup, and rejects it when that
         // succeeds; one whose evaluation or normalization fails, such as {<<1>>, <<TRUE>>},
         // stays an expression, failing per state, and `ENABLED` lifts a view above that level
-        Ok(V::C(c)) if Gen::unnormalizable(&c) => {
+        Ok(v)
+            if let Some(c) = g.const_cv(&v)
+                && Gen::unnormalizable(&c) =>
+        {
             return failing_view(n, "TLC cannot normalize its value", notes);
         }
-        Ok(V::C(_))
-            if !kept && cx.checks.is_empty() && !above_constant(g, body, &mut HashSet::new()) =>
+        Ok(v)
+            if !kept
+                && cx.checks.is_empty()
+                && g.const_cv(&v).is_some()
+                && !above_constant(g, body, &mut HashSet::new()) =>
         {
             bail!(
                 "VIEW {n} is a constant, and TLC rejects such a view (\"The view function {n} cannot be a constant\")"
@@ -5837,18 +5855,19 @@ fn type_set<'a>(g: &Gen<'a>, env: &Env<'a>, v: &str, a: &'a Ast) -> Option<CV> {
     let is_v = |l: &Ast| matches!(l, Ast::Ident(x) if x == v);
     let mut cx = Cx::default();
     match a {
-        Ast::Bin("\\in", l, r) if is_v(l) => match g.ev(&mut cx, env, r) {
-            Ok(V::C(s)) => Some(s),
-            _ => None,
-        },
-        Ast::Bin("\\subseteq", l, r) if is_v(l) => match g.ev(&mut cx, env, r) {
-            Ok(V::C(s)) => Some(CV::Sym(Box::new(cv::Sym::Subset(s)))),
-            _ => None,
-        },
-        Ast::Bin("=", l, r) if is_v(l) => match g.ev(&mut cx, env, r) {
-            Ok(V::C(x)) => Some(CV::set(vec![x])),
-            _ => None,
-        },
+        Ast::Bin("\\in", l, r) if is_v(l) => {
+            g.ev(&mut cx, env, r).ok().and_then(|v| g.const_cv(&v))
+        }
+        Ast::Bin("\\subseteq", l, r) if is_v(l) => g
+            .ev(&mut cx, env, r)
+            .ok()
+            .and_then(|v| g.const_cv(&v))
+            .map(|s| CV::Sym(Box::new(cv::Sym::Subset(s)))),
+        Ast::Bin("=", l, r) if is_v(l) => g
+            .ev(&mut cx, env, r)
+            .ok()
+            .and_then(|v| g.const_cv(&v))
+            .map(|x| CV::set(vec![x])),
         Ast::Or(xs) => {
             let mut out = Vec::new();
             for x in xs {

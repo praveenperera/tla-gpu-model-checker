@@ -79,6 +79,36 @@ pub enum V {
     RtFun(Box<V>, Vec<(V, V, V)>),
 }
 
+/// How TLC holds a set read from a state variable whose representation is not plain `SetEnumValue`
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TaggedSet {
+    /// Always an `IntervalValue`
+    Interval,
+    /// Always a `SubsetValue`
+    Subset,
+    /// Either `{}` (`SetEnumValue`) or a `SubsetValue` (non-empty bits imply `SubsetValue`)
+    EmptyOrSubset,
+    /// Mixed or unknown TLC set representation
+    Unknown,
+}
+
+/// How TLC holds the set a state variable holds, found once (`Gen::var_set_rep`)
+#[derive(Clone, Debug)]
+pub(crate) enum VarSetRep {
+    /// Every assigned value is a listed `SetEnumValue`
+    Enum,
+    /// Every assigned value is an `IntervalValue`
+    Interval,
+    /// Every assigned value is a `SubsetValue`
+    Subset,
+    /// Every assigned value is either `{}` or a `SubsetValue`
+    EmptyOrSubset,
+    /// Always one constant lazy set value (e.g. `{m} \cup SUBSET {1}`)
+    ConstLazy(Box<V>),
+    /// Mixed or unknown TLC set representation
+    Unknown,
+}
+
 /// A set described by runtime parts; it supports membership and ranging over its elements
 #[derive(Clone, Debug)]
 pub enum SetX {
@@ -86,7 +116,7 @@ pub enum SetX {
     Product(Vec<V>),
     /// [D -> C], with D constant
     FuncSet(V, V),
-    /// SUBSET S
+    /// SUBSET S (kept lazy even when S is a small constant, as TLC's SubsetValue is)
     Subset(V),
     /// [f1 : S1, ...], fields sorted
     RecSet(Vec<(String, V)>),
@@ -94,6 +124,16 @@ pub enum SetX {
     /// domain varies: each image with the condition that it is a member. It supports
     /// membership and `\A`/`\E` over its members, which bind the runtime values
     Guarded(Vec<(V, V)>),
+    /// TLC's `SetCupValue(first, second)`: tests `first` then `second`
+    Cup(Box<V>, Box<V>),
+    /// TLC's `SetCapValue(a, b)` of two lazy sets: tests `a` then `b`
+    Cap(Box<V>, Box<V>),
+    /// TLC's `SetDiffValue(a, b)` with `a` lazy: tests `a` then `!(b)`
+    Diff(Box<V>, Box<V>),
+    /// TLC's `SetPredValue(base, pred)` over a lazy `base` whose filtered elements are `filtered`
+    Filter(Box<V>, Box<V>),
+    /// A set read from a state variable whose TLC representation is not plain `SetEnumValue`
+    Tagged { set: Box<V>, rep: TaggedSet },
 }
 
 /// The most elements ranging over a described runtime set may enumerate
@@ -518,6 +558,39 @@ pub(crate) enum IntDomain {
     Unknown,
 }
 
+/// One level of an EXCEPT path's function representation: either a materialized value
+/// (`IntDomain`), or an unmaterialized `FcnLambdaValue` with at least one lazy bound set
+/// whose domain TLC's `takeExcept` checks directly
+#[derive(Clone)]
+pub(super) enum ExceptDom<'a> {
+    Dom(IntDomain),
+    Lazy(Env<'a>, &'a [Bound]),
+}
+
+impl<'a> ExceptDom<'a> {
+    fn as_int(&self) -> IntDomain {
+        match self {
+            ExceptDom::Dom(d) => *d,
+            ExceptDom::Lazy(..) => IntDomain::Listed,
+        }
+    }
+}
+
+/// A value kept for an update in `Gen::apply_except`: either already evaluated, a lazy
+/// constructor whose domain sets were evaluated once in TLC order, or guarded branches
+#[derive(Clone)]
+enum ExceptVal<'a> {
+    Val(V),
+    LazyCons {
+        env: Env<'a>,
+        ast: &'a Ast,
+        bounds: &'a [Bound],
+        body: &'a Ast,
+        sets: Vec<V>,
+    },
+    Branches(Vec<(V, ExceptVal<'a>)>),
+}
+
 /// One part of the key a constructor is applied at: the names it binds (one, or a tuple
 /// bound's), the set they range over and the key's value for them
 struct KeyPart<'a> {
@@ -748,6 +821,8 @@ pub struct Gen<'a> {
     pub quiet_sets: Cell<bool>,
     /// How TLC holds the function each state variable holds, found once (`Gen::var_dom`)
     pub var_doms: RefCell<HashMap<String, IntDomain>>,
+    /// How TLC holds the set each state variable holds, found once (`Gen::var_set_rep`)
+    pub var_set_reps: RefCell<HashMap<String, VarSetRep>>,
     /// Whether `mem` leaves out TLC's errors, inside `Gen::holds`
     pub quiet_mem: Cell<bool>,
     /// whether more conjuncts follow the action being enumerated
@@ -1067,11 +1142,20 @@ fn norm(v: V) -> V {
                 .map(|v| if let V::C(c) = v { c } else { unreachable!() })
                 .collect(),
         )),
-        V::Elems(xs) if xs.iter().all(is_const) => V::C(CV::set(
-            xs.into_iter()
-                .map(|v| if let V::C(c) = v { c } else { unreachable!() })
-                .collect(),
-        )),
+        V::Elems(xs) if xs.iter().all(is_const) => {
+            let cs: Vec<CV> = xs
+                .iter()
+                .map(|v| match v {
+                    V::C(c) => c.clone(),
+                    _ => unreachable!(),
+                })
+                .collect();
+            if member::uniform_set(&cs) {
+                V::C(CV::set(cs))
+            } else {
+                V::Elems(xs)
+            }
+        }
         v => v,
     }
 }
@@ -1435,7 +1519,7 @@ fn shape(g: &Gen, v: &V) -> Option<CV> {
                 .map(|(k, x)| Some((k.clone(), shape(g, x)?)))
                 .collect::<Option<_>>()?,
         ),
-        _ => return None,
+        v => return g.const_cv(v),
     })
 }
 
@@ -1477,6 +1561,8 @@ fn possible(g: &Gen, v: &V) -> Option<Vec<CV>> {
     const MAX: usize = MAX_POSSIBLE;
     Some(match v {
         V::C(c) => vec![c.clone()],
+        V::X(sx) if let SetX::Tagged { set, .. } = &**sx => return possible(g, set),
+        v if let Some(c) = g.const_cv(v) => vec![c],
         V::I(_) => {
             let (lo, hi) = g.irange(v)?;
             if hi - lo >= MAX as i64 {
@@ -4782,6 +4868,54 @@ impl<'a> Gen<'a> {
                     .ok_or("IF whose arms are a runtime set and a value with no shared universe")?;
                 self.select_set(cx, &cs, &a, &b, u)?
             }
+            (X(sx), other) | (other, X(sx))
+                if !matches!(**sx, SetX::Guarded(_)) && surely_set(other) =>
+            {
+                let rep = match (&a, &b) {
+                    (X(p), X(q))
+                        if matches!(
+                            (&**p, &**q),
+                            (SetX::Subset(_), SetX::Subset(_))
+                                | (
+                                    SetX::Tagged {
+                                        rep: TaggedSet::Subset,
+                                        ..
+                                    },
+                                    SetX::Subset(_)
+                                )
+                                | (
+                                    SetX::Subset(_),
+                                    SetX::Tagged {
+                                        rep: TaggedSet::Subset,
+                                        ..
+                                    }
+                                )
+                        ) =>
+                    {
+                        TaggedSet::Subset
+                    }
+                    (X(p), o) | (o, X(p))
+                        if matches!(
+                            &**p,
+                            SetX::Subset(_)
+                                | SetX::Tagged {
+                                    rep: TaggedSet::Subset | TaggedSet::EmptyOrSubset,
+                                    ..
+                                }
+                        ) && matches!(o, C(CV::Set(xs)) if xs.is_empty()) =>
+                    {
+                        TaggedSet::EmptyOrSubset
+                    }
+                    _ => TaggedSet::Unknown,
+                };
+                let am = self.materialize(cx, &a)?;
+                let bm = self.materialize(cx, &b)?;
+                let sel = self.select(cx, c, am, bm)?;
+                V::X(Box::new(SetX::Tagged {
+                    set: Box::new(sel),
+                    rep,
+                }))
+            }
             (Elems(_), Elems(_) | C(CV::Set(_))) | (C(CV::Set(_)), Elems(_)) => {
                 // a set literal with runtime elements against another literal, as in
                 // `IF c THEN {e} ELSE {}`: a bitset over what either may hold, or each arm's
@@ -5316,6 +5450,17 @@ impl<'a> Gen<'a> {
                         Ok(false)
                     }
                 }
+                SetX::Cup(a, b) => Ok(self.is_finite_v(a)? && self.is_finite_v(b)?),
+                SetX::Cap(a, b) => {
+                    if self.is_finite_v(a)? || self.is_finite_v(b)? {
+                        Ok(true)
+                    } else {
+                        Err("IsFiniteSet of an intersection of infinite sets".into())
+                    }
+                }
+                SetX::Diff(a, _) => self.is_finite_v(a),
+                SetX::Filter(_, filtered) => self.is_finite_v(filtered),
+                SetX::Tagged { set, .. } => self.is_finite_v(set),
             },
             _ => Err(format!("IsFiniteSet of non-set {v:?}")),
         }
@@ -5366,6 +5511,14 @@ impl<'a> Gen<'a> {
 
     /// The universe for an operation on sets: the first runtime operand's
     fn set_univ(&self, a: &V, b: &V) -> Option<Rc<Univ>> {
+        let a = match a {
+            V::X(sx) if let SetX::Tagged { set, .. } = &**sx => &**set,
+            v => v,
+        };
+        let b = match b {
+            V::X(sx) if let SetX::Tagged { set, .. } = &**sx => &**set,
+            v => v,
+        };
         match (a, b) {
             (V::Set(u, _), V::Set(w, _)) if u != w => {
                 let CV::Set(l) = CV::set(u.list.iter().chain(&w.list).cloned().collect()) else {
@@ -5431,7 +5584,14 @@ impl<'a> Gen<'a> {
                     }
                 }
                 V::Set(u, _) => all.extend(u.list.iter().cloned()),
-                _ => return None,
+                V::X(sx) if let SetX::Tagged { set, .. } = &**sx => {
+                    let sub = self.elems_univ(&[set])?;
+                    all.extend(sub.list.iter().cloned());
+                }
+                _ => {
+                    let c = self.const_cv(v)?;
+                    all.extend(c.elems().ok()?);
+                }
             }
         }
         if all.len() > 4 * MAX_POSSIBLE {
@@ -5443,9 +5603,185 @@ impl<'a> Gen<'a> {
         Some(Rc::new(Univ::new(list)))
     }
 
+    /// Canonical constant `CV` of a staged value `v`, if every part of `v` is constant
+    /// (including lazy `SetX` sets and un-folded `V::Elems` literals)
+    pub fn const_cv(&self, v: &V) -> Option<CV> {
+        match v {
+            V::C(c) => Some(c.clone()),
+            V::Rec(fs) => Some(CV::rec(
+                fs.iter()
+                    .map(|(k, x)| Some((k.clone(), self.const_cv(x)?)))
+                    .collect::<Option<_>>()?,
+            )),
+            V::Fun(kv) => Some(CV::fun(
+                kv.iter()
+                    .map(|(k, x)| Some((k.clone(), self.const_cv(x)?)))
+                    .collect::<Option<_>>()?,
+            )),
+            V::Tup(xs) => Some(CV::Tup(
+                xs.iter().map(|x| self.const_cv(x)).collect::<Option<_>>()?,
+            )),
+            V::Elems(xs) => Some(CV::set(
+                xs.iter().map(|x| self.const_cv(x)).collect::<Option<_>>()?,
+            )),
+            V::X(sx) => match &**sx {
+                SetX::Subset(inner) => Some(CV::powerset(self.const_cv(inner)?)),
+                SetX::Product(ss) => Some(CV::Sym(Box::new(Sym::Product(
+                    ss.iter().map(|s| self.const_cv(s)).collect::<Option<_>>()?,
+                )))),
+                SetX::FuncSet(d, c) => Some(CV::Sym(Box::new(Sym::FuncSet(
+                    self.const_cv(d)?,
+                    self.const_cv(c)?,
+                )))),
+                SetX::RecSet(fs) => Some(CV::Sym(Box::new(Sym::RecSet(
+                    fs.iter()
+                        .map(|(n, s)| Some((n.clone(), self.const_cv(s)?)))
+                        .collect::<Option<_>>()?,
+                )))),
+                SetX::Cup(a, b) => {
+                    let (ca, cb) = (self.const_cv(a)?, self.const_cv(b)?);
+                    CV::cup(ca, cb).ok()
+                }
+                SetX::Cap(a, b) => {
+                    let (ca, cb) = (self.const_cv(a)?, self.const_cv(b)?);
+                    if let Ok(xs) = ca.elems() {
+                        let mut out = Vec::new();
+                        for e in xs {
+                            if e.member(&cb).ok()? {
+                                out.push(e);
+                            }
+                        }
+                        Some(CV::set(out))
+                    } else if let Ok(ys) = cb.elems() {
+                        let mut out = Vec::new();
+                        for e in ys {
+                            if e.member(&ca).ok()? {
+                                out.push(e);
+                            }
+                        }
+                        Some(CV::set(out))
+                    } else {
+                        None
+                    }
+                }
+                SetX::Diff(a, b) => {
+                    let (ca, cb) = (self.const_cv(a)?, self.const_cv(b)?);
+                    if let Ok(xs) = ca.elems() {
+                        let mut out = Vec::new();
+                        for e in xs {
+                            if !e.member(&cb).ok()? {
+                                out.push(e);
+                            }
+                        }
+                        Some(CV::set(out))
+                    } else if cb.elems().is_ok() {
+                        Some(CV::Sym(Box::new(Sym::Diff(ca, cb))))
+                    } else {
+                        None
+                    }
+                }
+                SetX::Filter(_, filtered) => self.const_cv(filtered),
+                SetX::Tagged { set, .. } => self.const_cv(set),
+                SetX::Guarded(ms) => {
+                    let mut out = Vec::new();
+                    for (x, g) in ms {
+                        match g {
+                            V::C(CV::Bool(true)) => out.push(self.const_cv(x)?),
+                            V::C(CV::Bool(false)) => {}
+                            _ => return None,
+                        }
+                    }
+                    Some(CV::set(out))
+                }
+            },
+            _ => None,
+        }
+    }
+
+    /// `SUBSET b` for a constant base `b`, kept lazy (`SetX::Subset` for small bases and
+    /// `CV::Sym(Sym::Subset)` for large or infinite bases) so membership follows TLC's
+    /// `SubsetValue`
+    fn mk_powerset(&self, b: CV) -> V {
+        let p = CV::powerset(b.clone());
+        match p {
+            CV::Sym(_) => V::C(p),
+            _ => V::X(Box::new(SetX::Subset(V::C(b)))),
+        }
+    }
+
+    /// How TLC holds a staged set value `v` (`Reducible` vs lazy)
+    pub(crate) fn v_set_rep(&self, v: &V) -> SetRep {
+        match v {
+            V::C(c) => SetRep::of(c),
+            V::Set(..) | V::Elems(_) | V::Sparse(..) => SetRep::Enum,
+            V::X(sx) => match &**sx {
+                SetX::Guarded(_) => SetRep::Enum,
+                SetX::Tagged { rep, .. } => match rep {
+                    TaggedSet::Interval => SetRep::Interval,
+                    TaggedSet::Subset | TaggedSet::EmptyOrSubset | TaggedSet::Unknown => {
+                        SetRep::Lazy
+                    }
+                },
+                SetX::Subset(_)
+                | SetX::Cup(..)
+                | SetX::Cap(..)
+                | SetX::Diff(..)
+                | SetX::Filter(..)
+                | SetX::Product(_)
+                | SetX::FuncSet(..)
+                | SetX::RecSet(_) => SetRep::Lazy,
+            },
+            _ => SetRep::Enum,
+        }
+    }
+
+    /// Whether a staged set `s` is statically known to be empty
+    fn is_const_empty(&self, s: &V) -> bool {
+        match s {
+            V::C(CV::Set(xs)) => xs.is_empty(),
+            V::Elems(xs) => xs.is_empty(),
+            V::Set(_, ws) => ws.iter().all(|(_, m)| *m == 0),
+            V::X(sx) if let SetX::Tagged { set, .. } = &**sx => self.is_const_empty(set),
+            _ => false,
+        }
+    }
+
+    /// Whether a staged set `s` holds at least one element (a constant or runtime bool)
+    fn set_non_empty(&self, cx: &mut Cx, s: &V) -> R<V> {
+        match s {
+            V::C(CV::Set(xs)) => Ok(V::C(CV::Bool(!xs.is_empty()))),
+            V::Elems(xs) => Ok(V::C(CV::Bool(!xs.is_empty()))),
+            V::Set(_, ws) => {
+                let mut acc = V::C(CV::Bool(false));
+                for (code, may) in ws {
+                    if *may == 0 {
+                        continue;
+                    }
+                    let nz = V::B(self.t(cx, "bool", format!("({code} & {may:#x}u64) != 0")));
+                    acc = self.or(cx, acc, nz)?;
+                }
+                Ok(acc)
+            }
+            V::Sparse(_, n, _) => Ok(V::B(self.t(cx, "bool", format!("{n} != 0")))),
+            V::X(sx) if let SetX::Tagged { set, .. } = &**sx => self.set_non_empty(cx, set),
+            _ => {
+                let c = self.card(cx, s)?;
+                self.arith(cx, ">", c, V::C(CV::Int(0)))
+            }
+        }
+    }
+
     /// A set literal with runtime elements, or a described runtime set, as a bitset over
     /// the elements it may hold
     pub fn materialize(&self, cx: &mut Cx, v: &V) -> R<V> {
+        if let Some(c) = self.const_cv(v) {
+            return Ok(V::C(c));
+        }
+        if let V::X(sx) = v
+            && let SetX::Tagged { set, .. } = &**sx
+        {
+            return self.materialize(cx, set);
+        }
         if let Some(s) = self.wide_elems(cx, v)? {
             return Ok(s);
         }
@@ -5490,10 +5826,351 @@ impl<'a> Gen<'a> {
         self.sp_from_values(cx, picked).map(Some)
     }
 
+    /// The single scalar kind shared by every element of a reducible set `v` (or `Some(None)`
+    /// for an empty set), when comparing its elements with another set of the same scalar kind
+    /// (or with untyped model values) can never raise a TLC comparison error
+    fn set_scalar_top(v: &V) -> Option<Option<Top>> {
+        let of_list = |xs: &[CV]| -> Option<Option<Top>> {
+            let (Some(lo), Some(hi)) = (xs.first(), xs.last()) else {
+                return Some(None);
+            };
+            let k = top_cv(lo);
+            if k == top_cv(hi) && matches!(k, Top::Int | Top::Bool | Top::Str | Top::Model(None)) {
+                Some(Some(k))
+            } else {
+                None
+            }
+        };
+        match v {
+            V::C(CV::Set(xs)) => of_list(xs),
+            V::Set(u, _) => of_list(&u.list),
+            V::Elems(xs) => {
+                if xs.is_empty() {
+                    return Some(None);
+                }
+                let first = top(&xs[0])?;
+                if matches!(first, Top::Int | Top::Bool | Top::Str | Top::Model(None))
+                    && xs.iter().all(|x| top(x) == Some(first))
+                {
+                    Some(Some(first))
+                } else {
+                    None
+                }
+            }
+            V::X(sx) if let SetX::Tagged { set, .. } = &**sx => Self::set_scalar_top(set),
+            _ => None,
+        }
+    }
+
+    /// Whether every element of reducible set `a` is guaranteed comparable with every element
+    /// of reducible set `b` in TLC without error
+    fn reducible_comparable(&self, a: &V, b: &V) -> bool {
+        if let (V::Sparse(ta, _, _), V::Sparse(tb, _, _)) = (a, b)
+            && ta == tb
+            && !Self::ty_may_fail(ta)
+        {
+            return true;
+        }
+        if let (V::Sparse(t, _, _), other) | (other, V::Sparse(t, _, _)) = (a, b)
+            && !Self::ty_may_fail(t)
+        {
+            let elems_match = match other {
+                V::C(CV::Set(xs)) => xs.iter().all(|c| Self::holds_kind(t, c)),
+                V::Elems(xs) => xs.iter().all(|x| {
+                    self.ty_of(x)
+                        .is_some_and(|tx| Self::ty_join(t, &tx).is_some())
+                }),
+                V::X(sx) if let SetX::Guarded(ms) = &**sx => ms.iter().all(|(x, _)| {
+                    self.ty_of(x)
+                        .is_some_and(|tx| Self::ty_join(t, &tx).is_some())
+                }),
+                _ => false,
+            };
+            if elems_match {
+                return true;
+            }
+        }
+        // sets whose elements are all sequences/tuples of one non-failing element type
+        if let (Some(la), Some(lb)) = (Self::listed_elems(a), Self::listed_elems(b)) {
+            let mut seq_elem: Option<Ty> = None;
+            let mut all_seq = true;
+            for v in la.iter().chain(&lb) {
+                match v {
+                    V::Seq(t, _) if let Ty::Seq { elem, .. } = &**t => {
+                        let ok_elem = !Self::ty_may_fail(elem)
+                            && !matches!(&**elem, Ty::Enum(u) if SortShape::all(u.list.iter()).bad());
+                        if !ok_elem {
+                            all_seq = false;
+                            break;
+                        }
+                        seq_elem = match seq_elem {
+                            None => Some((**elem).clone()),
+                            Some(prev) => Self::ty_join(&prev, elem),
+                        };
+                        if seq_elem.is_none() {
+                            all_seq = false;
+                            break;
+                        }
+                    }
+                    V::C(CV::Tup(xs)) if xs.is_empty() => {}
+                    _ => {
+                        all_seq = false;
+                        break;
+                    }
+                }
+            }
+            if all_seq && seq_elem.is_some() {
+                return true;
+            }
+        }
+        match (Self::set_scalar_top(a), Self::set_scalar_top(b)) {
+            (Some(None), _) | (_, Some(None)) => true,
+            (Some(Some(Top::Model(None))), Some(Some(_)))
+            | (Some(Some(_)), Some(Some(Top::Model(None)))) => true,
+            (Some(Some(p)), Some(Some(q))) => p == q,
+            _ => false,
+        }
+    }
+
+    /// The elements of a listed constant or runtime literal set in TLC's iteration order
+    fn listed_elems(v: &V) -> Option<Vec<V>> {
+        match v {
+            V::C(CV::Set(xs)) => Some(xs.iter().cloned().map(V::C).collect()),
+            V::Elems(xs) => Some(xs.clone()),
+            V::X(sx) if let SetX::Tagged { set, .. } = &**sx => Self::listed_elems(set),
+            _ => None,
+        }
+    }
+
+    /// TLC's reducible `\cap` (`keep_in = true`) or `\` (`keep_in = false`): iterates `iter`,
+    /// tests each element against `other` with TLC's membership rules (raising comparison and
+    /// non-enumerable errors), and keeps elements where the test matches `keep_in`
+    fn filter_set_by_mem(&self, cx: &mut Cx, iter: &V, other: &V, keep_in: bool) -> R<V> {
+        if let Some(xs) = Self::listed_elems(iter) {
+            let mut picked = Vec::with_capacity(xs.len());
+            for e in xs {
+                let in_other = self.mem(cx, &e, other)?;
+                let keep = if keep_in {
+                    in_other
+                } else {
+                    self.not(cx, in_other)?
+                };
+                if !matches!(keep, V::C(CV::Bool(false))) {
+                    picked.push((e, keep));
+                }
+            }
+            if picked
+                .iter()
+                .all(|(_, g)| matches!(g, V::C(CV::Bool(true))))
+            {
+                return Ok(norm(V::Elems(picked.into_iter().map(|(e, _)| e).collect())));
+            }
+            return self.set_of_picked(cx, picked);
+        }
+        match iter {
+            V::Set(u, ws) => {
+                let mut bits = Vec::with_capacity(u.len());
+                for (i, e) in u.list.iter().enumerate() {
+                    let (code, may) = &ws[i / 64];
+                    if may >> (i % 64) & 1 == 0 {
+                        bits.push(V::C(CV::Bool(false)));
+                        continue;
+                    }
+                    let held = self.bit(cx, code, (i % 64) as u32);
+                    let in_other =
+                        self.test_reached(cx, &held, |cx| self.mem(cx, &V::C(e.clone()), other))?;
+                    let ok = if keep_in {
+                        in_other
+                    } else {
+                        self.not(cx, in_other)?
+                    };
+                    bits.push(self.and(cx, held, ok)?);
+                }
+                self.bits_to_set(cx, u.clone(), bits)
+            }
+            V::Sparse(..) => {
+                let ms = self.sp_members(cx, iter)?;
+                let mut keep = Vec::with_capacity(ms.len());
+                for (e, held) in ms {
+                    let in_other = self.test_reached(cx, &held, |cx| self.mem(cx, &e, other))?;
+                    let ok = if keep_in {
+                        in_other
+                    } else {
+                        self.not(cx, in_other)?
+                    };
+                    keep.push(self.and(cx, held, ok)?);
+                }
+                self.sp_keep(cx, iter, keep)
+            }
+            V::E(..) => {
+                let s = self.enum_as_set(cx, iter.clone())?;
+                self.filter_set_by_mem(cx, &s, other, keep_in)
+            }
+            V::X(sx) if let SetX::Guarded(ms) = &**sx => {
+                let mut out = Vec::with_capacity(ms.len());
+                for (e, held) in ms {
+                    if matches!(held, V::C(CV::Bool(false))) {
+                        continue;
+                    }
+                    let in_other = self.test_reached(cx, held, |cx| self.mem(cx, e, other))?;
+                    let ok = if keep_in {
+                        in_other
+                    } else {
+                        self.not(cx, in_other)?
+                    };
+                    let g = self.and(cx, held.clone(), ok)?;
+                    if !matches!(g, V::C(CV::Bool(false))) {
+                        out.push((e.clone(), g));
+                    }
+                }
+                Ok(V::X(Box::new(SetX::Guarded(out))))
+            }
+            V::X(sx) if let SetX::Tagged { set, .. } = &**sx => {
+                self.filter_set_by_mem(cx, set, other, keep_in)
+            }
+            _ => Err(format!(
+                "{} on non-reducible set {iter:?}",
+                if keep_in { "\\cap" } else { "\\" }
+            )),
+        }
+    }
+
     fn set_op(&self, cx: &mut Cx, op: &str, a: V, b: V) -> R<V> {
         if Self::any_h(&a, &b) {
             return self.h_set_op(cx, op, &a, &b);
         }
+        let (ra, rb) = (self.v_set_rep(&a), self.v_set_rep(&b));
+        match op {
+            // TLC's OPCODE_cup: a union with a lazy operand stays a lazy SetCupValue (reducible
+            // operand tested first, empty reducible returning the other operand directly)
+            "\\cup" if !ra.reducible() || !rb.reducible() => {
+                if !surely_set(&a) {
+                    return Err(format!("union of a non-set {a:?}"));
+                }
+                if !surely_set(&b) {
+                    return Err(format!("union of a non-set {b:?}"));
+                }
+                let (first, second) = if ra.reducible() {
+                    if self.is_const_empty(&a) {
+                        return Ok(b);
+                    }
+                    (a, b)
+                } else if rb.reducible() {
+                    if self.is_const_empty(&b) {
+                        return Ok(a);
+                    }
+                    (b, a)
+                } else {
+                    (a, b)
+                };
+                if let (V::C(x), V::C(y)) = (&first, &second)
+                    && (!x.finite()? || !y.finite()?)
+                {
+                    return Ok(V::C(CV::cup(x.clone(), y.clone())?));
+                }
+                return Ok(V::X(Box::new(SetX::Cup(Box::new(first), Box::new(second)))));
+            }
+            // TLC's OPCODE_cap: two lazy operands stay a lazy SetCapValue
+            "\\cap" if !ra.reducible() && !rb.reducible() => {
+                if !surely_set(&a) || !surely_set(&b) {
+                    return Err(format!("intersection of a non-set {a:?} and {b:?}"));
+                }
+                return Ok(V::X(Box::new(SetX::Cap(Box::new(a), Box::new(b)))));
+            }
+            // TLC's OPCODE_setdiff: a lazy left operand stays a lazy SetDiffValue
+            "\\" if !ra.reducible() => {
+                if !surely_set(&a) || !surely_set(&b) {
+                    return Err(format!("difference of a non-set {a:?} and {b:?}"));
+                }
+                if let (V::C(x), V::C(y)) = (&a, &b)
+                    && !x.finite()?
+                    && y.elems().is_ok()
+                {
+                    return Ok(V::C(CV::Sym(Box::new(Sym::Diff(x.clone(), y.clone())))));
+                }
+                return Ok(V::X(Box::new(SetX::Diff(Box::new(a), Box::new(b)))));
+            }
+            // TLC's OPCODE_cup on two reducibles: empty left returns right directly, empty right
+            // returns left directly; otherwise TLC checks each element of right against left
+            "\\cup" => {
+                if self.is_const_empty(&a) {
+                    return Ok(b);
+                }
+                if self.is_const_empty(&b) {
+                    return Ok(a);
+                }
+                if self.raising() && !self.reducible_comparable(&a, &b) {
+                    if let (Some(mut a_elems), Some(b_elems)) =
+                        (Self::listed_elems(&a), Self::listed_elems(&b))
+                    {
+                        for e in b_elems {
+                            let in_a = self.mem(cx, &e, &a)?;
+                            if !matches!(in_a, V::C(CV::Bool(true))) {
+                                a_elems.push(e);
+                            }
+                        }
+                        return Ok(norm(V::Elems(a_elems)));
+                    }
+                    // check each member of b against a for TLC comparison errors
+                    match &b {
+                        V::Set(u, ws) => {
+                            for (i, e) in u.list.iter().enumerate() {
+                                let (code, may) = &ws[i / 64];
+                                if may >> (i % 64) & 1 == 0 {
+                                    continue;
+                                }
+                                let held = self.bit(cx, code, (i % 64) as u32);
+                                self.test_reached(cx, &held, |cx| {
+                                    self.mem(cx, &V::C(e.clone()), &a)
+                                })?;
+                            }
+                        }
+                        V::Elems(ys) => {
+                            for e in ys {
+                                self.mem(cx, e, &a)?;
+                            }
+                        }
+                        V::C(CV::Set(ys)) => {
+                            for e in ys {
+                                self.mem(cx, &V::C(e.clone()), &a)?;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            // TLC's OPCODE_cap with at least one reducible operand: iterate the reducible side
+            // (left before right) and test each element against the other operand
+            "\\cap" => {
+                let (iter, other) = if ra.reducible() { (a, b) } else { (b, a) };
+                if self.is_const_empty(&iter) {
+                    return Ok(V::C(CV::Set(vec![])));
+                }
+                if self.raising()
+                    && (!self.v_set_rep(&other).reducible()
+                        || !self.reducible_comparable(&iter, &other))
+                {
+                    return self.filter_set_by_mem(cx, &iter, &other, true);
+                }
+                return self.set_op_fast(cx, op, iter, other);
+            }
+            // TLC's OPCODE_setdiff with reducible left operand: iterate left and test against right
+            "\\" => {
+                if self.is_const_empty(&a) {
+                    return Ok(V::C(CV::Set(vec![])));
+                }
+                if self.raising()
+                    && (!self.v_set_rep(&b).reducible() || !self.reducible_comparable(&a, &b))
+                {
+                    return self.filter_set_by_mem(cx, &a, &b, false);
+                }
+            }
+            _ => {}
+        }
+        self.set_op_fast(cx, op, a, b)
+    }
+
+    fn set_op_fast(&self, cx: &mut Cx, op: &str, a: V, b: V) -> R<V> {
         let guarded = |v: &V| matches!(v, V::X(sx) if matches!(**sx, SetX::Guarded(_)));
         if op == "\\cup" && (guarded(&a) || guarded(&b)) {
             // members with no listing join a bitset in its universe, which files each value
@@ -5708,17 +6385,6 @@ impl<'a> Gen<'a> {
                     }
                     return self.mem_sym(cx, x, sym);
                 }
-                // a listed SUBSET is tested as one, by a set's members, not member by member
-                if matches!(x, Set(..) | Sparse(..))
-                    && let Some(b) = sc.powerset_base()
-                {
-                    return self.mem_sym(cx, x, &Sym::Subset(CV::Set(b)));
-                }
-                if let E(u, _) = x
-                    && sc.powerset_base().is_some()
-                {
-                    return self.enum_mem(cx, x, &u.list, sc);
-                }
                 let xs = sc.elems()?;
                 if let Map { keys, dom, vals } = x {
                     return self.map_in_listed(cx, keys, dom, vals, xs);
@@ -5843,16 +6509,21 @@ impl<'a> Gen<'a> {
                 }
                 self.any(cx, hits)
             }
-            // TLC searches a literal in the order the spec writes it, and comparing a map with
-            // a member may raise an error, so the search stops at the first equal member
+            // TLC searches a literal in the order the spec writes it, stopping at the first equal
+            // member so errors comparing later members are raised only where no earlier member matched
             Elems(xs) if holds_map(x) || xs.iter().any(holds_map) => self.map_in_elems(cx, x, xs),
             Elems(xs) => {
-                let items: Vec<(V, V)> =
-                    xs.iter().map(|y| (C(CV::Bool(true)), y.clone())).collect();
-                self.listed_stops(cx, x, &items)?;
                 let mut acc = C(CV::Bool(false));
                 for y in xs {
-                    let e = self.eq(cx, x, y)?;
+                    let open = self.not(cx, acc.clone())?;
+                    if matches!(open, C(CV::Bool(false))) {
+                        break;
+                    }
+                    let e = if self.raising() {
+                        self.test_reached(cx, &open, |cx| self.tlc_eq(cx, y, x))?
+                    } else {
+                        self.eq(cx, x, y)?
+                    };
                     acc = self.or(cx, acc, e)?;
                 }
                 Ok(acc)
@@ -5999,6 +6670,25 @@ impl<'a> Gen<'a> {
         if let Var(..) = x {
             return match sx {
                 SetX::RecSet(fs) => self.var_in_rec_set(cx, x, fs),
+                SetX::Cup(first, second) => {
+                    let in_first = self.mem(cx, x, first)?;
+                    let not_first = self.not(cx, in_first.clone())?;
+                    let in_second =
+                        self.test_reached(cx, &not_first, |cx| self.mem(cx, x, second))?;
+                    self.or(cx, in_first, in_second)
+                }
+                SetX::Cap(a, b) => {
+                    let in_a = self.mem(cx, x, a)?;
+                    let in_b = self.test_reached(cx, &in_a, |cx| self.mem(cx, x, b))?;
+                    self.and(cx, in_a, in_b)
+                }
+                SetX::Diff(a, b) => {
+                    let in_a = self.mem(cx, x, a)?;
+                    let in_b = self.test_reached(cx, &in_a, |cx| self.mem(cx, x, b))?;
+                    let not_b = self.not(cx, in_b)?;
+                    self.and(cx, in_a, not_b)
+                }
+                SetX::Tagged { set, rep } => self.mem_tagged(cx, x, set, *rep),
                 _ => Err(format!(
                     "membership of a record whose fields vary in {sx:?}"
                 )),
@@ -6058,6 +6748,29 @@ impl<'a> Gen<'a> {
             SetX::Guarded(_) => unreachable!(),
             SetX::Subset(_) if !surely_set(x) => Ok(self.non_set(cx)),
             SetX::Subset(s) => self.subseteq(cx, x, s),
+            SetX::Cup(first, second) => {
+                let in_first = self.mem(cx, x, first)?;
+                let not_first = self.not(cx, in_first.clone())?;
+                let in_second = self.test_reached(cx, &not_first, |cx| self.mem(cx, x, second))?;
+                self.or(cx, in_first, in_second)
+            }
+            SetX::Cap(a, b) => {
+                let in_a = self.mem(cx, x, a)?;
+                let in_b = self.test_reached(cx, &in_a, |cx| self.mem(cx, x, b))?;
+                self.and(cx, in_a, in_b)
+            }
+            SetX::Diff(a, b) => {
+                let in_a = self.mem(cx, x, a)?;
+                let in_b = self.test_reached(cx, &in_a, |cx| self.mem(cx, x, b))?;
+                let not_b = self.not(cx, in_b)?;
+                self.and(cx, in_a, not_b)
+            }
+            SetX::Filter(base, filtered) => {
+                let in_base = self.mem(cx, x, base)?;
+                let in_filt = self.test_reached(cx, &in_base, |cx| self.holds(cx, x, filtered))?;
+                self.and(cx, in_base, in_filt)
+            }
+            SetX::Tagged { set, rep } => self.mem_tagged(cx, x, set, *rep),
             SetX::RecSet(fs) => {
                 let Some(rf) = rec_fields(x) else {
                     if let Seq(t, c) = x {
@@ -6082,6 +6795,90 @@ impl<'a> Gen<'a> {
                 Ok(inside)
             }
         }
+    }
+
+    /// `x \in set` for a set read from a state variable whose TLC representation is `rep`
+    fn mem_tagged(&self, cx: &mut Cx, x: &V, set: &V, rep: TaggedSet) -> R<V> {
+        use V::C;
+        if !self.raising() {
+            return self.holds(cx, x, set);
+        }
+        match rep {
+            TaggedSet::Interval => self.mem(cx, x, set),
+            TaggedSet::Subset => {
+                if !surely_set(x) {
+                    return Ok(self.non_set(cx));
+                }
+                self.check_subset_left_sort(cx, x)?;
+                self.mem(cx, x, set)
+            }
+            TaggedSet::EmptyOrSubset => {
+                let non_empty = self.set_non_empty(cx, set)?;
+                if !surely_set(x) {
+                    let ok = self.not(cx, non_empty)?;
+                    if !matches!(ok, C(CV::Bool(true))) {
+                        self.check(cx, bv(&ok)?, Kind::Error);
+                    }
+                    return Ok(C(CV::Bool(false)));
+                }
+                self.test_reached(cx, &non_empty, |cx| {
+                    self.check_subset_left_sort(cx, x)?;
+                    Ok(C(CV::Bool(true)))
+                })?;
+                self.mem(cx, x, set)
+            }
+            TaggedSet::Unknown => {
+                if !surely_set(x) {
+                    if matches!(x, C(xc) if member::untyped(xc))
+                        || matches!(top(x), Some(Top::Model(None)))
+                    {
+                        self.check(
+                            cx,
+                            "false".into(),
+                            overflow(
+                                Why::Value,
+                                "\\in",
+                                "a set whose TLC representation is not known",
+                            ),
+                        );
+                        return Ok(C(CV::Bool(false)));
+                    }
+                    let non_empty = self.set_non_empty(cx, set)?;
+                    if !matches!(non_empty, C(CV::Bool(true))) {
+                        self.check(
+                            cx,
+                            bv(&non_empty)?,
+                            overflow(
+                                Why::Value,
+                                "\\in",
+                                "a set whose TLC representation is not known",
+                            ),
+                        );
+                    }
+                    return self.mem(cx, x, set);
+                }
+                self.mem(cx, x, set)
+            }
+        }
+    }
+
+    /// Checks TLC's normalization of `x` when tested against a `SubsetValue`
+    fn check_subset_left_sort(&self, cx: &mut Cx, x: &V) -> R<()> {
+        match x {
+            V::C(CV::Set(xs)) if sort_stops(xs, &self.order) => {
+                self.check(cx, "false".into(), Kind::Error);
+            }
+            V::Set(..) | V::Elems(_) => match self.sort_stop(cx, x)? {
+                V::C(CV::Bool(false)) => {}
+                V::C(_) => self.check(cx, "false".into(), Kind::Error),
+                stop => {
+                    let ok = self.not(cx, stop)?;
+                    self.check(cx, bv(&ok)?, Kind::Error);
+                }
+            },
+            _ => {}
+        }
+        Ok(())
     }
 
     /// x \subseteq y: every element x may hold is in y
@@ -6382,7 +7179,11 @@ impl<'a> Gen<'a> {
             }
             V::X(sx) => match *sx {
                 SetX::Subset(s) => Ok(s),
-                sx => Err(format!("UNION of {sx:?}")),
+                SetX::Tagged { set, .. } => self.union_of(cx, *set),
+                sx => {
+                    let m = self.materialize(cx, &V::X(Box::new(sx)))?;
+                    self.union_of(cx, m)
+                }
             },
             v => Err(format!("UNION of {v:?}")),
         }
@@ -7097,6 +7898,7 @@ impl<'a> Gen<'a> {
             V::E(u, _) => Ty::Enum(u.clone()),
             V::Seq(t, _) => (**t).clone(),
             V::Set(u, ws) if ws.len() == 1 => Ty::Set(u.clone()),
+            V::X(sx) if let SetX::Tagged { set, .. } = &**sx => return self.ty_of(set),
             V::Sparse(t, _, ks) => Ty::Sparse {
                 elem: Box::new((**t).clone()),
                 cap: Some(ks.len()),
@@ -7166,6 +7968,8 @@ impl<'a> Gen<'a> {
             }
             V::C(c) => Ty::Enum(Rc::new(Univ::new(vec![c.clone()]))),
             V::Set(u, _) => Ty::Set(u.clone()),
+            V::X(sx) if let SetX::Tagged { set, .. } = &**sx => return self.view_ty(set),
+            V::X(_) if let Some(c) = self.const_cv(v) => Ty::Enum(Rc::new(Univ::new(vec![c]))),
             V::Elems(xs) => {
                 let mut all = Vec::new();
                 for x in xs {
@@ -7893,14 +8697,16 @@ impl<'a> Gen<'a> {
                 _ => return Err(format!("expected a boolean, got {v:?}")),
             },
             Ty::Enum(u) => {
-                let code = match v {
-                    V::C(x) if !u.idx.contains_key(x) => {
+                let cv_v = self.const_cv(v);
+                let code = match cv_v.as_ref() {
+                    Some(x) if !u.idx.contains_key(x) => {
                         want(u, x);
                         let k = overflow(Why::Value, "enum", "a value of its universe");
                         self.check(cx, "false".into(), k);
                         "0u64".into()
                     }
-                    _ => self.enum_code(cx, v, u)?,
+                    Some(x) => self.enum_code(cx, &V::C(x.clone()), u)?,
+                    None => self.enum_code(cx, v, u)?,
                 };
                 if w == 0 { "0u64".into() } else { code }
             }
@@ -8291,8 +9097,37 @@ impl<'a> Gen<'a> {
             .1
             .clone();
         let x = self.read_lay(cx, src, &lay)?;
+        let x = self.tag_state_set(v, x);
         cx.cache.insert(key, x.clone());
         Ok(x)
+    }
+
+    /// Preserves TLC's set representation on a state variable read when the spec assigns a
+    /// non-`SetEnumValue` (such as `SUBSET {1}`, an interval, or a lazy union/diff/cap)
+    fn tag_state_set(&self, v: &str, x: V) -> V {
+        if !matches!(x, V::Set(..) | V::C(CV::Set(_)) | V::Sparse(..)) {
+            return x;
+        }
+        match self.var_set_rep(v) {
+            VarSetRep::Enum => x,
+            VarSetRep::Interval => V::X(Box::new(SetX::Tagged {
+                set: Box::new(x),
+                rep: TaggedSet::Interval,
+            })),
+            VarSetRep::Subset => V::X(Box::new(SetX::Tagged {
+                set: Box::new(x),
+                rep: TaggedSet::Subset,
+            })),
+            VarSetRep::EmptyOrSubset => V::X(Box::new(SetX::Tagged {
+                set: Box::new(x),
+                rep: TaggedSet::EmptyOrSubset,
+            })),
+            VarSetRep::ConstLazy(val) => *val,
+            VarSetRep::Unknown => V::X(Box::new(SetX::Tagged {
+                set: Box::new(x),
+                rep: TaggedSet::Unknown,
+            })),
+        }
     }
 
     /// The type the state layout stores variable `v` as, when it is stored in leaves of its
@@ -10044,16 +10879,16 @@ impl<'a> Gen<'a> {
                 // SetToSeq of a set known only at run time: its members in TLC's order, which
                 // the Java sorts the set into
                 if let ("SequencesExt!SetToSeq", [s]) = (op, args.as_slice())
-                    && !matches!(s, V::C(_))
+                    && self.const_cv(s).is_none()
                 {
                     return self.set_to_seq(cx, s);
                 }
                 // the Java's result on constant arguments, where the generator computes it
                 let mut vals = Vec::new();
                 for a in args {
-                    match a {
-                        V::C(c) => vals.push(c),
-                        _ => return Err(crate::bundled::override_error(op)),
+                    match self.const_cv(&a) {
+                        Some(c) => vals.push(c),
+                        None => return Err(crate::bundled::override_error(op)),
                     }
                 }
                 return match self.builtins.java(op, &vals, &fcns) {
@@ -10079,9 +10914,9 @@ impl<'a> Gen<'a> {
                     self.builtins.print_skipped("PrintT");
                     return Ok(V::C(CV::Bool(true)));
                 }
-                return match v {
-                    V::C(v) => Ok(V::C(self.builtins.print_t(&v))),
-                    _ => {
+                return match self.const_cv(&v) {
+                    Some(v) => Ok(V::C(self.builtins.print_t(&v))),
+                    None => {
                         self.builtins.print_skipped("PrintT");
                         Ok(V::C(CV::Bool(true)))
                     }
@@ -10094,9 +10929,9 @@ impl<'a> Gen<'a> {
                     self.builtins.print_skipped("Print");
                     return Ok(v);
                 }
-                return match (out, v) {
-                    (V::C(out), V::C(v)) => Ok(V::C(self.builtins.print2(&out, &v))),
-                    (_, v) => {
+                return match (self.const_cv(&out), self.const_cv(&v)) {
+                    (Some(out), Some(v)) => Ok(V::C(self.builtins.print2(&out, &v))),
+                    _ => {
                         self.builtins.print_skipped("Print");
                         Ok(v)
                     }
@@ -10106,7 +10941,7 @@ impl<'a> Gen<'a> {
             "SortSeq" if args.len() == 2 => {
                 let s = self.ev(cx, env, &args[0])?;
                 let op = self.op_arg(env, &args[1])?;
-                let V::C(c) = s else {
+                let Some(c) = self.const_cv(&s) else {
                     return self.sort_seq(cx, &s, &op);
                 };
                 // TLC's Java takes a tuple, which a record or any other function is not
@@ -10304,7 +11139,9 @@ impl<'a> Gen<'a> {
                     Ok(norm(V::Tup(xs)))
                 }
             },
-            ("Seq", [V::C(s)]) => Ok(V::C(CV::Sym(Box::new(Sym::Seq(s.clone()))))),
+            ("Seq", [s]) if let Some(c) = self.const_cv(s) => {
+                Ok(V::C(CV::Sym(Box::new(Sym::Seq(c)))))
+            }
             ("SubSeq", [V::Seq(t, c), m, k]) => self.seq_subseq(cx, t, c, m, k),
             ("SubSeq", [V::C(s), V::C(CV::Int(m)), V::C(CV::Int(k))]) => {
                 let g = s.graph().ok_or("SubSeq of a non-sequence")?;
@@ -10358,7 +11195,9 @@ impl<'a> Gen<'a> {
             }
             ("IsFiniteSet", [x]) => Ok(V::C(CV::Bool(self.is_finite_v(x)?))),
             // TLC's Permutations(S): every bijection on a constant set, as functions
-            ("Permutations", [V::C(s)]) => crate::const_eval::permutations(s).map(V::C),
+            ("Permutations", [s]) if let Some(c) = self.const_cv(s) => {
+                crate::const_eval::permutations(&c).map(V::C)
+            }
             ("Range", [V::Seq(t, c)]) => {
                 // the elements present, over the universe of every value an element can take
                 let Ty::Seq { cap, .. } = &**t else {
@@ -10625,7 +11464,16 @@ impl<'a> Gen<'a> {
                 }
                 Ok(out)
             }
-            V::X(sx) => self.domain_x(cx, sx),
+            V::X(sx) => {
+                if let Some(c) = self.const_cv(s) {
+                    return Ok(c
+                        .elems()?
+                        .into_iter()
+                        .map(|x| (x, V::C(CV::Bool(true))))
+                        .collect());
+                }
+                self.domain_x(cx, sx)
+            }
             // the arena lists it only at run time, where a quantifier loops over it; an
             // action that assigns inside would fork per member, which no loop holds
             V::H(_) => Err(
@@ -10637,6 +11485,13 @@ impl<'a> Gen<'a> {
                 Err("cannot list the members of a sparse set as constants here".into())
             }
             V::Elems(xs) => {
+                if let Some(c) = self.const_cv(s) {
+                    return Ok(c
+                        .elems()?
+                        .into_iter()
+                        .map(|x| (x, V::C(CV::Bool(true))))
+                        .collect());
+                }
                 // each value an element may take, present when some element takes it
                 let u = self.elems_univ(&[s]).ok_or_else(|| {
                     format!("cannot range over {s:?}: its elements have no known range")
@@ -10837,6 +11692,44 @@ impl<'a> Gen<'a> {
                 }
                 Ok(out)
             }
+            SetX::Cup(a, b) => {
+                let mut out = self.domain_of(cx, a)?;
+                for (x, g) in self.domain_of(cx, b)? {
+                    match out.iter_mut().find(|(y, _)| *y == x) {
+                        Some((_, h)) => *h = self.or(cx, h.clone(), g)?,
+                        None => out.push((x, g)),
+                    }
+                }
+                out.sort_by(|a, b| a.0.cmp(&b.0));
+                Ok(out)
+            }
+            SetX::Cap(a, b) => {
+                let da = self.domain_of(cx, a)?;
+                let mut out = Vec::new();
+                for (x, ga) in da {
+                    let gb = self.holds(cx, &V::C(x.clone()), b)?;
+                    let g = self.and(cx, ga, gb)?;
+                    if !matches!(g, V::C(CV::Bool(false))) {
+                        out.push((x, g));
+                    }
+                }
+                Ok(out)
+            }
+            SetX::Diff(a, b) => {
+                let da = self.domain_of(cx, a)?;
+                let mut out = Vec::new();
+                for (x, ga) in da {
+                    let gb = self.holds(cx, &V::C(x.clone()), b)?;
+                    let nb = self.not(cx, gb)?;
+                    let g = self.and(cx, ga, nb)?;
+                    if !matches!(g, V::C(CV::Bool(false))) {
+                        out.push((x, g));
+                    }
+                }
+                Ok(out)
+            }
+            SetX::Filter(_, filtered) => self.domain_of(cx, filtered),
+            SetX::Tagged { set, .. } => self.domain_of(cx, set),
         }
     }
 
@@ -11076,8 +11969,8 @@ impl<'a> Gen<'a> {
                 _ => return Ok(None),
             }
         }
-        // in the one form any SUBSET of the same set takes, so it equals the sets it equals
-        Ok(Some(V::C(CV::powerset(CV::set(keep)))))
+        // keep SUBSET lazy as TLC's SubsetValue is
+        Ok(Some(self.mk_powerset(CV::set(keep))))
     }
 
     /// `CHOOSE S \in SUBSET Y : P` where P holds on `{}` without raising anything: TLC
@@ -11246,7 +12139,7 @@ impl<'a> Gen<'a> {
         rest: &[V],
         e: &'a Ast,
         how: IntDomain,
-        rest_doms: &[IntDomain],
+        rest_doms: &[ExceptDom<'a>],
     ) -> R<V> {
         let (lw, ew, _) = Self::seq_parts(t);
         let Ty::Seq { elem, .. } = &**t else {
@@ -12167,7 +13060,7 @@ impl<'a> Gen<'a> {
         c: &str,
         keys: &[V],
         e: &'a Ast,
-        doms: &[IntDomain],
+        doms: &[ExceptDom<'a>],
     ) -> R<V> {
         let mut acc: Option<V> = None;
         for (i, x) in u.list.iter().enumerate().rev() {
@@ -12247,14 +13140,35 @@ impl<'a> Gen<'a> {
         v: V,
         keys: &[V],
         e: &'a Ast,
-        doms: &[IntDomain],
+        doms: &[ExceptDom<'a>],
     ) -> R<V> {
         let Some((key, rest)) = keys.split_first() else {
             let env2 = bind(env, "@", Bind::Val(v));
             return self.ev(cx, &env2, e);
         };
-        let dom = doms.first().copied().unwrap_or(IntDomain::Unknown);
         let rest_doms = doms.get(1..).unwrap_or(&[]);
+        // an unmaterialized FcnLambdaValue with a lazy bound checks `key` against its lazy
+        // domain before converting to a FcnRcdValue
+        let dom = match doms.first() {
+            Some(ExceptDom::Lazy(lenv, bounds)) => {
+                let mut sets = Vec::with_capacity(bounds.len());
+                for b in *bounds {
+                    let (s, _) = self.rt.probe(|| self.ev(cx, lenv, &b.set));
+                    sets.push(s?);
+                }
+                match lambda_parts(bounds, sets, std::slice::from_ref(key)) {
+                    Some(parts) => {
+                        self.parts_inside(cx, &parts)?;
+                    }
+                    None => {
+                        self.check(cx, "false".into(), Kind::Error);
+                    }
+                }
+                IntDomain::Listed
+            }
+            Some(d) => d.as_int(),
+            None => IntDomain::Unknown,
+        };
         if let V::H(f) = &v {
             return self.h_except(cx, env, f, key, rest, e);
         }
@@ -12431,7 +13345,7 @@ impl<'a> Gen<'a> {
         old: V,
         keys: &[V],
         e: &'a Ast,
-        doms: &[IntDomain],
+        doms: &[ExceptDom<'a>],
     ) -> R<V> {
         match hit {
             V::C(CV::Bool(false)) => Ok(old),
@@ -12556,12 +13470,19 @@ impl<'a> Gen<'a> {
         use V::C;
         let v = self.ev(cx, env, x)?;
         Ok(match (op, v) {
-            ("SUBSET", C(c)) => C(CV::powerset(c)),
+            ("SUBSET", C(c)) => self.mk_powerset(c),
             ("SUBSET", v @ (V::Set(..) | V::Elems(_) | V::H(_))) => V::X(Box::new(SetX::Subset(v))),
-            // a runtime set with no listing, whose subsets the arena lists
-            ("SUBSET", v @ V::X(_)) if self.interned() => {
-                let h = self.lift(cx, &v)?;
-                V::X(Box::new(SetX::Subset(V::H(h))))
+            // a lazy or described set: constant base stays lazy like C(c); runtime base lifts
+            // on interned models or nests in SetX::Subset
+            ("SUBSET", v @ V::X(_)) => {
+                if let Some(c) = self.const_cv(&v) {
+                    self.mk_powerset(c)
+                } else if self.interned() {
+                    let h = self.lift(cx, &v)?;
+                    V::X(Box::new(SetX::Subset(V::H(h))))
+                } else {
+                    V::X(Box::new(SetX::Subset(v)))
+                }
             }
             ("UNION", v) => self.union_of(cx, v)?,
             ("DOMAIN", V::H(h)) => V::H(self.h_call(cx, "u32", "domain", &h)),
@@ -12621,6 +13542,7 @@ impl<'a> Gen<'a> {
             Ast::Apply(n, args) => self.apply_op(cx, env, n, args)?,
             Ast::At => match lookup(env, "@") {
                 Some(Bind::Val(v)) => v.clone(),
+                Some(Bind::Lazy(ast, lenv)) => self.ev(cx, lenv, ast)?,
                 _ => return Err("@ outside EXCEPT".into()),
             },
             Ast::Prime(x) => match &**x {
@@ -12914,6 +13836,7 @@ impl<'a> Gen<'a> {
                     return Ok(v);
                 }
                 let s = self.ev(cx, env, &b.set)?;
+                let lazy_base = !self.v_set_rep(&s).reducible();
                 let s = self.wide_elems(cx, &s)?.unwrap_or(s);
                 // over a sparse set, each slot's member is kept where it satisfies P
                 if matches!(s, V::Sparse(..)) {
@@ -12947,7 +13870,12 @@ impl<'a> Gen<'a> {
                     };
                     picked.push((x, ok));
                 }
-                self.set_from_bits(cx, &s, picked)?
+                let filtered = self.set_from_bits(cx, &s, picked)?;
+                if lazy_base {
+                    V::X(Box::new(SetX::Filter(Box::new(s), Box::new(filtered))))
+                } else {
+                    filtered
+                }
             }
             Ast::SetMap(x, bounds) => {
                 let picked = self.map_images(cx, env, x, bounds)?;
@@ -13289,34 +14217,78 @@ impl<'a> Gen<'a> {
         then: Then<'_, 'a>,
     ) -> R<V> {
         use V::C;
-        let Some((genv, LazyFn::Cons(bounds @ [b], body), _)) = self.lazy_fn(cx, xenv, g, 0)?
-        else {
-            unreachable!("lazy_fn takes an EXCEPT of a constructor of one name alone")
+        let Some((genv, LazyFn::Cons(bounds, body), _)) = self.lazy_fn(cx, xenv, g, 0)? else {
+            unreachable!("lazy_fn takes an EXCEPT of a constructor alone")
         };
-        let set = self.ev(cx, &genv, &b.set)?;
-        let name = &b.names[0];
-        // each kept update's key, its value and where it is kept, in order
-        let mut excepts: Vec<(V, V, V)> = Vec::new();
+        let mut sets = Vec::with_capacity(bounds.len());
+        for b in bounds {
+            sets.push(self.ev(cx, &genv, &b.set)?);
+        }
+        let keep_lazy = !then.is_empty();
+        // each kept update's key, its value (possibly lazy) and where it is kept, in order
+        let mut excepts: Vec<(V, ExceptVal<'a>, V)> = Vec::new();
         for (path, rhs) in ups {
             let [PathEl::Idx(ka)] = &path[..] else {
-                unreachable!("lazy_fn takes paths of one key alone")
+                unreachable!("lazy_fn takes paths of one index step alone")
             };
-            let k = self.ev(cx, xenv, &ka[0])?;
+            let mut uks = Vec::with_capacity(ka.len());
+            for a in ka {
+                uks.push(self.ev(cx, xenv, a)?);
+            }
+            let k = if uks.len() == 1 {
+                uks[0].clone()
+            } else {
+                norm(V::Tup(uks.clone()))
+            };
             let (matched, picked) = self.except_hits(cx, &excepts, &k)?;
             let fresh = self.not(cx, matched.clone())?;
-            let inside = self.test_reached(cx, &fresh, |cx| self.mem(cx, &k, &set))?;
-            let fresh = self.and(cx, fresh, inside)?;
-            let at_key = bind(&genv, name, Bind::Val(k.clone()));
-            let old = self.ev_reached(cx, &at_key, &fresh, true, body)?;
+            let (fresh, old_fresh) = if matches!(fresh, C(CV::Bool(false))) {
+                (fresh, None)
+            } else if let Some(parts) = lambda_parts(bounds, sets.clone(), &uks) {
+                let inside = self.test_reached(cx, &fresh, |cx| self.parts_inside(cx, &parts))?;
+                let fresh = self.and(cx, fresh, inside)?;
+                let pkeys: Vec<V> = parts.iter().map(|p| p.key.clone()).collect();
+                let Some(at_key) = bind_parts(&genv, &parts, &pkeys) else {
+                    return Err(
+                        "EXCEPT on a multi-bound constructor with a runtime tuple key".into(),
+                    );
+                };
+                let old_fresh = self.ev_except_val(cx, &at_key, &fresh, body, true)?;
+                (fresh, old_fresh)
+            } else {
+                // key shape does not match formal parameter (e.g. scalar key for multi-bound)
+                let ok = self.not(cx, fresh)?;
+                self.check(cx, bv(&ok)?, Kind::Error);
+                (C(CV::Bool(false)), None)
+            };
             let kept = self.or(cx, matched, fresh.clone())?;
             if matches!(kept, C(CV::Bool(false))) {
                 continue;
             }
-            let Some(old) = self.pick(cx, picked, old)? else {
+            let Some(old) = self.pick_except(cx, picked, &fresh, old_fresh)? else {
                 continue;
             };
-            let with_at = bind(xenv, "@", Bind::Val(old));
-            let Some(new) = self.ev_reached(cx, &with_at, &kept, true, rhs)? else {
+            let new = if matches!(rhs, Ast::At) {
+                Some(old)
+            } else {
+                let with_at = match &old {
+                    ExceptVal::Val(v) => bind(xenv, "@", Bind::Val(v.clone())),
+                    ExceptVal::LazyCons { env: le, ast, .. } => {
+                        bind(xenv, "@", Bind::Lazy(ast, le.clone()))
+                    }
+                    ExceptVal::Branches(_) => {
+                        let Some(v) = self.reached_with(cx, &kept, true, |cx| {
+                            self.apply_except_val(cx, old.clone(), &[])
+                        })?
+                        else {
+                            continue;
+                        };
+                        bind(xenv, "@", Bind::Val(v))
+                    }
+                };
+                self.ev_except_val(cx, &with_at, &kept, rhs, keep_lazy)?
+            };
+            let Some(new) = new else {
                 continue;
             };
             excepts.push((k, new, kept));
@@ -13333,18 +14305,152 @@ impl<'a> Gen<'a> {
         let (matched, picked) = self.except_hits(cx, &excepts, &key)?;
         let rest = self.not(cx, matched)?;
         let applied = self.reached_with(cx, &rest, true, |cx| {
-            self.apply_cons_at(cx, &genv, g, bounds, body, vec![set.clone()], ks, &[])
+            self.apply_cons_at(cx, &genv, g, bounds, body, sets, ks, then)
         })?;
-        let v = self.pick(cx, picked, applied)?.ok_or_else(|| {
-            crate::cv::eval_error("applying a function outside its domain".into())
-        })?;
-        self.apply_rest(cx, v, then)
+        let mut applied_picked = Vec::with_capacity(picked.len());
+        for (hit, ev_val) in picked {
+            if let Some(v) =
+                self.reached_with(cx, &hit, true, |cx| self.apply_except_val(cx, ev_val, then))?
+            {
+                applied_picked.push((hit, v));
+            }
+        }
+        self.pick(cx, applied_picked, applied)?
+            .ok_or_else(|| crate::cv::eval_error("applying a function outside its domain".into()))
+    }
+
+    /// Evaluates `ast` under `reached`, keeping a `LazyFn::Cons` lazy (evaluating its domain
+    /// sets once in TLC order) when `allow_lazy` is set
+    fn ev_except_val(
+        &self,
+        cx: &mut Cx,
+        env: &Env<'a>,
+        reached: &V,
+        ast: &'a Ast,
+        allow_lazy: bool,
+    ) -> R<Option<ExceptVal<'a>>> {
+        if matches!(reached, V::C(CV::Bool(false))) {
+            return Ok(None);
+        }
+        if allow_lazy
+            && let Some((lenv, LazyFn::Cons(bounds, body), _)) = self.lazy_fn(cx, env, ast, 0)?
+        {
+            let eval_sets = |cx: &mut Cx| {
+                bounds
+                    .iter()
+                    .map(|b| self.ev(cx, &lenv, &b.set))
+                    .collect::<R<Vec<_>>>()
+            };
+            let res = match reached {
+                V::C(CV::Bool(true)) => eval_sets(cx),
+                V::B(c) => Self::under(cx, c, true, eval_sets),
+                _ => return Ok(None),
+            };
+            let sets = match res {
+                Ok(s) => s,
+                Err(m) if m.starts_with(crate::cv::EVAL_ERROR) => {
+                    let ok = self.not(cx, reached.clone())?;
+                    self.check(cx, bv(&ok)?, Kind::Error);
+                    return Ok(None);
+                }
+                Err(m) => return Err(m),
+            };
+            return Ok(Some(ExceptVal::LazyCons {
+                env: lenv,
+                ast,
+                bounds,
+                body,
+                sets,
+            }));
+        }
+        Ok(self
+            .ev_reached(cx, env, reached, true, ast)?
+            .map(ExceptVal::Val))
+    }
+
+    /// Combines earlier matched `picked` updates with a `fresh` base value for `@`
+    fn pick_except(
+        &self,
+        cx: &mut Cx,
+        picked: Vec<(V, ExceptVal<'a>)>,
+        fresh: &V,
+        rest: Option<ExceptVal<'a>>,
+    ) -> R<Option<ExceptVal<'a>>> {
+        if picked.is_empty() {
+            return Ok(rest);
+        }
+        if rest.is_none() && picked.len() == 1 {
+            return Ok(Some(picked.into_iter().next().unwrap().1));
+        }
+        let all_vals = picked.iter().all(|(_, v)| matches!(v, ExceptVal::Val(_)))
+            && rest.as_ref().is_none_or(|v| matches!(v, ExceptVal::Val(_)));
+        if all_vals {
+            let p: Vec<(V, V)> = picked
+                .into_iter()
+                .map(|(c, v)| match v {
+                    ExceptVal::Val(v) => (c, v),
+                    _ => unreachable!(),
+                })
+                .collect();
+            let r = rest.map(|v| match v {
+                ExceptVal::Val(v) => v,
+                _ => unreachable!(),
+            });
+            return Ok(self.pick(cx, p, r)?.map(ExceptVal::Val));
+        }
+        let mut branches = picked;
+        if let Some(r) = rest {
+            branches.push((fresh.clone(), r));
+        }
+        Ok(Some(ExceptVal::Branches(branches)))
+    }
+
+    /// Applies an `ExceptVal` to the remaining applications `then`, keeping lazy constructors
+    /// lazy until applied
+    fn apply_except_val(&self, cx: &mut Cx, val: ExceptVal<'a>, then: Then<'_, 'a>) -> R<V> {
+        match val {
+            ExceptVal::Val(v) => self.apply_rest(cx, v, then),
+            ExceptVal::LazyCons {
+                env,
+                ast,
+                bounds,
+                body,
+                sets,
+            } => match then.split_first() {
+                None => self.ev(cx, &env, ast),
+                Some(((aenv, aargs), rest)) => {
+                    let mut ks = Vec::with_capacity(aargs.len());
+                    for a in *aargs {
+                        ks.push(self.ev(cx, aenv, a)?);
+                    }
+                    self.apply_cons_at(cx, &env, ast, bounds, body, sets, ks, rest)
+                }
+            },
+            ExceptVal::Branches(bs) => {
+                let mut picked = Vec::with_capacity(bs.len());
+                for (cond, b) in bs {
+                    if let Some(v) =
+                        self.reached_with(cx, &cond, true, |cx| self.apply_except_val(cx, b, then))?
+                    {
+                        picked.push((cond, v));
+                    }
+                }
+                self.pick(cx, picked, None)?.ok_or_else(|| {
+                    crate::cv::eval_error("applying a function outside its domain".into())
+                })
+            }
+        }
     }
 
     /// Where key `k` equals the key of one of `excepts` (key, value, where kept), looked up
     /// last first as TLC does, stopping at the first equal, with TLC's errors comparing
     /// them: where any does, and each value with where it is the one taken
-    fn except_hits(&self, cx: &mut Cx, excepts: &[(V, V, V)], k: &V) -> R<(V, Vec<(V, V)>)> {
+    fn except_hits(
+        &self,
+        cx: &mut Cx,
+        excepts: &[(V, ExceptVal<'a>, V)],
+        k: &V,
+    ) -> R<(V, Vec<(V, ExceptVal<'a>)>)> {
         let mut matched = V::C(CV::Bool(false));
         let mut picked = Vec::new();
         for (kj, vj, kept) in excepts.iter().rev() {
@@ -13474,10 +14580,10 @@ impl<'a> Gen<'a> {
             Ast::Except(g, ups)
                 if ups
                     .iter()
-                    .all(|(path, _)| matches!(&path[..], [PathEl::Idx(ks)] if ks.len() == 1))
+                    .all(|(path, _)| matches!(&path[..], [PathEl::Idx(_)]))
                     && matches!(
                         self.lazy_fn(cx, env, g, hops)?,
-                        Some((_, LazyFn::Cons([b], _), _)) if !b.tuple && b.names.len() == 1
+                        Some((_, LazyFn::Cons(..), _))
                     ) =>
             {
                 found(LazyFn::Except(g, ups))
@@ -13497,6 +14603,10 @@ impl<'a> Gen<'a> {
             Ast::Ident(n) => match self.nullary_body(env, n) {
                 Some((body, e)) => self.lazy_fn(cx, &e, body, hops + 1),
                 None => Ok(None),
+            },
+            Ast::At => match lookup(env, "@") {
+                Some(Bind::Lazy(body, e)) => self.lazy_fn(cx, e, body, hops + 1),
+                _ => Ok(None),
             },
             _ => Ok(None),
         }
@@ -13578,7 +14688,7 @@ impl<'a> Gen<'a> {
         f: &'a Ast,
         prev_ups: &'a [(Vec<PathEl>, Ast)],
         keys: &[V],
-    ) -> Vec<IntDomain> {
+    ) -> Vec<ExceptDom<'a>> {
         let mut out = Vec::with_capacity(keys.len());
         let mut cur: Option<(&'a Ast, Env<'a>)> = Some((f, env.clone()));
         let mut first_ups = if prev_ups.is_empty() {
@@ -13588,7 +14698,7 @@ impl<'a> Gen<'a> {
         };
         for key in keys {
             let Some((mut node, mut nenv)) = cur.take() else {
-                out.push(IntDomain::Unknown);
+                out.push(ExceptDom::Dom(IntDomain::Unknown));
                 continue;
             };
             // first apply any prior updates of the current Ast::Except at this outer level
@@ -13667,17 +14777,26 @@ impl<'a> Gen<'a> {
         }
     }
 
-    /// One level's `IntDomain` for resolved AST node `f`, and the nested expression reached
+    /// One level's `ExceptDom` for resolved AST node `f`, and the nested expression reached
     /// at `key` when known
     fn expr_dom_step(
         &self,
         env: &Env<'a>,
         f: &'a Ast,
         key: &V,
-    ) -> (IntDomain, Option<(&'a Ast, Env<'a>)>) {
+    ) -> (ExceptDom<'a>, Option<(&'a Ast, Env<'a>)>) {
         match f {
             Ast::FuncCons(bounds, body) => {
-                let dom = self.cons_dom(env, bounds);
+                // an unmaterialized constructor over a lazy set stays a FcnLambdaValue during
+                // EXCEPT, checking update keys against its lazy domain before conversion
+                let dom = if bounds
+                    .iter()
+                    .any(|b| self.set_rep(env, &b.set) == Some(SetRep::Lazy))
+                {
+                    ExceptDom::Lazy(env.clone(), bounds)
+                } else {
+                    ExceptDom::Dom(self.cons_dom(env, bounds))
+                };
                 // shadow the bound names so `nullary_body` does not resolve them as globals
                 let mut inner = env.clone();
                 for b in bounds {
@@ -13694,7 +14813,7 @@ impl<'a> Gen<'a> {
                     }
                     _ => None,
                 };
-                (IntDomain::Interval, next)
+                (ExceptDom::Dom(IntDomain::Interval), next)
             }
             Ast::Record(fs) => {
                 let next = match key {
@@ -13704,29 +14823,32 @@ impl<'a> Gen<'a> {
                         .map(|(_, rhs)| (rhs, env.clone())),
                     _ => None,
                 };
-                (IntDomain::Record, next)
+                (ExceptDom::Dom(IntDomain::Record), next)
             }
-            Ast::Bin(":>", _, rhs) => (IntDomain::Listed, Some((&**rhs, env.clone()))),
-            Ast::Bin("@@", ..) => (IntDomain::Listed, None),
+            Ast::Bin(":>", _, rhs) => (
+                ExceptDom::Dom(IntDomain::Listed),
+                Some((&**rhs, env.clone())),
+            ),
+            Ast::Bin("@@", ..) => (ExceptDom::Dom(IntDomain::Listed), None),
             // TLC evaluates the arm taken, so arms built alike give that function
             Ast::If(_, a, b) => match (
                 self.expr_dom_step(env, a, key).0,
                 self.expr_dom_step(env, b, key).0,
             ) {
-                (x, y) if x == y => (x, None),
-                _ => (IntDomain::Unknown, None),
+                (ExceptDom::Dom(x), ExceptDom::Dom(y)) if x == y => (ExceptDom::Dom(x), None),
+                _ => (ExceptDom::Dom(IntDomain::Unknown), None),
             },
-            Ast::Ident(n) if self.vars.contains(n) => (self.var_dom(n), None),
-            Ast::Bin("\\o", ..) => (IntDomain::Interval, None),
+            Ast::Ident(n) if self.vars.contains(n) => (ExceptDom::Dom(self.var_dom(n)), None),
+            Ast::Bin("\\o", ..) => (ExceptDom::Dom(IntDomain::Interval), None),
             Ast::Apply(n, _)
                 if matches!(
                     n.strip_prefix(STANDARD).unwrap_or(n),
                     "Tail" | "Append" | "SubSeq"
                 ) =>
             {
-                (IntDomain::Interval, None)
+                (ExceptDom::Dom(IntDomain::Interval), None)
             }
-            _ => (IntDomain::Unknown, None),
+            _ => (ExceptDom::Dom(IntDomain::Unknown), None),
         }
     }
 
@@ -13836,7 +14958,10 @@ impl<'a> Gen<'a> {
                 (None, None) => return None,
                 _ => IntDomain::Unknown,
             },
-            _ => self.expr_dom_step(&env, e, &V::C(CV::Bool(false))).0,
+            _ => self
+                .expr_dom_step(&env, e, &V::C(CV::Bool(false)))
+                .0
+                .as_int(),
         })
     }
 
@@ -13927,8 +15052,485 @@ impl<'a> Gen<'a> {
         })
     }
 
-    /// How TLC holds the set a cfg's `C = {...}` gives constant `C`, reached from `s` through
-    /// definitions without parameters: as a `SetEnumValue`. None for any other name
+    /// How TLC holds the set a state variable `x` holds, from every expression the spec sets
+    /// it to (`x = e`, `x' = e`, `x \in S`, `x' \in S`): `Enum` where every source is a listed
+    /// set (including elements drawn from `SUBSET _`), `Interval` / `Subset` / `EmptyOrSubset`
+    /// / `ConstLazy` where known, and `Unknown` where mixed or mutated through a parameter
+    /// How TLC holds the set a state variable `x` holds, solved as a monotone fixed point over
+    /// all state variables from every expression the spec equates or assigns them to: `Enum`
+    /// where every source is a listed set (including elements drawn from `SUBSET _`), `Interval`
+    /// / `Subset` / `EmptyOrSubset` / `ConstLazy` where known, and `Unknown` where mixed or
+    /// mutated through a parameter
+    pub(crate) fn var_set_rep(&self, x: &str) -> VarSetRep {
+        if let Some(r) = self.var_set_reps.borrow().get(x) {
+            return r.clone();
+        }
+        enum SetSource<'a> {
+            Expr(&'a Ast),
+            ElemOf(&'a Ast),
+            Unknown,
+        }
+        #[derive(Clone)]
+        enum Origin<'a> {
+            Empty,
+            Enum,
+            KeepOrEnum,
+            Interval,
+            Subset,
+            EmptyOrSubset,
+            ConstLazy(&'a Ast),
+            Unknown,
+        }
+        fn origin_eq(a: &Option<Origin>, b: &Option<Origin>) -> bool {
+            use Origin::*;
+            match (a, b) {
+                (None, None) => true,
+                (Some(Empty), Some(Empty))
+                | (Some(Enum), Some(Enum))
+                | (Some(KeepOrEnum), Some(KeepOrEnum))
+                | (Some(Interval), Some(Interval))
+                | (Some(Subset), Some(Subset))
+                | (Some(EmptyOrSubset), Some(EmptyOrSubset))
+                | (Some(Unknown), Some(Unknown)) => true,
+                (Some(ConstLazy(p)), Some(ConstLazy(q))) => std::ptr::eq(*p, *q),
+                _ => false,
+            }
+        }
+        fn join_origin<'a>(a: Origin<'a>, b: Origin<'a>) -> Origin<'a> {
+            use Origin::*;
+            match (a, b) {
+                (Unknown, _) | (_, Unknown) => Unknown,
+                (Empty, Empty) => Empty,
+                (Empty, Enum) | (Enum, Empty) | (Enum, Enum) => Enum,
+                (KeepOrEnum, Empty)
+                | (Empty, KeepOrEnum)
+                | (KeepOrEnum, Enum)
+                | (Enum, KeepOrEnum)
+                | (KeepOrEnum, KeepOrEnum) => Enum,
+                (Empty, Subset)
+                | (Subset, Empty)
+                | (EmptyOrSubset, Empty)
+                | (Empty, EmptyOrSubset)
+                | (EmptyOrSubset, Subset)
+                | (Subset, EmptyOrSubset)
+                | (EmptyOrSubset, EmptyOrSubset) => EmptyOrSubset,
+                (Subset, Subset) => Subset,
+                (Interval, Interval) => Interval,
+                (ConstLazy(p), ConstLazy(q)) if std::ptr::eq(p, q) => ConstLazy(p),
+                _ => Unknown,
+            }
+        }
+        fn ast_has_var(g: &Gen, e: &Ast) -> bool {
+            match e {
+                Ast::Ident(n) => g.vars.iter().any(|v| v == n),
+                Ast::Prime(_) => true,
+                _ => warpspec_syntax::lower::children(e)
+                    .into_iter()
+                    .any(|c| ast_has_var(g, c)),
+            }
+        }
+        fn param_mutated(g: &Gen, body: &Ast, param: &str, depth: u32) -> bool {
+            let Some(depth) = depth.checked_sub(1) else {
+                return true;
+            };
+            let is_p = |a: &Ast| match a {
+                Ast::Prime(p) => matches!(&**p, Ast::Ident(n) if n == param),
+                Ast::Ident(n) => n == param,
+                _ => false,
+            };
+            let is_empty_lit = |a: &Ast| matches!(a, Ast::SetEnum(xs) if xs.is_empty());
+            match body {
+                Ast::If(_, t, e) => {
+                    return param_mutated(g, t, param, depth) || param_mutated(g, e, param, depth);
+                }
+                Ast::Case(arms, other) => {
+                    return arms.iter().any(|(_, e)| param_mutated(g, e, param, depth))
+                        || other
+                            .as_ref()
+                            .is_some_and(|o| param_mutated(g, o, param, depth));
+                }
+                Ast::Bin("=", l, r)
+                    if (is_p(l) && !is_empty_lit(r)) || (is_p(r) && !is_empty_lit(l)) =>
+                {
+                    return true;
+                }
+                Ast::Bin("\\in", l, _) if is_p(l) => return true,
+                Ast::Apply(op, args) if args.iter().any(is_p) => {
+                    if let Some(d) = g.defs.get(op.as_str()) {
+                        for (arg, p) in args.iter().zip(&d.params) {
+                            if is_p(arg) && param_mutated(g, &d.body, p, depth) {
+                                return true;
+                            }
+                        }
+                    }
+                    return false;
+                }
+                _ => {}
+            }
+            warpspec_syntax::lower::children(body)
+                .into_iter()
+                .any(|c| param_mutated(g, c, param, depth))
+        }
+        fn collect<'a>(g: &Gen<'a>, e: &'a Ast, x: &str, out: &mut Vec<SetSource<'a>>) {
+            let is_x = |a: &Ast| match a {
+                Ast::Prime(p) => g.names_var(p, x),
+                a => g.names_var(a, x),
+            };
+            match e {
+                Ast::If(_, t, e) => {
+                    collect(g, t, x, out);
+                    collect(g, e, x, out);
+                    return;
+                }
+                Ast::Case(arms, other) => {
+                    for (_, body) in arms {
+                        collect(g, body, x, out);
+                    }
+                    if let Some(o) = other {
+                        collect(g, o, x, out);
+                    }
+                    return;
+                }
+                Ast::Quant(_, bs, body) | Ast::FuncCons(bs, body) | Ast::SetMap(body, bs) => {
+                    for b in bs {
+                        collect(g, &b.set, x, out);
+                    }
+                    if !bs.iter().any(|b| b.names.iter().any(|n| n == x)) {
+                        collect(g, body, x, out);
+                    }
+                    return;
+                }
+                Ast::SetFilter(b, body) | Ast::Choose(b, body) => {
+                    collect(g, &b.set, x, out);
+                    if !b.names.iter().any(|n| n == x) {
+                        collect(g, body, x, out);
+                    }
+                    return;
+                }
+                Ast::Let(defs, body) => {
+                    let mut shadowed = false;
+                    for d in defs {
+                        if d.name == x {
+                            shadowed = true;
+                        }
+                        if !d.params.iter().any(|p| p == x) {
+                            collect(g, &d.body, x, out);
+                        }
+                    }
+                    if !shadowed {
+                        collect(g, body, x, out);
+                    }
+                    return;
+                }
+                Ast::Bin("=", l, r) if is_x(l) => out.push(SetSource::Expr(r)),
+                Ast::Bin("=", l, r) if is_x(r) => out.push(SetSource::Expr(l)),
+                Ast::Bin("\\in", l, r) if is_x(l) => out.push(SetSource::ElemOf(r)),
+                Ast::Apply(op, args) => {
+                    if let Some(d) = g.defs.get(op.as_str()) {
+                        for (arg, param) in args.iter().zip(&d.params) {
+                            if is_x(arg) && param_mutated(g, &d.body, param, 16) {
+                                out.push(SetSource::Unknown);
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+            for c in warpspec_syntax::lower::children(e) {
+                collect(g, c, x, out);
+            }
+        }
+        fn classify_elem_of<'a>(
+            g: &Gen<'a>,
+            s: &'a Ast,
+            x: &str,
+            cur: &HashMap<String, Option<Origin<'a>>>,
+            params: &[String],
+            depth: u32,
+        ) -> Origin<'a> {
+            let env: Env<'a> = None;
+            match g.set_form(&env, s) {
+                // elements drawn from `SUBSET _` are always `SetEnumValue`s in TLC
+                Some(Ast::Prefix("SUBSET", _)) => Origin::Enum,
+                Some(Ast::SetEnum(xs)) => {
+                    let mut out: Option<Origin<'a>> = None;
+                    for elem in xs {
+                        if let Some(o) = classify(g, elem, x, cur, params, depth) {
+                            out = Some(match out.take() {
+                                None => o,
+                                Some(prev) => join_origin(prev, o),
+                            });
+                        }
+                    }
+                    out.unwrap_or(Origin::Empty)
+                }
+                _ if matches!(
+                    s,
+                    Ast::Ident(n)
+                        if !params.contains(n)
+                            && matches!(g.consts.get(n.as_str()), Some(CV::Set(_)))
+                ) =>
+                {
+                    Origin::Enum
+                }
+                _ => Origin::Unknown,
+            }
+        }
+        fn classify<'a>(
+            g: &Gen<'a>,
+            e: &'a Ast,
+            x: &str,
+            cur: &HashMap<String, Option<Origin<'a>>>,
+            params: &[String],
+            depth: u32,
+        ) -> Option<Origin<'a>> {
+            let depth = depth.checked_sub(1)?;
+            if !params.iter().any(|p| p == x) && g.names_var(e, x) {
+                return None;
+            }
+            let env: Env<'a> = None;
+            let lazy_or = |node: &'a Ast| {
+                if params.is_empty() && !ast_has_var(g, node) {
+                    Origin::ConstLazy(node)
+                } else {
+                    Origin::Unknown
+                }
+            };
+            Some(match e {
+                Ast::SetEnum(xs) => {
+                    if xs.is_empty() {
+                        Origin::Empty
+                    } else {
+                        Origin::Enum
+                    }
+                }
+                Ast::SetMap(..) => Origin::Enum,
+                Ast::Bin("..", ..) => Origin::Interval,
+                Ast::Prefix("SUBSET", _) => Origin::Subset,
+                Ast::Product(_) | Ast::RecordSet(_) | Ast::FuncSet(..) => lazy_or(e),
+                Ast::Choose(b, _) => classify_elem_of(g, &b.set, x, cur, params, depth),
+                Ast::Bin("\\cup", l, r) => {
+                    let cl = classify(g, l, x, cur, params, depth);
+                    let cr = classify(g, r, x, cur, params, depth);
+                    let is_enum_like = |o: &Option<Origin<'a>>| {
+                        matches!(
+                            o,
+                            None | Some(Origin::Empty | Origin::Enum | Origin::KeepOrEnum)
+                        )
+                    };
+                    if is_enum_like(&cl) && is_enum_like(&cr) {
+                        if cl.is_none()
+                            || cr.is_none()
+                            || matches!(cl, Some(Origin::KeepOrEnum))
+                            || matches!(cr, Some(Origin::KeepOrEnum))
+                        {
+                            Origin::KeepOrEnum
+                        } else {
+                            Origin::Enum
+                        }
+                    } else if matches!(cl, Some(Origin::Empty)) {
+                        return cr;
+                    } else if matches!(cr, Some(Origin::Empty)) {
+                        return cl;
+                    } else if matches!(
+                        cl,
+                        Some(Origin::Subset | Origin::EmptyOrSubset | Origin::ConstLazy(_))
+                    ) || matches!(
+                        cr,
+                        Some(Origin::Subset | Origin::EmptyOrSubset | Origin::ConstLazy(_))
+                    ) {
+                        lazy_or(e)
+                    } else {
+                        Origin::Unknown
+                    }
+                }
+                Ast::Bin("\\", l, _) => match classify(g, l, x, cur, params, depth) {
+                    None | Some(Origin::KeepOrEnum) => Origin::KeepOrEnum,
+                    Some(Origin::Empty | Origin::Enum | Origin::Interval) => Origin::Enum,
+                    Some(Origin::Subset | Origin::EmptyOrSubset | Origin::ConstLazy(_)) => {
+                        lazy_or(e)
+                    }
+                    Some(Origin::Unknown) => Origin::Unknown,
+                },
+                Ast::Bin("\\cap", l, r) => {
+                    let cl = classify(g, l, x, cur, params, depth);
+                    let cr = classify(g, r, x, cur, params, depth);
+                    let is_red = |o: &Option<Origin<'a>>| {
+                        matches!(o, Some(Origin::Empty | Origin::Enum | Origin::Interval))
+                    };
+                    if is_red(&cl) || is_red(&cr) {
+                        Origin::Enum
+                    } else if matches!(cl, None | Some(Origin::KeepOrEnum))
+                        && matches!(cr, None | Some(Origin::KeepOrEnum))
+                    {
+                        Origin::KeepOrEnum
+                    } else if matches!(
+                        cl,
+                        Some(Origin::Subset | Origin::EmptyOrSubset | Origin::ConstLazy(_))
+                    ) && matches!(
+                        cr,
+                        Some(Origin::Subset | Origin::EmptyOrSubset | Origin::ConstLazy(_))
+                    ) {
+                        lazy_or(e)
+                    } else {
+                        Origin::Unknown
+                    }
+                }
+                Ast::SetFilter(b, _) => match classify(g, &b.set, x, cur, params, depth) {
+                    None | Some(Origin::KeepOrEnum) => Origin::KeepOrEnum,
+                    Some(Origin::Empty | Origin::Enum | Origin::Interval) => Origin::Enum,
+                    Some(Origin::Subset | Origin::EmptyOrSubset | Origin::ConstLazy(_)) => {
+                        lazy_or(e)
+                    }
+                    Some(Origin::Unknown) => Origin::Unknown,
+                },
+                Ast::Let(_, body) => return classify(g, body, x, cur, params, depth),
+                Ast::If(_, a, b) => {
+                    match (
+                        classify(g, a, x, cur, params, depth),
+                        classify(g, b, x, cur, params, depth),
+                    ) {
+                        (Some(p), Some(q)) => join_origin(p, q),
+                        (Some(p), None) | (None, Some(p)) => p,
+                        (None, None) => return None,
+                    }
+                }
+                Ast::Case(arms, other) => {
+                    let mut acc: Option<Origin<'a>> = None;
+                    for (_, body) in arms {
+                        if let Some(o) = classify(g, body, x, cur, params, depth) {
+                            acc = Some(match acc.take() {
+                                None => o,
+                                Some(prev) => join_origin(prev, o),
+                            });
+                        }
+                    }
+                    if let Some(o) = other
+                        && let Some(c) = classify(g, o, x, cur, params, depth)
+                    {
+                        acc = Some(match acc.take() {
+                            None => c,
+                            Some(prev) => join_origin(prev, c),
+                        });
+                    }
+                    return acc;
+                }
+                Ast::Apply(op, _) => {
+                    let base = op.strip_prefix(STANDARD).unwrap_or(op);
+                    if base == "Range" {
+                        Origin::Enum
+                    } else if let Some(d) = g.defs.get(op.as_str()) {
+                        return classify(g, &d.body, x, cur, &d.params, depth);
+                    } else {
+                        Origin::Unknown
+                    }
+                }
+                Ast::Ident(n) => {
+                    if params.contains(n) {
+                        return Some(Origin::Unknown);
+                    }
+                    if let Some((body, _)) = g.nullary_body(&env, n) {
+                        return classify(g, body, x, cur, &[], depth);
+                    }
+                    if matches!(g.consts.get(n.as_str()), Some(CV::Set(_))) {
+                        Origin::Enum
+                    } else if let Some(val) = cur.get(n) {
+                        return val.clone();
+                    } else {
+                        Origin::Unknown
+                    }
+                }
+                _ => Origin::Unknown,
+            })
+        }
+        let mut defs: Vec<&'a Def> = self.defs.values().copied().collect();
+        defs.sort_by(|a, b| a.name.cmp(&b.name));
+        let mut all_sources: HashMap<String, Vec<SetSource<'a>>> = HashMap::new();
+        for v in &self.vars {
+            let mut sources = Vec::new();
+            for d in &defs {
+                if !d.params.iter().any(|p| p == v) {
+                    collect(self, &d.body, v, &mut sources);
+                }
+            }
+            all_sources.insert(v.clone(), sources);
+        }
+        let mut cur: HashMap<String, Option<Origin<'a>>> =
+            self.vars.iter().map(|v| (v.clone(), None)).collect();
+        let max_iters = self.vars.len() + 2;
+        for _ in 0..max_iters {
+            let mut changed = false;
+            for v in &self.vars {
+                let mut out: Option<Origin<'a>> = None;
+                for src in &all_sources[v] {
+                    let mut push = |o: Option<Origin<'a>>| {
+                        if let Some(o) = o {
+                            out = Some(match out.take() {
+                                None => o,
+                                Some(prev) => join_origin(prev, o),
+                            });
+                        }
+                    };
+                    match src {
+                        SetSource::Expr(e) => push(classify(self, e, v, &cur, &[], 32)),
+                        SetSource::ElemOf(s) => {
+                            push(Some(classify_elem_of(self, s, v, &cur, &[], 32)))
+                        }
+                        SetSource::Unknown => push(Some(Origin::Unknown)),
+                    }
+                }
+                if !origin_eq(&cur[v], &out) {
+                    cur.insert(v.clone(), out);
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+        // insert non-ConstLazy results first so evaluating ConstLazy ASTs below cannot recurse
+        let mut lazy_asts: Vec<(String, &'a Ast)> = Vec::new();
+        {
+            let mut map = self.var_set_reps.borrow_mut();
+            for v in &self.vars {
+                let rep = match cur.get(v).and_then(|o| o.as_ref()) {
+                    None | Some(Origin::Empty | Origin::Enum | Origin::KeepOrEnum) => {
+                        VarSetRep::Enum
+                    }
+                    Some(Origin::Interval) => VarSetRep::Interval,
+                    Some(Origin::Subset) => VarSetRep::Subset,
+                    Some(Origin::EmptyOrSubset) => VarSetRep::EmptyOrSubset,
+                    Some(Origin::ConstLazy(ast)) => {
+                        lazy_asts.push((v.clone(), *ast));
+                        VarSetRep::Unknown
+                    }
+                    Some(Origin::Unknown) => VarSetRep::Unknown,
+                };
+                map.insert(v.clone(), rep);
+            }
+        }
+        for (v, ast) in lazy_asts {
+            let mut probe = Cx::default();
+            let (res, effects) = self.rt.probe(|| self.ev(&mut probe, &None, ast));
+            if let Ok(val) = res
+                && !effects
+                && probe.checks.is_empty()
+                && surely_set(&val)
+            {
+                self.var_set_reps
+                    .borrow_mut()
+                    .insert(v, VarSetRep::ConstLazy(Box::new(val)));
+            }
+        }
+        self.var_set_reps
+            .borrow()
+            .get(x)
+            .cloned()
+            .unwrap_or(VarSetRep::Unknown)
+    }
+
+    /// How TLC holds the set a cfg's `C = {...}` gives constant `C`, or a state variable's
+    /// known set representation, reached from `s` through definitions without parameters
     fn cfg_set_rep(&self, env: &Env<'a>, s: &'a Ast) -> Option<SetRep> {
         /// The most names followed
         const MAX_NAMES: usize = 32;
@@ -13937,11 +15539,18 @@ impl<'a> Gen<'a> {
             let Ast::Ident(n) = s else {
                 return None;
             };
-            if lookup_frame(&env, n).is_none()
-                && !self.vars.iter().any(|v| v == n)
-                && matches!(self.consts.get(n.as_str()), Some(CV::Set(_)))
-            {
-                return Some(SetRep::Enum);
+            if lookup_frame(&env, n).is_none() {
+                if self.vars.iter().any(|v| v == n) {
+                    return match self.var_set_rep(n) {
+                        VarSetRep::Enum => Some(SetRep::Enum),
+                        VarSetRep::Interval => Some(SetRep::Interval),
+                        VarSetRep::Subset | VarSetRep::ConstLazy(_) => Some(SetRep::Lazy),
+                        VarSetRep::EmptyOrSubset | VarSetRep::Unknown => None,
+                    };
+                }
+                if matches!(self.consts.get(n.as_str()), Some(CV::Set(_))) {
+                    return Some(SetRep::Enum);
+                }
             }
             (s, env) = self.nullary_body(&env, n)?;
         }
@@ -14738,13 +16347,6 @@ impl<'a> Gen<'a> {
             "+" | "-" | "*" | "\\div" | "%" | "^" | "<" | "<=" | "=<" | ">" | ">=" | "\\leq"
             | "\\geq" => self.arith(cx, op, x, y),
             ".." => self.range(cx, &x, &y),
-            "\\cup" if let (C(p), C(q)) = (&x, &y) => {
-                // TLC's OPCODE_cup turns on how each operand is held, which the expressions
-                // building them show where the values do not
-                let rp = self.set_rep(env, a).unwrap_or(SetRep::of(p));
-                let rq = self.set_rep(env, b).unwrap_or(SetRep::of(q));
-                Ok(C(self.cup_cv(cx, p.clone(), rp, q.clone(), rq)?))
-            }
             "\\cup" | "\\cap" | "\\" => self.set_op(cx, op, x, y),
             "\\subseteq" => self.subseteq(cx, &x, &y),
             "\\supseteq" => self.subseteq(cx, &y, &x),

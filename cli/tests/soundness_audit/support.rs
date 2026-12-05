@@ -80,10 +80,11 @@ pub enum Tlc {
     StopsUnsure,
 }
 
-/// A spec whose `VARIABLE v` steps from 0 to 1, with `CONSTANTS m, n` model values, whose
-/// invariant is TRUE at `v = 0` and `inv` at `v = 1`
+/// A spec whose `VARIABLE v` steps from 0 to 1, with `CONSTANTS m, n, t` (`m = m`, `n = n`,
+/// `t = A_t`), whose invariant is TRUE at `v = 0` and `inv` at `v = 1`
 pub struct Step<'a> {
     pub name: &'a str,
+    pub defs: &'a str,
     pub inv: &'a str,
     /// A second variable `f`: its initial value and its value after the step
     pub f: Option<(&'a str, &'a str)>,
@@ -95,6 +96,7 @@ impl<'a> Step<'a> {
     pub fn new(name: &'a str, inv: &'a str, want: Tlc) -> Self {
         Self {
             name,
+            defs: "",
             inv,
             f: None,
             want,
@@ -112,11 +114,12 @@ impl<'a> Step<'a> {
             ),
         };
         let name = self.name;
+        let defs = self.defs;
         let inv = self.inv;
         let tla = format!(
-            "---- MODULE {name} ----\nEXTENDS Integers, Sequences, TLC\nCONSTANTS m, n\nVARIABLES {vars}\nInit == {init}\nNext == {next}\nInv == IF v = 0 THEN TRUE ELSE {inv}\n====\n"
+            "---- MODULE {name} ----\nEXTENDS Integers, Sequences, TLC\nCONSTANTS m, n, t\nVARIABLES {vars}\n{defs}\nInit == {init}\nNext == {next}\nInv == IF v = 0 THEN TRUE ELSE {inv}\n====\n"
         );
-        let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\nCONSTANTS\n m = m\n n = n\n";
+        let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\nCONSTANTS\n m = m\n n = n\n t = A_t\n";
         (tla, cfg.to_string())
     }
 }

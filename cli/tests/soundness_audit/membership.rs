@@ -250,28 +250,32 @@ fn membership_tlc_can_compare_raises_nothing() {
     }
 }
 
-/// Whether TLC stops here depends on what the generator cannot see: the order TLC searches a
-/// set of mixed kinds in (TLC passes `1 \in {1, "a"}`, a literal it searches in the order
-/// written, and stops on `"a" \notin {1, M}`), or whether a variable's function was built on
-/// an interval (TLC stops). The run stops rather than answer either way (exit 76)
+/// Listed literals preserve TLC's written order (`1 \in {1, "a"}` matches first and passes;
+/// `"a" \notin {1, M}` compares `"a"` with `1` and stops with TLC's evaluation error); a
+/// variable whose function origin is unknown stops conservatively (exit 76)
 #[test]
 fn membership_tlc_decides_by_its_order_stops_the_run() {
     let dir = tempfile::tempdir().expect("temp dir");
-    let cases = [
-        ("Mixed", "v = 0", r#"1 \in {1, "a"}"#),
-        ("MixedModel", "v = 0", r#""a" \notin {1, M}"#),
-        (
+    for b in BACKENDS {
+        let (code, v) = check(dir.path(), "Mixed", "v = 0", r#"1 \in {1, "a"}"#, b);
+        assert_eq!(code, Some(0), "Mixed {b}: {v}");
+        assert_eq!(v["result"], "ok", "Mixed {b}: {v}");
+        assert_eq!(counts(&v), (1, 2, 1), "Mixed {b}: {v}");
+
+        let (code, v) = check(dir.path(), "MixedModel", "v = 0", r#""a" \notin {1, M}"#, b);
+        assert_eq!(code, Some(75), "MixedModel {b}: {v}");
+        assert_eq!(v["result"], "error", "MixedModel {b}: {v}");
+        assert_eq!(v["error"]["kind"], "init_evaluation", "MixedModel {b}: {v}");
+
+        let (code, v) = check(
+            dir.path(),
             "ExcVariable",
             r"v \in {[k \in 0..1 |-> 1], [k \in 0..1 |-> 2]}",
             r"[v EXCEPT ![M] = 2] = v",
-        ),
-    ];
-    for b in BACKENDS {
-        for (name, init, inv) in cases {
-            let (code, v) = check(dir.path(), name, init, inv, b);
-            assert_eq!(code, Some(76), "{name} {b}: {v}");
-            assert_eq!(v["result"], "error", "{name} {b}: {v}");
-        }
+            b,
+        );
+        assert_eq!(code, Some(76), "ExcVariable {b}: {v}");
+        assert_eq!(v["result"], "error", "ExcVariable {b}: {v}");
     }
 }
 
@@ -1053,6 +1057,159 @@ fn except_follows_tlc_domain_kind() {
                 r"DOMAIN [(IF v = 1 THEN <<>> ELSE [i \in {} |-> i]) EXCEPT ![m] = 3] = {}",
                 Tlc::StopsUnsure,
             ),
+        ],
+    );
+}
+
+/// Finite lazy unions, stored powersets, intersection/difference checks, lazy EXCEPT domains,
+/// and written-order listed membership follow TLC's set/function representations without
+/// content-based powerset guesses
+#[test]
+fn set_and_function_representations_follow_tlc() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    steps_follow_tlc(
+        dir.path(),
+        &[
+            // finite lazy unions preserve reducible-first SetCupValue order
+            Step::new(
+                "LazyFiniteUnion",
+                r"n \notin ({m} \cup SUBSET {1})",
+                Tlc::Errs,
+            ),
+            Step::new(
+                "LazyFiniteUnionSwap",
+                r"n \notin ((SUBSET {1}) \cup {m})",
+                Tlc::Errs,
+            ),
+            Step::new(
+                "LazyFiniteUnionMatched",
+                r"v \in ((SUBSET {1}) \cup {1})",
+                STEP,
+            ),
+            Step::new("LazyFiniteUnionSame", r"m \in ({m} \cup SUBSET {1})", STEP),
+            Step {
+                defs: "Id(s) == s",
+                ..Step::new(
+                    "LazyFiniteUnionNested",
+                    r"n \notin Id({m} \cup SUBSET {1})",
+                    Tlc::Errs,
+                )
+            },
+            Step {
+                defs: "Id(x) == x",
+                ..Step::new(
+                    "StaleSetRep",
+                    r"n \notin (Id(SUBSET {1}) \cup {m})",
+                    Tlc::Errs,
+                )
+            },
+            // state variables preserve SubsetValue / lazy / interval representations
+            Step {
+                f: Some(("SUBSET {1}", "f")),
+                ..Step::new("PackedPower", r"n \notin f", Tlc::Errs)
+            },
+            Step {
+                f: Some(("{}", "SUBSET {1}")),
+                ..Step::new("SavedPower", r"n \notin f", Tlc::Errs)
+            },
+            Step {
+                f: Some(("{{}, {1}}", "f")),
+                ..Step::new("ListedPower", r"n \notin f", STEP)
+            },
+            Step {
+                f: Some(("{{}, {1}}", "SUBSET {1}")),
+                ..Step::new("MixedPowerState", r"n \notin f", Tlc::StopsUnsure)
+            },
+            Step {
+                f: Some(("({m} \\cup SUBSET {1})", "f")),
+                ..Step::new("StoredCup", r"n \notin f", Tlc::Errs)
+            },
+            Step {
+                f: Some(("((SUBSET {1}) \\ {{}, {1}})", "f")),
+                ..Step::new("StoredDiff", r"m \notin f", Tlc::Errs)
+            },
+            Step {
+                f: Some(("1..2", "f")),
+                ..Step::new(
+                    "StoredInterval",
+                    r"[[i \in f |-> 0] EXCEPT ![m] = 1] = [i \in f |-> 0]",
+                    Tlc::Errs,
+                )
+            },
+            // intersection and difference enforce TLC membership checks and lazy forms
+            Step::new(
+                "MixedIntervalCap",
+                r#"v \notin ((1..2) \cap {"a"})"#,
+                Tlc::Errs,
+            ),
+            Step::new(
+                "SetDiffIncomparable",
+                r#"n \notin ({1, "s"} \ {"s"})"#,
+                Tlc::Errs,
+            ),
+            Step::new(
+                "IntersectBoolError",
+                r"n \notin ({TRUE} \cap {v})",
+                Tlc::Errs,
+            ),
+            Step::new("SubsetSetDiff", r#"({v} \ {"a"}) = {v}"#, Tlc::Errs),
+            Step::new(
+                "LazyDiffEmpty",
+                r"m \notin ((SUBSET {1}) \ {{}, {1}})",
+                Tlc::Errs,
+            ),
+            Step::new(
+                "LazyCapEmpty",
+                r"m \notin ((SUBSET {1}) \cap (SUBSET {2}))",
+                Tlc::Errs,
+            ),
+            Step::new("CapOrder1", r#"1 \in ({1, "a"} \cap {1})"#, Tlc::Errs),
+            Step::new("CapOrder2", r#"1 \in ({1} \cap {1, "a"})"#, STEP),
+            Step::new(
+                "FilterLazyPower",
+                r"m \notin {q \in (SUBSET {1}) : TRUE}",
+                Tlc::Errs,
+            ),
+            // EXCEPT distinguishes lazy FcnLambdaValue from stored FcnRcdValue
+            Step {
+                defs: r"F == [i \in SUBSET {1} |-> v]",
+                ..Step::new("LazyExceptPower", r"[F EXCEPT ![m] = 2] = F", Tlc::Errs)
+            },
+            Step {
+                defs: r"F == [i \in SUBSET {1} |-> v]",
+                ..Step::new(
+                    "LazyExceptPowerApplied",
+                    r"[F EXCEPT ![m] = 2][{}] = v",
+                    Tlc::Errs,
+                )
+            },
+            Step {
+                defs: r"F == [i \in SUBSET {1} |-> 0]",
+                f: Some(("F", "f")),
+                ..Step::new("LazyExceptPowerStored", r"[f EXCEPT ![m] = 2] = f", STEP)
+            },
+            Step {
+                defs: r"F == [i \in SUBSET {1}, j \in {1} |-> v]",
+                ..Step::new("LazyExceptMulti", r"[F EXCEPT ![m] = 2] = F", Tlc::Errs)
+            },
+            Step {
+                defs: r"F == [i \in {1}, j \in {1} |-> v]",
+                ..Step::new(
+                    "ExceptMultiApp",
+                    r"[F EXCEPT ![m] = 2][<<1, 1>>] = v",
+                    Tlc::Errs,
+                )
+            },
+            // listed membership follows written order and does not guess powersets from contents
+            Step::new("MixedListedOrder", r#"v \in {v, "a"}"#, STEP),
+            Step::new("TypedConstMembership", r#"t \in {t, "a"}"#, STEP),
+            Step::new(
+                "RuntimeSetBeforeOrder",
+                r#"1 \in {1, IF v = 1 THEN "a" ELSE "b"}"#,
+                STEP,
+            ),
+            Step::new("MixedTypedUnion", r#"t \in ({t, "a"} \cup {t})"#, STEP),
+            Step::new("InitSubsetOrder", r"m \notin {{1}, {}}", STEP),
         ],
     );
 }

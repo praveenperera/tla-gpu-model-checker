@@ -1588,7 +1588,7 @@ impl<'a> Gen<'a> {
         rest: &[V],
         e: &'a Ast,
         how: super::IntDomain,
-        rest_doms: &[super::IntDomain],
+        rest_doms: &[super::ExceptDom<'a>],
     ) -> R<V> {
         use super::IntDomain;
         // TLC looks a key up in a function built on an interval as an integer and in a
@@ -2178,6 +2178,29 @@ impl<'a> Gen<'a> {
             SetX::RecSet(fs) => self.map_in_rec(cx, keys, dom, vals, fs)?,
             SetX::Subset(_) => self.non_set(cx),
             SetX::Guarded(_) => return self.mem_guarded(cx, x, sx),
+            SetX::Cup(first, second) => {
+                let in_first = self.mem(cx, x, first)?;
+                let not_first = self.not(cx, in_first.clone())?;
+                let in_second = self.test_reached(cx, &not_first, |cx| self.mem(cx, x, second))?;
+                self.or(cx, in_first, in_second)?
+            }
+            SetX::Cap(a, b) => {
+                let in_a = self.mem(cx, x, a)?;
+                let in_b = self.test_reached(cx, &in_a, |cx| self.mem(cx, x, b))?;
+                self.and(cx, in_a, in_b)?
+            }
+            SetX::Diff(a, b) => {
+                let in_a = self.mem(cx, x, a)?;
+                let in_b = self.test_reached(cx, &in_a, |cx| self.mem(cx, x, b))?;
+                let not_b = self.not(cx, in_b)?;
+                self.and(cx, in_a, not_b)?
+            }
+            SetX::Filter(base, filtered) => {
+                let in_base = self.mem(cx, x, base)?;
+                let in_filt = self.test_reached(cx, &in_base, |cx| self.holds(cx, x, filtered))?;
+                self.and(cx, in_base, in_filt)?
+            }
+            SetX::Tagged { set, rep } => self.mem_tagged(cx, x, set, *rep)?,
         })
     }
 

@@ -18,8 +18,26 @@ use crate::cv::{CV, EVAL_ERROR, R, Sym, eval_error, model_type};
 
 /// Whether `x` is an untyped model value, which TLC finds outside any set of another kind
 /// rather than stopping
-fn untyped(x: &CV) -> bool {
+pub(crate) fn untyped(x: &CV) -> bool {
     matches!(x, CV::Model(m) if model_type(m).is_none())
+}
+
+/// Whether a listed set of constants `xs` has the same membership result regardless of the
+/// order TLC searches its elements in: 0 or 1 element, all untyped model values, all typed
+/// model values of one type, or all of one comparable scalar/aggregate `Shape`
+pub(crate) fn uniform_set(xs: &[CV]) -> bool {
+    if xs.len() <= 1 || xs.iter().all(untyped) {
+        return true;
+    }
+    if let Some(CV::Model(first)) = xs.first()
+        && let Some(ty) = model_type(first)
+        && xs
+            .iter()
+            .all(|c| matches!(c, CV::Model(m) if model_type(m) == Some(ty)))
+    {
+        return true;
+    }
+    Shape::common(xs).is_some()
 }
 
 /// What TLC tests of a record against a record set: both field lists sorted in its order of
@@ -107,8 +125,8 @@ fn record_fields(x: &CV) -> Option<Vec<(String, CV)>> {
 }
 
 /// The kinds a constant holds all the way down, where TLC compares any two values of one
-/// shape without stopping: scalars, and sets, tuples and records of such shapes. Model
-/// values, functions and described sets have none, as do sets mixing shapes
+/// shape without stopping: scalars, and sets, tuples, records and uniform functions of such
+/// shapes. Model values and described sets have none, as do sets mixing shapes
 #[derive(Clone, PartialEq, Eq)]
 enum Shape {
     Int,
@@ -117,7 +135,11 @@ enum Shape {
     /// a set and the shape its members share, none for the empty set
     Set(Option<Box<Shape>>),
     Tup(Vec<Shape>),
+    /// tuples of varying lengths whose elements all share one shape
+    Seq(Option<Box<Shape>>),
     Rec(Vec<(String, Shape)>),
+    /// a function whose domain keys share one shape and whose values share one shape
+    Fun(Option<Box<Shape>>, Option<Box<Shape>>),
 }
 
 impl Shape {
@@ -133,7 +155,15 @@ impl Shape {
                     .map(|(f, v)| Some((f.clone(), Shape::of(v)?)))
                     .collect::<Option<_>>()?,
             ),
-            CV::Model(_) | CV::Fun(_) | CV::Sym(_) => return None,
+            CV::Fun(kv) => {
+                let ks: Vec<CV> = kv.iter().map(|(k, _)| k.clone()).collect();
+                let vs: Vec<CV> = kv.iter().map(|(_, v)| v.clone()).collect();
+                Shape::Fun(
+                    Shape::common(&ks)?.map(Box::new),
+                    Shape::common(&vs)?.map(Box::new),
+                )
+            }
+            CV::Model(_) | CV::Sym(_) => return None,
         })
     }
 
@@ -150,8 +180,15 @@ impl Shape {
         Some(acc)
     }
 
-    /// The one shape two values have, where an empty set takes any set's member shape
+    /// The one shape two values have, where an empty set or function takes the other's shape
     fn join(self, o: Shape) -> Option<Shape> {
+        let join_opt =
+            |a: Option<Box<Shape>>, b: Option<Box<Shape>>| -> Option<Option<Box<Shape>>> {
+                match (a, b) {
+                    (None, x) | (x, None) => Some(x),
+                    (Some(a), Some(b)) => Some(Some(Box::new(a.join(*b)?))),
+                }
+            };
         match (self, o) {
             (Shape::Set(None), s @ Shape::Set(_)) | (s @ Shape::Set(_), Shape::Set(None)) => {
                 Some(s)
@@ -165,6 +202,27 @@ impl Shape {
                     .map(|(p, q)| p.join(q))
                     .collect::<Option<_>>()?,
             )),
+            (Shape::Tup(a), Shape::Tup(b)) => {
+                let mut acc: Option<Shape> = None;
+                for s in a.into_iter().chain(b) {
+                    acc = Some(match acc {
+                        None => s,
+                        Some(p) => p.join(s)?,
+                    });
+                }
+                Some(Shape::Seq(acc.map(Box::new)))
+            }
+            (Shape::Seq(s), Shape::Tup(xs)) | (Shape::Tup(xs), Shape::Seq(s)) => {
+                let mut acc = s.map(|b| *b);
+                for x in xs {
+                    acc = Some(match acc {
+                        None => x,
+                        Some(p) => p.join(x)?,
+                    });
+                }
+                Some(Shape::Seq(acc.map(Box::new)))
+            }
+            (Shape::Seq(a), Shape::Seq(b)) => Some(Shape::Seq(join_opt(a, b)?)),
             (Shape::Rec(a), Shape::Rec(b))
                 if a.len() == b.len() && a.iter().zip(&b).all(|(p, q)| p.0 == q.0) =>
             {
@@ -174,6 +232,9 @@ impl Shape {
                         .map(|((f, p), (_, q))| Some((f, p.join(q)?)))
                         .collect::<Option<_>>()?,
                 ))
+            }
+            (Shape::Fun(k1, v1), Shape::Fun(k2, v2)) => {
+                Some(Shape::Fun(join_opt(k1, k2)?, join_opt(v1, v2)?))
             }
             (a, b) => (a == b).then_some(a),
         }
@@ -199,7 +260,7 @@ impl<'c> Members<'c> {
     /// TLC's `x \in s`, as `cv_tlc_mem` gives it
     pub(crate) fn test(&self, x: &CV, ord: &TlcOrder) -> R<Option<bool>> {
         match self.s {
-            CV::Set(xs) if !(untyped(x) && self.s.powerset_base().is_some()) => {
+            CV::Set(xs) => {
                 let shape = || {
                     self.shape
                         .get_or_init(|| Shape::common(xs))
@@ -218,9 +279,6 @@ impl<'c> Members<'c> {
 /// stops whatever the order
 pub(crate) fn cv_tlc_mem(x: &CV, s: &CV, ord: &TlcOrder) -> R<Option<bool>> {
     match s {
-        // a small SUBSET is listed, and TLC stops testing a model value against a SUBSET
-        // where it finds it outside a literal of the same sets
-        CV::Set(_) if untyped(x) && s.powerset_base().is_some() => Ok(None),
         CV::Set(xs) => listed_mem(x, xs, || None, ord),
         CV::Sym(sym) => sym_mem(x, s, sym, ord),
         _ => x.member(s).map(Some),

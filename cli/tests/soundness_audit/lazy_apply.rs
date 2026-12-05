@@ -197,27 +197,31 @@ fn a_key_too_wide_to_enumerate_is_applied_at_the_domain() {
     }
 }
 
-/// A lazy application over a mixed-kind literal domain depends on TLC's search order
-/// (`{1, TRUE}` passes in TLC while `{TRUE, 1}` stops with exit 75), so the run stops cleanly
-/// as an encoding overflow (exit 76) on both orders rather than answer differently from TLC
+/// A lazy application over a mixed-kind literal domain follows TLC's written order:
+/// `{1, TRUE}` matches `1` first and passes (exit 0), while `{TRUE, 1}` compares `1` with
+/// `TRUE` first and stops with TLC's evaluation error (exit 75)
 #[test]
-fn lazy_apply_mixed_domain_stops_safely() {
+fn lazy_apply_mixed_domain_follows_written_order() {
     let dir = tempfile::tempdir().expect("temp dir");
     let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\n";
-    let cases = [
-        ("LazyMixedDom", r"[i \in {1, TRUE} |-> i][1] = v"),
-        ("LazyMixedDomRev", r"[i \in {TRUE, 1} |-> i][1] = v"),
-    ];
-    for (name, inv) in cases {
-        let tla = format!(
-            "---- MODULE {name} ----\nEXTENDS Naturals\nVARIABLE v\nInit == v = 1\nNext == UNCHANGED v\nInv == {inv}\n====\n"
-        );
-        check_all_modes(dir.path(), name, &tla, cfg, |at, code, v| {
-            assert_eq!(code, Some(76), "{at}: {v}");
+    let pass_tla = "---- MODULE LazyMixedDom ----\nEXTENDS Naturals\nVARIABLE v\nInit == v = 1\nNext == UNCHANGED v\nInv == [i \\in {1, TRUE} |-> i][1] = v\n====\n";
+    check_all_modes(dir.path(), "LazyMixedDom", pass_tla, cfg, |at, code, v| {
+        assert_eq!(code, Some(0), "{at}: {v}");
+        assert_eq!(v["result"], "ok", "{at}: {v}");
+        assert_eq!(counts(v), (1, 2, 1), "{at}: {v}");
+    });
+    let err_tla = "---- MODULE LazyMixedDomRev ----\nEXTENDS Naturals\nVARIABLE v\nInit == v = 1\nNext == UNCHANGED v\nInv == [i \\in {TRUE, 1} |-> i][1] = v\n====\n";
+    check_all_modes(
+        dir.path(),
+        "LazyMixedDomRev",
+        err_tla,
+        cfg,
+        |at, code, v| {
+            assert_eq!(code, Some(75), "{at}: {v}");
             assert_eq!(v["result"], "error", "{at}: {v}");
-            assert_eq!(v["error"]["kind"], "encoding_overflow", "{at}: {v}");
-        });
-    }
+            assert_eq!(v["error"]["kind"], "evaluation", "{at}: {v}");
+        },
+    );
 }
 
 /// TLC applies a constructor lazily also through an EXCEPT of it and where an application
@@ -248,12 +252,17 @@ fn applications_through_except_and_nesting_stay_lazy() {
                 r"[i \in {1} |-> [j \in {1, 2} |-> 1 \div (2 - j)]][v][v] = 1",
                 holds,
             ),
-            // `{"a", v}` holds a string and an integer the run knows only at run time, which
-            // its encoding cannot hold: it stops where TLC stops on comparing them
+            Step::new(
+                "FailedNestedExcept",
+                r"[[f \in {1, 2} |-> [i \in {1, 2} |-> IF i = 1 THEN f ELSE 1 \div 0]] EXCEPT ![2] = @][v][v] = 1",
+                holds,
+            ),
+            // `{"a", v}` checks `"a"` first in written order, so comparing `1` with `"a"` is
+            // TLC's evaluation error
             Step::new(
                 "ApplyLazyMultiComparability",
                 r#"[i \in {0, 1}, j \in {"a", v} |-> i][v,v] = 1"#,
-                Tlc::StopsUnsure,
+                Tlc::Errs,
             ),
             Step::new(
                 "ApplyLazyListDomainWrongLength",
