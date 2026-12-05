@@ -6,8 +6,8 @@
 //! which keeps equal maps equal as words
 
 use super::{
-    Bind, Cx, Env, Gen, Intv, Kind, TlcOrder, V, Why, bind, bv, cv_tlc_eq, empty_intv_fcn, graph,
-    mask, overflow, possible, rec_fields,
+    Bind, Cx, Env, Gen, Intv, Kind, Repr, TlcOrder, V, Why, bind, bv, cv_tlc_eq, empty_fcn, graph,
+    map_dom, mask, overflow, possible, rec_fields, unknown_form,
 };
 use crate::cv::EVAL_ERROR;
 use crate::cv::{CV, R, Sym, Univ, eval_error, model_type};
@@ -1024,7 +1024,7 @@ impl<'a> Gen<'a> {
             return Self::under(cx, &held, true, |cx| {
                 Ok(self
                     .as_map(cx, v, &keys)?
-                    .map(|(dom, _)| V::Set(keys.clone(), dom)))
+                    .map(|(dom, _)| map_dom(&keys, &dom)))
             });
         }
         let Some(keys) = self.keys_of(v) else {
@@ -1117,7 +1117,7 @@ impl<'a> Gen<'a> {
                         keys: keys.clone(),
                         dom: d,
                         vals: vs,
-                        intv: Intv::No,
+                        repr: self.untracked_repr(),
                     };
                     acc = Some(match acc {
                         None => m,
@@ -1267,7 +1267,7 @@ impl<'a> Gen<'a> {
             _ => false,
         };
         if non_empty_rec(a) {
-            let b_intv = self.fcn_intv(b);
+            let b_intv = self.fcn_repr(b).interval();
             let ix: Vec<usize> = (0..keys.len())
                 .filter(|&i| !matches!(keys.list[i], CV::Str(_)))
                 .collect();
@@ -1276,14 +1276,13 @@ impl<'a> Gen<'a> {
                 Intv::Unknown => {
                     let empty = self.masks_eq(cx, &db, &const_words(&keys, []))?;
                     if !matches!(empty, V::C(CV::Bool(false))) {
-                        return Err(
-                            "cannot distinguish <<>> from an empty interval-domain function stored in a state variable when comparing with a record"
-                                .into(),
-                        );
+                        return Err(unknown_form("when comparing with a record"));
                     }
                     non_str
                 }
-                _ => self.or(cx, b_intv.to_v(), non_str)?,
+                Intv::No => non_str,
+                Intv::Yes => V::C(CV::Bool(true)),
+                Intv::Cond(c) => self.or(cx, V::B(c.clone()), non_str)?,
             };
             sure = self.or(cx, sure, bad)?;
         }
@@ -1348,7 +1347,7 @@ impl<'a> Gen<'a> {
             keys,
             dom,
             vals,
-            intv: Intv::No,
+            repr: Repr::Listed,
         }))
     }
 
@@ -1408,7 +1407,7 @@ impl<'a> Gen<'a> {
         // as a record or a value that may be a model value, goes through `as_map`, which TLC's
         // function check and its function comparisons come from, as TLC's result is a function
         // `CombineFcn` (`@@`) always builds `FcnRcdValue(domain, values)` with `intv == null`,
-        // so even a fast-path identity merge clears any interval-domain flag
+        // so even a fast-path identity merge gives the listed form
         let clear_intv = |v: &V| match v {
             V::Map {
                 keys, dom, vals, ..
@@ -1416,9 +1415,9 @@ impl<'a> Gen<'a> {
                 keys: keys.clone(),
                 dom: dom.clone(),
                 vals: vals.clone(),
-                intv: Intv::No,
+                repr: Repr::Listed,
             },
-            V::Seq(t, c, _) => V::Seq(t.clone(), c.clone(), Intv::No),
+            V::Seq(t, c, _) => V::Seq(t.clone(), c.clone(), Repr::Listed),
             _ => v.clone(),
         };
         let held = |v: &V| matches!(v, V::Seq(..) | V::Map { .. });
@@ -1473,7 +1472,7 @@ impl<'a> Gen<'a> {
             keys,
             dom,
             vals,
-            intv: Intv::No,
+            repr: Repr::Listed,
         }))
     }
 
@@ -1595,12 +1594,12 @@ impl<'a> Gen<'a> {
                 (false, false) => absent(),
             });
         }
-        let intv = self.select_intv(cx, c, &a, &b)?;
+        let repr = self.select_fcn_repr(cx, c, &a, &b)?;
         Ok(V::Map {
             keys,
             dom,
             vals,
-            intv,
+            repr,
         })
     }
 
@@ -1626,7 +1625,7 @@ impl<'a> Gen<'a> {
             }
             return Ok(vals[i].clone());
         }
-        let inside = self.mem(cx, k, &V::Set(keys.clone(), dom.to_vec()))?;
+        let inside = self.mem(cx, k, &map_dom(keys, dom))?;
         match &inside {
             V::C(CV::Bool(false)) => return Err(eval_error(format!("{k:?} outside the domain"))),
             V::C(CV::Bool(true)) => {}
@@ -1660,7 +1659,7 @@ impl<'a> Gen<'a> {
         keys: Rc<Univ>,
         dom: Vec<(String, u64)>,
         mut vals: Vec<V>,
-        intv: Intv,
+        repr: Repr,
         key: &V,
         rest: &[V],
         e: &'a Ast,
@@ -1735,7 +1734,7 @@ impl<'a> Gen<'a> {
             keys,
             dom,
             vals,
-            intv,
+            repr,
         })
     }
 
@@ -1840,7 +1839,7 @@ impl<'a> Gen<'a> {
         cx: &mut Cx,
         picked: Vec<(CV, V, Env<'a>)>,
         body: &'a Ast,
-        intv: Intv,
+        repr: Repr,
     ) -> R<V> {
         let mut by_key: BTreeMap<CV, (V, V)> = BTreeMap::new();
         for (k, g, e2) in picked {
@@ -1855,8 +1854,8 @@ impl<'a> Gen<'a> {
             .values()
             .all(|(g, _)| matches!(g, V::C(CV::Bool(true))))
         {
-            if by_key.is_empty() && intv != Intv::No {
-                return Ok(empty_intv_fcn(intv));
+            if by_key.is_empty() {
+                return Ok(empty_fcn(repr));
             }
             return Ok(super::regraph(
                 &V::Fun(vec![]),
@@ -1872,7 +1871,7 @@ impl<'a> Gen<'a> {
             keys,
             dom,
             vals,
-            intv,
+            repr,
         })
     }
 
@@ -1918,14 +1917,13 @@ impl<'a> Gen<'a> {
                 Intv::Unknown => {
                     let empty = self.masks_eq(cx, dom, &const_words(keys, []))?;
                     if !matches!(empty, V::C(CV::Bool(false))) {
-                        return Err(
-                            "cannot distinguish <<>> from an empty interval-domain function stored in a state variable when testing set membership against a record"
-                                .into(),
-                        );
+                        return Err(unknown_form("when testing set membership against a record"));
                     }
                     non_str
                 }
-                _ => self.or(cx, intv.to_v(), non_str)?,
+                Intv::No => non_str,
+                Intv::Yes => V::C(CV::Bool(true)),
+                Intv::Cond(c) => self.or(cx, V::B(c.clone()), non_str)?,
             };
             err = self.or(cx, err, non_rec)?;
         }
@@ -1963,6 +1961,14 @@ impl<'a> Gen<'a> {
             self.check(cx, bv(&raised)?, Kind::Error);
             let unordered = self.and(cx, err, acc.clone())?;
             unsure = self.or(cx, unsure, unordered)?;
+        }
+        // where the map always both equals a member and stops on another, which TLC meets
+        // first only the order the spec wrote the set in decides
+        if matches!(unsure, V::C(CV::Bool(true))) {
+            return Err(
+                "a function \\in a set of functions and records: whether TLC meets a member equal to it before one it stops on depends on the order the spec wrote the set in, which the generator does not keep"
+                    .into(),
+            );
         }
         if !matches!(unsure, V::C(CV::Bool(false))) {
             let ok = self.not(cx, unsure)?;
@@ -2042,7 +2048,7 @@ impl<'a> Gen<'a> {
         // TLC compares the domains first, stopping on keys it cannot compare
         let clash = self.domain_clash(cx, keys, dom, d)?;
         self.raise_sure(cx, clash)?;
-        let same = self.eq(cx, &V::Set(keys.clone(), dom.to_vec()), d)?;
+        let same = self.eq(cx, &map_dom(keys, dom), d)?;
         let mut acc = same;
         for i in 0..keys.len() {
             if matches!(acc, V::C(CV::Bool(false))) {
@@ -2168,11 +2174,12 @@ impl<'a> Gen<'a> {
             keys,
             dom,
             vals,
-            intv,
+            repr,
         } = x
         else {
             unreachable!()
         };
+        let intv = &repr.interval();
         let set = |c: &CV| V::C(c.clone());
         Ok(match sym {
             Sym::FuncSet(d, c) => {
@@ -2256,11 +2263,12 @@ impl<'a> Gen<'a> {
             keys,
             dom,
             vals,
-            intv,
+            repr,
         } = x
         else {
             unreachable!()
         };
+        let intv = &repr.interval();
         Ok(match sx {
             SetX::FuncSet(d, c, _) => {
                 self.map_in_fns(cx, keys, dom, vals, d, |_| Some(c.clone()))?
@@ -2367,14 +2375,13 @@ impl<'a> Gen<'a> {
             Intv::Unknown => {
                 let empty = self.masks_eq(cx, dom, &const_words(keys, []))?;
                 if !matches!(empty, V::C(CV::Bool(false))) {
-                    return Err(
-                        "cannot distinguish <<>> from an empty interval-domain function stored in a state variable when testing membership in a record set"
-                            .into(),
-                    );
+                    return Err(unknown_form("when testing membership in a record set"));
                 }
                 V::C(CV::Bool(true))
             }
-            _ => self.not(cx, intv.to_v())?,
+            Intv::No => V::C(CV::Bool(true)),
+            Intv::Yes => V::C(CV::Bool(false)),
+            Intv::Cond(c) => self.not(cx, V::B(c.clone()))?,
         };
         for (i, k) in keys.list.iter().enumerate() {
             if matches!(k, CV::Str(_)) || !may(dom, i) {
@@ -2417,7 +2424,7 @@ impl<'a> Gen<'a> {
             keys: keys.clone(),
             dom,
             vals,
-            intv: Intv::No,
+            repr: self.untracked_repr(),
         })
     }
 
@@ -2605,7 +2612,7 @@ impl<'a> Gen<'a> {
             keys: keys.clone(),
             dom: ws,
             vals: vs,
-            intv: Intv::No,
+            repr: self.untracked_repr(),
         })
     }
 

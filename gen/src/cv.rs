@@ -13,12 +13,12 @@
 //! values stay in lexicographic order where TLC uses the order it first saw them in, and
 //! values of other different kinds, which TLC stops on comparing, keep a fixed order
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
 use std::fmt;
 
-use crate::stage::TlcOrder;
+use crate::stage::{Forms, TlcOrder, unknown_form};
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum CV {
@@ -319,11 +319,69 @@ pub(crate) enum FcnRepr {
     DomainFcn,
 }
 
+thread_local! {
+    /// The forms a constant `<<>>` may stand for in the generation under way: the forms of
+    /// the empty functions it has folded or packed away (`Seen::untracked`)
+    static EMPTY_FORMS: Cell<Forms> = const { Cell::new(Forms::TUPLE) };
+    /// The form `<<>>` is taken as while `in_forms` evaluates one of them
+    static EMPTY_AS: Cell<Option<FcnRepr>> = const { Cell::new(None) };
+    /// Whether the evaluation under `in_forms` took the form of some `<<>>`
+    static EMPTY_READ: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Sets the forms a constant `<<>>` may stand for, until the next call
+pub(crate) fn set_empty_forms(f: Forms) {
+    EMPTY_FORMS.with(|c| c.set(f));
+}
+
+/// `op` as TLC answers it whatever form each constant `<<>>` it reads stands for: evaluated
+/// once per form it may have (`set_empty_forms`), refused where TLC's answers differ, since a
+/// `TupleValue` and a `FcnRcdValue` take `toRcd()` apart only where they are empty. Nested
+/// calls take the form their caller chose
+pub(crate) fn in_forms<T: PartialEq>(op: impl Fn() -> R<T>) -> R<T> {
+    let forms = EMPTY_FORMS.with(Cell::get);
+    if forms.only_tuples() || EMPTY_AS.with(Cell::get).is_some() {
+        return op();
+    }
+    let run = |r: FcnRepr| {
+        EMPTY_AS.with(|c| c.set(Some(r)));
+        let out = op();
+        EMPTY_AS.with(|c| c.set(None));
+        out
+    };
+    EMPTY_READ.with(|c| c.set(false));
+    let first = run(FcnRepr::Tuple);
+    if !EMPTY_READ.with(Cell::get) {
+        return first;
+    }
+    let same = |a: &R<T>, b: &R<T>| match (a, b) {
+        (Ok(x), Ok(y)) => x == y,
+        (Err(x), Err(y)) => x == y || x.starts_with(EVAL_ERROR) && y.starts_with(EVAL_ERROR),
+        _ => false,
+    };
+    for (f, r) in [
+        (Forms::LISTED, FcnRepr::DomainFcn),
+        (Forms::INTERVAL, FcnRepr::IntervalFcn),
+    ] {
+        if forms.union(f) == forms && !same(&first, &run(r)) {
+            return Err(unknown_form("in a constant"));
+        }
+    }
+    first
+}
+
 impl FcnRepr {
-    /// TLC's representation of a canonical constant function; `None` for non-functions
+    /// TLC's representation of a canonical constant function; `None` for non-functions. A
+    /// `<<>>` takes the form `in_forms` gives it
     pub(crate) fn of_cv(c: &CV) -> Option<Self> {
         match c {
             CV::Rec(fs) if !fs.is_empty() => Some(Self::Record),
+            CV::Tup(xs) if xs.is_empty() => {
+                Some(EMPTY_AS.with(Cell::get).map_or(Self::Tuple, |r| {
+                    EMPTY_READ.with(|c| c.set(true));
+                    r
+                }))
+            }
             CV::Tup(_) => Some(Self::Tuple),
             CV::Rec(_) | CV::Fun(_) => Some(Self::DomainFcn),
             _ => None,
@@ -430,7 +488,7 @@ pub(crate) fn tuple_order<'c>(
 /// (`SetEnumValue.equals`): sets of different sizes are unequal, and sets of one size compare
 /// their sorted members pairwise, stopping on two it cannot compare, as `1` and `"a"`
 pub(crate) fn fn_domain_eq(dom: &CV, d: &CV, ord: &TlcOrder) -> R<bool> {
-    if eq_stops(d, dom, ord) {
+    if eq_stops(d, dom, ord)? {
         return Err(eval_error(format!(
             "Attempted to check equality of the domain {dom} of a function with {d}"
         )));
@@ -827,6 +885,10 @@ impl CV {
     /// Membership in a constant set, symbolic or listed, as TLC tests it: `ord` is the order
     /// it compares a record's fields in
     pub fn member(&self, s: &CV, ord: &TlcOrder) -> R<bool> {
+        in_forms(|| self.member_as(s, ord))
+    }
+
+    fn member_as(&self, s: &CV, ord: &TlcOrder) -> R<bool> {
         match s {
             CV::Set(xs) => {
                 // TLC searches a set the spec writes by asking each member whether it equals
@@ -844,7 +906,7 @@ impl CV {
                 if xs.is_empty() || same_prim {
                     return Ok(found);
                 }
-                let stops = xs.iter().filter(|x| eq_stops(x, self, ord)).count();
+                let stops = xs.iter().filter(|x| stops_eq(x, self, ord)).count();
                 if stops == 0 {
                     return Ok(found);
                 }
@@ -1067,7 +1129,12 @@ impl CV {
 /// or at a pair of members it reaches, in its order `ord`, before the first that differ.
 /// Where that order is not known, a pair that stops TLC is taken to stop it wherever it is,
 /// so the order never hides an error
-pub fn eq_stops(a: &CV, b: &CV, ord: &TlcOrder) -> bool {
+pub fn eq_stops(a: &CV, b: &CV, ord: &TlcOrder) -> R<bool> {
+    in_forms(|| Ok(stops_eq(a, b, ord)))
+}
+
+/// `eq_stops` in the form of `<<>>` the caller chose
+fn stops_eq(a: &CV, b: &CV, ord: &TlcOrder) -> bool {
     match clash(top_cv(a), top_cv(b)) {
         Some(Clash::Error) => return true,
         Some(Clash::Unequal) => return false,
@@ -1079,7 +1146,7 @@ pub fn eq_stops(a: &CV, b: &CV, ord: &TlcOrder) -> bool {
             let (Sym::Seq(p), Sym::Seq(q)) = (&**x, &**y) else {
                 unreachable!()
             };
-            eq_stops(p, q, ord)
+            stops_eq(p, q, ord)
         }
         (CV::Sym(x), CV::Sym(y)) => match (java_set(x), java_set(y)) {
             (Some(p), Some(q)) => p != q,
@@ -1116,7 +1183,7 @@ pub fn eq_stops(a: &CV, b: &CV, ord: &TlcOrder) -> bool {
                 }
                 match ord.members(&ks) {
                     Some(order) => pairs_stop(order.iter().map(|&i| (&g[i].1, &h[i].1)), ord),
-                    None => g.iter().zip(&h).any(|((_, v), (_, w))| eq_stops(v, w, ord)),
+                    None => g.iter().zip(&h).any(|((_, v), (_, w))| stops_eq(v, w, ord)),
                 }
             }
             _ => false,
@@ -1130,7 +1197,7 @@ pub fn eq_stops(a: &CV, b: &CV, ord: &TlcOrder) -> bool {
 fn ordered_stop(xs: &[&CV], ys: &[&CV], ord: &TlcOrder) -> bool {
     match (ord.members(xs), ord.members(ys)) {
         (Some(i), Some(j)) => pairs_stop(i.iter().zip(&j).map(|(&p, &q)| (xs[p], ys[q])), ord),
-        _ => xs.iter().any(|x| ys.iter().any(|y| eq_stops(x, y, ord))),
+        _ => xs.iter().any(|x| ys.iter().any(|y| stops_eq(x, y, ord))),
     }
 }
 
@@ -1269,7 +1336,7 @@ impl SortShape {
 /// Whether TLC stops comparing the pairs in order, which it does until two differ
 fn pairs_stop<'a>(pairs: impl Iterator<Item = (&'a CV, &'a CV)>, ord: &TlcOrder) -> bool {
     for (p, q) in pairs {
-        if eq_stops(p, q, ord) {
+        if stops_eq(p, q, ord) {
             return true;
         }
         if p != q {
@@ -1572,9 +1639,9 @@ mod tests {
         let a = CV::Str("a".into());
 
         // RecordValue.equals calls rhs.toRcd() before checking lengths
-        assert!(eq_stops(&rec, &tup2, &ord));
-        assert!(!eq_stops(&tup2, &rec, &ord));
-        assert!(!eq_stops(&rec, &empty, &ord));
+        assert!(eq_stops(&rec, &tup2, &ord).unwrap());
+        assert!(!eq_stops(&tup2, &rec, &ord).unwrap());
+        assert!(!eq_stops(&rec, &empty, &ord).unwrap());
         assert!(domains_stop(
             &[&a],
             FcnRepr::Record,

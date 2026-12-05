@@ -901,16 +901,16 @@ impl<'a> Gen<'a> {
             if dom.is_empty() {
                 return Ok(self.guard(b0, V::C(CV::Bool(false)))?.into_iter().collect());
             }
-            let empty_intv = self.empty_intv_in_set(&s);
+            let empty = self.empty_member_repr(&s);
             let mut out = Vec::new();
             for (x, g) in dom {
                 let Some(mut b) = self.guard(b0.clone(), g)? else {
                     continue;
                 };
                 b.label.push(format!("{v}'={x}"));
-                let val = match &empty_intv {
-                    Some(iv) if matches!(&x, CV::Tup(xs) if xs.is_empty()) => {
-                        crate::stage::empty_intv_fcn(iv.clone())
+                let val = match &empty {
+                    Some(r) if matches!(&x, CV::Tup(xs) if xs.is_empty()) => {
+                        crate::stage::empty_fcn(r.clone())
                     }
                     _ => V::C(x),
                 };

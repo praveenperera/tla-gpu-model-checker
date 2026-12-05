@@ -330,6 +330,7 @@ impl Gen<'_> {
 
     /// `v` as a handle expression: a constant's seeded id, or code that interns it
     pub fn lift(&self, cx: &mut Cx, v: &V) -> R<String> {
+        self.lose_forms(v);
         Ok(match v {
             V::H(h) => h.clone(),
             V::C(c) => self.h_const(c)?,
@@ -633,7 +634,7 @@ impl Gen<'_> {
         Ok(V::Seq(
             Rc::new(t.clone()),
             self.t(cx, &w.ty(), parts.join(" | ")),
-            Intv::No,
+            self.untracked_repr(),
         ))
     }
 
@@ -702,30 +703,23 @@ impl Gen<'_> {
         if is_rec_set {
             match x {
                 V::Map {
-                    keys, dom, intv, ..
-                } if *intv != Intv::No => {
-                    self.record_check(cx, keys, dom, intv)?;
+                    keys, dom, repr, ..
+                } if repr.interval() != Intv::No => {
+                    self.record_check(cx, keys, dom, &repr.interval())?;
                 }
-                V::Seq(_, _, intv) if *intv != Intv::No => {
-                    self.raise_intv_to_rcd(cx, intv, "a record set")?;
+                V::Seq(_, _, repr) if repr.interval() != Intv::No => {
+                    self.raise_intv_to_rcd(cx, &repr.interval(), "a record set")?;
                 }
-                V::H(h) => {
-                    if let Some(intv) = self.enum_intv.borrow().get(h).cloned() {
-                        match intv {
-                            Intv::Yes => {
-                                let empty_h = self.lift(cx, &V::C(CV::Tup(vec![])))?;
-                                self.check(cx, format!("{h} != {empty_h}"), Kind::Error);
-                            }
-                            Intv::Unknown => {
-                                return Err(
-                                    "cannot distinguish <<>> from an empty interval-domain function stored in a state variable when testing membership in a record set"
-                                        .into(),
-                                );
-                            }
-                            Intv::No | Intv::Cond(_) => {}
-                        }
+                V::H(h) => match self.fcn_repr(x).interval() {
+                    Intv::No => {}
+                    Intv::Yes => {
+                        let empty_h = self.lift(cx, &V::C(CV::Tup(vec![])))?;
+                        self.check(cx, format!("{h} != {empty_h}"), Kind::Error);
                     }
-                }
+                    Intv::Unknown | Intv::Cond(_) => {
+                        return Err(unknown_form("when testing membership in a record set"));
+                    }
+                },
                 _ => {}
             }
         }

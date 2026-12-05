@@ -40,6 +40,7 @@ use color_eyre::eyre::{Result, bail, eyre};
 use cv::{CV, EVAL_ERROR};
 use shadow::Loaded;
 use stage::{Cx, Env, Gen, V};
+use std::cell::RefCell;
 use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -2812,13 +2813,14 @@ fn compile(
     reach: &BTreeMap<Rc<str>, Reach>,
     promoted: &mut BTreeSet<String>,
 ) -> Result<(Model, Report)> {
-    let mut seed_intv: HashMap<String, stage::VarIntv> = HashMap::new();
-    for pass in 0..3 {
+    let mut seen = stage::Seen::default();
+    for pass in 0.. {
         cv::UNDECIDED_ORDER.with(|u| u.take());
         stage::SITES.with(|t| *t.borrow_mut() = Default::default());
         stage::reset_word_helpers();
         promoted.clear();
-        let res = compile_staged(args, extra, reach, promoted, &mut seed_intv).map_err(|e| {
+        let staged = Rc::new(RefCell::new(seen.clone()));
+        let res = compile_staged(args, extra, reach, promoted, &staged).map_err(|e| {
             if promoted.is_empty() {
                 e
             } else {
@@ -2837,13 +2839,27 @@ fn compile(
                 "TLC orders the sets {pair} by their members, which are too many to list or held in two forms"
             );
         }
-        let (model, report, restage) = res?;
-        if !restage || pass == 2 {
-            return Ok((model, report));
+        // a pass reads each place as holding the forms the one before saw stored there, so
+        // its model, or the error it stopped on, is TLC's only once staging sees no form it
+        // did not read
+        if !seen.merge(&staged.borrow()) {
+            return res;
+        }
+        // each pass that changes adds at least one form at a place or to what was packed, so
+        // a model whose places keep growing is refused rather than staged forever
+        let bound = MIN_RESTAGES + 3 * (seen.places.len() + 1);
+        if pass >= bound {
+            bail!(
+                "the forms of empty functions stored in the state did not settle after {bound} staging passes"
+            );
         }
     }
     unreachable!()
 }
+
+/// Passes staging may take to settle the forms of empty functions beyond one per form it can
+/// add (see `compile`)
+const MIN_RESTAGES: usize = 4;
 
 /// The spec loaded and checked, and the cfg read, before anything is staged
 struct Front {
@@ -3317,8 +3333,9 @@ fn new_gen<'a>(
         ibounds: Default::default(),
         card_bounds: Default::default(),
         intervals: Default::default(),
-        var_intv: Default::default(),
-        enum_intv: Default::default(),
+        seen: Default::default(),
+        untracked: stage::Repr::Tuple,
+        enum_repr: Default::default(),
         state_reads: Default::default(),
         guarded_code: Default::default(),
         resolving: Default::default(),
@@ -3345,9 +3362,12 @@ fn compile_staged(
     extra: &BTreeMap<String, BTreeSet<CV>>,
     reach: &BTreeMap<Rc<str>, Reach>,
     promoted: &mut BTreeSet<String>,
-    seed_intv: &mut HashMap<String, stage::VarIntv>,
-) -> Result<(Model, Report, bool)> {
+    staged: &Rc<RefCell<stage::Seen>>,
+) -> Result<(Model, Report)> {
     let int_bits = args.int_bits.unwrap_or(DEFAULT_INT_BITS);
+    // a constant `<<>>` stands for any empty function the last pass folded or stored
+    let untracked = staged.borrow().untracked();
+    cv::set_empty_forms(untracked);
     let Front {
         modules,
         mut uses,
@@ -3380,7 +3400,8 @@ fn compile_staged(
         const_eval::Builtins::new(builtins_config(args, &cfg, &scoped_values)?, order),
     );
     g.tlc_ints = args.tlc_ints;
-    *g.var_intv.borrow_mut() = seed_intv.clone();
+    g.seen = staged.clone();
+    g.untracked = untracked.repr();
     check_constants(&modules, &cfg)?;
     let e = |s: String| eyre!(s);
     // the cfg names the root module's scope: its constants and those of the modules it
@@ -4101,7 +4122,7 @@ fn compile_staged(
             let Some(raw) = b.assigns.get(n) else {
                 unreachable!()
             };
-            g.record_var_intv_val(n, raw);
+            g.record_var(n, raw);
             let Some(v) = g.fold_const_cv(raw) else {
                 unreachable!()
             };
@@ -4271,7 +4292,7 @@ fn compile_staged(
             }
             match b.assigns.get(n).cloned() {
                 Some(v) => {
-                    g.record_var_intv_val(n, &v);
+                    g.record_var(n, &v);
                     if let Some(t) = inferred.get(n) {
                         g.want_shape(n, t, &v);
                     }
@@ -4754,19 +4775,7 @@ fn compile_staged(
             })
             .collect(),
     };
-    let mut restage = false;
-    for (k, vi) in g.var_intv.borrow().iter() {
-        let prev = seed_intv.get(k).copied().unwrap_or_default();
-        let merged = stage::VarIntv {
-            saw_intv: prev.saw_intv || vi.saw_intv,
-            saw_non_intv: prev.saw_non_intv || vi.saw_non_intv,
-        };
-        if merged.saw_intv && merged != prev {
-            restage = true;
-        }
-        seed_intv.insert(k.clone(), merged);
-    }
-    Ok((model, report, restage))
+    Ok((model, report))
 }
 
 /// The residual CONSTRAINT conjuncts on the successor branch `b` builds, staged over the values
