@@ -491,6 +491,9 @@ pub enum Bind<'a> {
 pub struct Frame<'a> {
     name: String,
     b: Bind<'a>,
+    /// For a name bound to a set enumeration TLC cannot sort, its members in the order the
+    /// spec wrote them, which is the order TLC holds and scans it in
+    written: Option<Rc<[CV]>>,
     up: Env<'a>,
     /// Unique for the run, so a memo key naming a scope never names a later one
     id: u64,
@@ -507,6 +510,10 @@ thread_local! {
 }
 
 pub fn bind<'a>(env: &Env<'a>, name: &str, b: Bind<'a>) -> Env<'a> {
+    bind_frame(env, name, b, None)
+}
+
+fn bind_frame<'a>(env: &Env<'a>, name: &str, b: Bind<'a>, written: Option<Rc<[CV]>>) -> Env<'a> {
     let id = FRAMES.with(|n| {
         n.set(n.get() + 1);
         n.get()
@@ -514,6 +521,7 @@ pub fn bind<'a>(env: &Env<'a>, name: &str, b: Bind<'a>) -> Env<'a> {
     Some(Rc::new(Frame {
         name: name.to_string(),
         b,
+        written,
         up: env.clone(),
         id,
     }))
@@ -2539,7 +2547,11 @@ fn mk_var(u: Rc<Univ>, code: String, fields: Vec<(String, V)>) -> V {
         return norm(V::Rec(
             fields
                 .into_iter()
-                .filter(|(n, _)| CV::Str(n.clone()).member(names).unwrap_or(false))
+                .filter(|(n, _)| {
+                    CV::Str(n.clone())
+                        .member(names, &TlcOrder::default())
+                        .unwrap_or(false)
+                })
                 .collect(),
         ));
     }
@@ -4021,13 +4033,13 @@ impl<'a> Gen<'a> {
         let name = CV::Str(f.to_string());
         Ok(match shape {
             V::C(atom) if crate::ty::is_atom_shape(atom) => V::C(CV::Bool(false)),
-            V::C(names) => V::C(CV::Bool(name.member(names)?)),
+            V::C(names) => V::C(CV::Bool(name.member(names, &self.order)?)),
             V::E(u, c) => {
                 let has: Vec<String> = u
                     .list
                     .iter()
                     .enumerate()
-                    .filter(|(_, sh)| name.member(sh).unwrap_or(false))
+                    .filter(|(_, sh)| name.member(sh, &self.order).unwrap_or(false))
                     .map(|(i, _)| i.to_string())
                     .collect();
                 if has.len() == u.len() {
@@ -5445,7 +5457,7 @@ impl<'a> Gen<'a> {
         match s {
             C(sc) => {
                 if let C(xc) = x {
-                    return Ok(C(CV::Bool(xc.member(sc)?)));
+                    return Ok(C(CV::Bool(xc.member(sc, &self.order)?)));
                 }
                 if let CV::Sym(sym) = sc {
                     if let Map { .. } = x {
@@ -5507,7 +5519,7 @@ impl<'a> Gen<'a> {
                         // in a set holding one of another type, is refused
                         let (mut m, mut stops) = (0u64, 0u64);
                         for (i, v) in u.list.iter().enumerate() {
-                            match v.member(sc) {
+                            match v.member(sc, &self.order) {
                                 Ok(true) => m |= 1 << i,
                                 Ok(false) => {}
                                 Err(e) if e.starts_with(crate::cv::EVAL_ERROR) => stops |= 1 << i,
@@ -5588,7 +5600,9 @@ impl<'a> Gen<'a> {
                     if !u.idx.contains_key(xc) {
                         for (w, (code, m)) in ws.iter().enumerate() {
                             let mask = (0..u.len())
-                                .filter(|&i| i / 64 == w && crate::cv::eq_stops(xc, &u.list[i]))
+                                .filter(|&i| {
+                                    i / 64 == w && crate::cv::eq_stops(xc, &u.list[i], &self.order)
+                                })
                                 .fold(0u64, |acc, i| acc | 1 << (i % 64))
                                 & m;
                             if mask != 0 {
@@ -5926,7 +5940,7 @@ impl<'a> Gen<'a> {
             let known = sorted.is_some();
             let (mut failed, mut missing) = (None, false);
             for e in sorted.unwrap_or(ps) {
-                match e.member(&q) {
+                match e.member(&q, &self.order) {
                     Ok(true) => {}
                     Ok(false) if known => return Ok(V::C(CV::Bool(false))),
                     Ok(false) => missing = true,
@@ -5967,14 +5981,17 @@ impl<'a> Gen<'a> {
             (Some(dom), _) if SortShape::all(dom.iter().map(|(e, _)| e)).bad() => true,
             // a listed q compares each element with its members, a described one tests it by
             // its own rule
-            (Some(dom), V::C(q @ CV::Set(qs))) => dom
-                .iter()
-                .any(|(e, _)| qs.iter().any(|m| crate::cv::eq_stops(m, e)) || e.member(q).is_err()),
-            (Some(dom), V::C(q)) => dom.iter().any(|(e, _)| e.member(q).is_err()),
+            (Some(dom), V::C(q @ CV::Set(qs))) => dom.iter().any(|(e, _)| {
+                qs.iter().any(|m| crate::cv::eq_stops(m, e, &self.order))
+                    || e.member(q, &self.order).is_err()
+            }),
+            (Some(dom), V::C(q)) => dom.iter().any(|(e, _)| e.member(q, &self.order).is_err()),
             // a runtime q may hold any member of its universe
-            (Some(dom), V::Set(u, _)) => dom
-                .iter()
-                .any(|(e, _)| u.list.iter().any(|m| crate::cv::eq_stops(m, e))),
+            (Some(dom), V::Set(u, _)) => dom.iter().any(|(e, _)| {
+                u.list
+                    .iter()
+                    .any(|m| crate::cv::eq_stops(m, e, &self.order))
+            }),
             _ => false,
         };
         if listed && matches!(x, V::C(_) | V::Set(..) | V::Elems(_)) && !stops {
@@ -6321,7 +6338,7 @@ impl<'a> Gen<'a> {
             let inside: Option<Vec<CV>> = u
                 .list
                 .iter()
-                .map(|v| v.member(&s).ok().map(|m| m.then(|| v.clone())))
+                .map(|v| v.member(&s, &self.order).ok().map(|m| m.then(|| v.clone())))
                 .collect::<Option<Vec<_>>>()
                 .map(|vs| vs.into_iter().flatten().collect());
             if let Some(sub) = inside {
@@ -6338,7 +6355,7 @@ impl<'a> Gen<'a> {
                     let sub: Vec<CV> = u
                         .list
                         .iter()
-                        .filter(|v| v.member(&s).unwrap_or(false))
+                        .filter(|v| v.member(&s, &self.order).unwrap_or(false))
                         .cloned()
                         .collect();
                     return self.mem(cx, x, &C(CV::set(sub)));
@@ -6422,7 +6439,7 @@ impl<'a> Gen<'a> {
                         let (mut inside, mut stop) = (Vec::new(), Vec::new());
                         let s = CV::Sym(Box::new(sym.clone()));
                         for v in &u.list {
-                            match v.member(&s) {
+                            match v.member(&s, &self.order) {
                                 Ok(true) => inside.push(v.clone()),
                                 Ok(false) => {}
                                 Err(m) if m.starts_with(crate::cv::EVAL_ERROR) => {
@@ -6472,7 +6489,7 @@ impl<'a> Gen<'a> {
                     let inside = |x: &CV| -> R<bool> {
                         match &base {
                             Some(list) => Ok(list.binary_search(x).is_ok()),
-                            None if x.member(b)? => Ok(true),
+                            None if x.member(b, &self.order)? => Ok(true),
                             None => Err(format!(
                                 "{x} may be a member of a subset of {b} it is not in"
                             )),
@@ -6508,7 +6525,7 @@ impl<'a> Gen<'a> {
                     let s = CV::Sym(Box::new(sym.clone()));
                     let mut sub = Vec::new();
                     for v in &u.list {
-                        if v.member(&s)? {
+                        if v.member(&s, &self.order)? {
                             sub.push(v.clone());
                         }
                     }
@@ -6548,7 +6565,7 @@ impl<'a> Gen<'a> {
                     let sub: Vec<CV> = u
                         .list
                         .iter()
-                        .filter(|v| v.member(&s).unwrap_or(false))
+                        .filter(|v| v.member(&s, &self.order).unwrap_or(false))
                         .cloned()
                         .collect();
                     return self.mem(cx, x, &C(CV::set(sub)));
@@ -10604,7 +10621,8 @@ impl<'a> Gen<'a> {
                             }
                         } else {
                             l2.push(format!("{}={}", names[gi], shown(&x)));
-                            e2 = bind(&e2, names[gi], Bind::Val(x));
+                            let written = self.written_member(cx, &e, &b.set, &x);
+                            e2 = bind_frame(&e2, names[gi], Bind::Val(x), written);
                         }
                         let g2 = self.and(cx, g.clone(), gx)?;
                         next.push((e2, g2, l2, p2));
@@ -13133,6 +13151,111 @@ impl<'a> Gen<'a> {
     /// `a \in T /\ P(a)`, which is how TLC tests membership in it, P unevaluated when `a`
     /// is not in T. None when `s` is none of these, or when its value can be built, so a set
     /// that stages as a value keeps that lowering
+    /// `a \in s` where `s` is a set enumeration TLC cannot sort, written in place or bound by
+    /// a quantifier to a member of one: TLC holds it as the spec wrote it and tests
+    /// membership by comparing `a` with each member in that order, so it stops on one it
+    /// cannot compare `a` with only before it meets one equal to `a`. None for any other set
+    fn mem_written(&self, cx: &mut Cx, env: &Env<'a>, a: &'a Ast, s: &'a Ast) -> R<Option<V>> {
+        let written: Vec<CV> = match s {
+            Ast::SetEnum(items) => {
+                // the members are evaluated in a scratch block first, to tell whether this is
+                // such a set without making their effects twice
+                let mut probe = Cx {
+                    src: cx.src,
+                    init: cx.init,
+                    ..Cx::default()
+                };
+                let mut ys = Vec::new();
+                for i in items {
+                    // a symbolic member, such as TLC's Any, compares by its own rules
+                    match self.ev(&mut probe, env, i) {
+                        Ok(V::C(c)) if !matches!(c, CV::Sym(_)) => ys.push(c),
+                        _ => return Ok(None),
+                    }
+                }
+                if !sort_stops(&ys, &self.order) {
+                    return Ok(None);
+                }
+                // TLC evaluates `a` before the set
+                let x = self.ev(cx, env, a)?;
+                for i in items {
+                    self.ev(cx, env, i)?;
+                }
+                return self.mem_in_order(cx, &x, &ys).map(Some);
+            }
+            Ast::Ident(n) => match lookup_frame(env, n).and_then(|f| f.written.clone()) {
+                Some(w) => w.to_vec(),
+                None => return Ok(None),
+            },
+            _ => return Ok(None),
+        };
+        let x = self.ev(cx, env, a)?;
+        self.ev(cx, env, s)?;
+        self.mem_in_order(cx, &x, &written).map(Some)
+    }
+
+    /// Whether `x` is among `ys` as TLC scans them, in order: it stops on the first member it
+    /// cannot compare `x` with, unless it met one equal to `x` before
+    fn mem_in_order(&self, cx: &mut Cx, x: &V, ys: &[CV]) -> R<V> {
+        if let V::C(xc) = x {
+            for y in ys {
+                if crate::cv::eq_stops(xc, y, &self.order) {
+                    return Err(crate::cv::eval_error(format!(
+                        "{xc} compared with the members of {}",
+                        CV::set(ys.to_vec())
+                    )));
+                }
+                if xc == y {
+                    return Ok(V::C(CV::Bool(true)));
+                }
+            }
+            return Ok(V::C(CV::Bool(false)));
+        }
+        let mut found = V::C(CV::Bool(false));
+        for y in ys {
+            let t = self.tri(cx, x, &V::C(y.clone()))?;
+            let missing = self.not(cx, found.clone())?;
+            let stops = self.and(cx, missing, t.err)?;
+            self.raise_if(cx, stops, Kind::Error)?;
+            found = self.or(cx, found, t.eq)?;
+        }
+        Ok(found)
+    }
+
+    /// For `x`, a member of the set `s` a quantifier ranges over, the members of `x` in the
+    /// order the spec wrote them, where `s` is a set enumeration listing `x` as a set
+    /// enumeration TLC cannot sort
+    fn written_member(&self, cx: &Cx, env: &Env<'a>, s: &'a Ast, x: &V) -> Option<Rc<[CV]>> {
+        let (Ast::SetEnum(items), V::C(xc @ CV::Set(_))) = (s, x) else {
+            return None;
+        };
+        let mut probe = Cx {
+            src: cx.src,
+            init: cx.init,
+            ..Cx::default()
+        };
+        let mut found = None;
+        for i in items {
+            let Ast::SetEnum(members) = i else { continue };
+            let ys: Vec<CV> = members
+                .iter()
+                .map(|m| match self.ev(&mut probe, env, m) {
+                    Ok(V::C(c)) if !matches!(c, CV::Sym(_)) => Some(c),
+                    _ => None,
+                })
+                .collect::<Option<_>>()?;
+            if CV::set(ys.clone()) != *xc || !sort_stops(&ys, &self.order) {
+                continue;
+            }
+            // two enumerations of one set in different orders leave the order unknown
+            match &found {
+                Some(f) if *f != ys => return None,
+                _ => found = Some(ys),
+            }
+        }
+        found.map(Rc::from)
+    }
+
     fn mem_syntax(&self, cx: &mut Cx, env: &Env<'a>, a: &'a Ast, s: &'a Ast) -> R<Option<V>> {
         if !self.set_syntax(env, s) {
             return Ok(None);
@@ -13558,6 +13681,11 @@ impl<'a> Gen<'a> {
         }
         if matches!(op, "\\in" | "\\notin")
             && let Some(r) = self.mem_syntax(cx, env, a, b)?
+        {
+            return if op == "\\in" { Ok(r) } else { self.not(cx, r) };
+        }
+        if matches!(op, "\\in" | "\\notin")
+            && let Some(r) = self.mem_written(cx, env, a, b)?
         {
             return if op == "\\in" { Ok(r) } else { self.not(cx, r) };
         }

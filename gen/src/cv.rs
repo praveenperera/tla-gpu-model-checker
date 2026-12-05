@@ -18,6 +18,8 @@ use std::cmp::Ordering;
 use std::collections::BTreeMap;
 use std::fmt;
 
+use crate::stage::TlcOrder;
+
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum CV {
     Bool(bool),
@@ -650,15 +652,16 @@ impl CV {
         })
     }
 
-    /// Membership in a constant set, symbolic or listed
-    pub fn member(&self, s: &CV) -> R<bool> {
+    /// Membership in a constant set, symbolic or listed, as TLC tests it: `ord` is the order
+    /// it compares a record's fields in
+    pub fn member(&self, s: &CV, ord: &TlcOrder) -> R<bool> {
         match s {
             CV::Set(xs) => {
                 // TLC searches a set the spec writes by asking each member whether it equals
                 // the value, and stops on comparing two values it does not compare, at the top
                 // or inside, as `{} \in 1..4` and `<<1>> \in {<<TRUE>>}` do
                 let found = xs.binary_search(self).is_ok();
-                let stops = xs.iter().filter(|x| eq_stops(x, self)).count();
+                let stops = xs.iter().filter(|x| eq_stops(x, self, ord)).count();
                 if stops == 0 {
                     return Ok(found);
                 }
@@ -690,7 +693,7 @@ impl CV {
                 Sym::Seq(e) => match self {
                     CV::Tup(xs) => {
                         for x in xs {
-                            if !x.member(e)? {
+                            if !x.member(e, ord)? {
                                 return Ok(false);
                             }
                         }
@@ -708,7 +711,7 @@ impl CV {
                         return Ok(false);
                     }
                     for (_, v) in &g {
-                        if !v.member(c)? {
+                        if !v.member(c, ord)? {
                             return Ok(false);
                         }
                     }
@@ -717,7 +720,7 @@ impl CV {
                 Sym::Subset(b) => match self {
                     CV::Set(xs) => {
                         for x in xs {
-                            if !x.member(b)? {
+                            if !x.member(b, ord)? {
                                 return Ok(false);
                             }
                         }
@@ -727,7 +730,7 @@ impl CV {
                     // has too many to list
                     CV::Sym(_) => {
                         for x in self.elems()? {
-                            if !x.member(b)? {
+                            if !x.member(b, ord)? {
                                 return Ok(false);
                             }
                         }
@@ -743,7 +746,7 @@ impl CV {
                         let mut sorted = fs.clone();
                         sorted.sort_by(|a, b| a.0.cmp(&b.0));
                         for ((n, v), (m, s)) in rf.iter().zip(&sorted) {
-                            if n != m || !v.member(s)? {
+                            if n != m || !v.member(s, ord)? {
                                 return Ok(false);
                             }
                         }
@@ -756,13 +759,13 @@ impl CV {
                 },
                 Sym::Cup(ss) => {
                     for s in ss {
-                        if self.member(s)? {
+                        if self.member(s, ord)? {
                             return Ok(true);
                         }
                     }
                     Ok(false)
                 }
-                Sym::Diff(a, b) => Ok(self.member(a)? && !self.member(b)?),
+                Sym::Diff(a, b) => Ok(self.member(a, ord)? && !self.member(b, ord)?),
                 // a bijection on b: its domain is b and its values are b, each once
                 Sym::Perms(b) => {
                     let Some(g) = self.graph() else {
@@ -775,7 +778,7 @@ impl CV {
                 Sym::Product(ss) => match self {
                     CV::Tup(xs) if xs.len() == ss.len() => {
                         for (x, s) in xs.iter().zip(ss) {
-                            if !x.member(s)? {
+                            if !x.member(s, ord)? {
                                 return Ok(false);
                             }
                         }
@@ -798,8 +801,10 @@ impl CV {
 }
 
 /// Whether TLC's `a = b` stops with its error: on two kinds it does not compare, at the top
-/// or at a pair of members it reaches before the first that differ
-pub fn eq_stops(a: &CV, b: &CV) -> bool {
+/// or at a pair of members it reaches, in its order `ord`, before the first that differ.
+/// Where that order is not known, a pair that stops TLC is taken to stop it wherever it is,
+/// so the order never hides an error
+pub fn eq_stops(a: &CV, b: &CV, ord: &TlcOrder) -> bool {
     match clash(top_cv(a), top_cv(b)) {
         Some(Clash::Error) => return true,
         Some(Clash::Unequal) => return false,
@@ -812,17 +817,41 @@ pub fn eq_stops(a: &CV, b: &CV) -> bool {
             _ => true,
         },
         (CV::Sym(x), _) | (_, CV::Sym(x)) => java_set(x).is_some(),
-        (CV::Set(xs), CV::Set(ys)) => xs.len() == ys.len() && pairs_stop(xs.iter().zip(ys)),
+        (CV::Set(xs), CV::Set(ys)) => {
+            xs.len() == ys.len()
+                && ordered_stop(
+                    &xs.iter().collect::<Vec<_>>(),
+                    &ys.iter().collect::<Vec<_>>(),
+                    ord,
+                )
+        }
         _ => match (a.graph(), b.graph()) {
             (Some(g), Some(h)) if g.len() == h.len() => {
-                if pairs_stop(g.iter().zip(&h).map(|((k, _), (l, _))| (k, l))) {
+                let ks: Vec<&CV> = g.iter().map(|(k, _)| k).collect();
+                let ls: Vec<&CV> = h.iter().map(|(l, _)| l).collect();
+                if ordered_stop(&ks, &ls, ord) {
                     return true;
                 }
-                g.iter().zip(&h).all(|((k, _), (l, _))| k == l)
-                    && pairs_stop(g.iter().zip(&h).map(|((_, v), (_, w))| (v, w)))
+                if ks != ls {
+                    return false;
+                }
+                match ord.members(&ks) {
+                    Some(order) => pairs_stop(order.iter().map(|&i| (&g[i].1, &h[i].1)), ord),
+                    None => g.iter().zip(&h).any(|((_, v), (_, w))| eq_stops(v, w, ord)),
+                }
             }
             _ => false,
         },
+    }
+}
+
+/// Whether TLC stops comparing two equally long lists of a set's elements or a domain's
+/// keys, which it walks in its order `ord`; where either order is not known, any pair that
+/// would stop it counts
+fn ordered_stop(xs: &[&CV], ys: &[&CV], ord: &TlcOrder) -> bool {
+    match (ord.members(xs), ord.members(ys)) {
+        (Some(i), Some(j)) => pairs_stop(i.iter().zip(&j).map(|(&p, &q)| (xs[p], ys[q])), ord),
+        _ => xs.iter().any(|x| ys.iter().any(|y| eq_stops(x, y, ord))),
     }
 }
 
@@ -839,9 +868,9 @@ fn java_set(s: &Sym) -> Option<u8> {
 }
 
 /// Whether TLC stops comparing the pairs in order, which it does until two differ
-fn pairs_stop<'a>(pairs: impl Iterator<Item = (&'a CV, &'a CV)>) -> bool {
+fn pairs_stop<'a>(pairs: impl Iterator<Item = (&'a CV, &'a CV)>, ord: &TlcOrder) -> bool {
     for (p, q) in pairs {
-        if eq_stops(p, q) {
+        if eq_stops(p, q, ord) {
             return true;
         }
         if p != q {

@@ -871,6 +871,13 @@ fn load(
                     hidden,
                     origins,
                 });
+                // SANY wraps each copied body in one of the instance's own exactly where the
+                // instance substitutes, which it does for every constant and variable of the
+                // module it instantiates and the modules that module extends
+                let substitutes = group
+                    .iter()
+                    .any(|g| !g.constants.is_empty() || !g.variables.is_empty());
+                let mut wrapped: HashMap<String, Vec<String>> = x.wrapped_by.into_iter().collect();
                 // a bare INSTANCE's copies are this module's, whoever copied them before
                 if prefix.is_empty() {
                     m.copied_by.extend(
@@ -879,11 +886,20 @@ fn load(
                             .skip(subs)
                             .map(|d| (d.name.clone(), m.name.clone())),
                     );
+                    if substitutes {
+                        for d in x.defs.iter().skip(subs) {
+                            wrapped
+                                .entry(d.name.clone())
+                                .or_default()
+                                .push(m.name.clone());
+                        }
+                    }
                 } else {
                     m.copied_by.extend(x.copied_by);
                     m.named_copies
                         .extend(x.defs.iter().skip(subs).map(|d| d.name.clone()));
                 }
+                m.wrapped_by.extend(wrapped);
                 m.defs.extend(x.defs);
                 m.origins.extend(x.origins);
             }
@@ -1269,6 +1285,7 @@ fn rename_local_clashes(
         // each definition of either name keeps its own origin, so a scoped override finds it;
         // the module's own definitions have none
         let by = m.copied_by.remove(&x).or_else(|| m.copied_by.remove(&y));
+        let wrapped = m.wrapped_by.remove(&x).or_else(|| m.wrapped_by.remove(&y));
         // the definition renamed y is the named copy x was
         if m.named_copies.remove(&x) {
             m.named_copies.insert(y.clone());
@@ -1285,6 +1302,9 @@ fn rename_local_clashes(
                 m.origins.insert(n.clone(), o.1.clone());
                 if let Some(by) = &by {
                     m.copied_by.insert(n.clone(), by.clone());
+                }
+                if let Some(w) = &wrapped {
+                    m.wrapped_by.insert(n.clone(), w.clone());
                 }
             }
         }
@@ -1609,19 +1629,7 @@ fn check_tableau(
     if skip_liveness {
         return Ok(());
     }
-    let temporal: Vec<(&String, &Def)> = cfg
-        .properties
-        .iter()
-        .filter(|n| !startup_true.contains(n.as_str()))
-        .filter_map(|n| Some((n, g.cfg_def(n)?)))
-        .filter(|(_, d)| d.params.is_empty() && !g.boxed_state_preds(&d.body, &mut Vec::new()))
-        .collect();
-    if temporal
-        .iter()
-        .any(|(_, d)| liveness::Live::empty_forall(g, &d.body, &None))
-    {
-        return Err(Rejected::Tautology.into());
-    }
+    let temporal = temporal_properties(g, cfg, startup_true);
     let mut live = liveness::Live {
         classify: true,
         ..Default::default()
@@ -1634,6 +1642,42 @@ fn check_tableau(
         }
     }
     if whole && live.tautology() {
+        return Err(Rejected::Tautology.into());
+    }
+    Ok(())
+}
+
+/// The cfg's PROPERTYs TLC builds its tableau from: those it did not drop as TRUE at startup,
+/// taking no arguments and no `[]P` of a state predicate, which it checks as an invariant
+fn temporal_properties<'a>(
+    g: &Gen<'a>,
+    cfg: &'a cfg::Base,
+    startup_true: &HashSet<&str>,
+) -> Vec<(&'a String, &'a Def)> {
+    cfg.properties
+        .iter()
+        .filter(|n| !startup_true.contains(n.as_str()))
+        .filter_map(|n| Some((n, g.cfg_def(n)?)))
+        .filter(|(_, d)| d.params.is_empty() && !g.boxed_state_preds(&d.body, &mut Vec::new()))
+        .collect()
+}
+
+/// Refuses a PROPERTY as a tautology where TLC finds a `\A` over no values as it splits it
+/// while reading the cfg (`SpecProcessor.processConfigProps`), before it looks for a missing
+/// initial predicate or next-state action and before the tableau
+fn check_empty_forall(
+    g: &Gen,
+    cfg: &cfg::Base,
+    startup_true: &HashSet<&str>,
+    skip_liveness: bool,
+) -> Result<()> {
+    if skip_liveness {
+        return Ok(());
+    }
+    if temporal_properties(g, cfg, startup_true)
+        .iter()
+        .any(|(_, d)| liveness::Live::empty_forall(g, &d.body, &None))
+    {
         return Err(Rejected::Tautology.into());
     }
     Ok(())
@@ -2672,7 +2716,7 @@ fn front(args: &Args) -> Result<Front> {
     let mut sources = check_spec(args, &mut uses)?;
     let cfg::Cfg {
         base: mut cfg,
-        mut scoped_values,
+        scoped_values,
     } = parsed.lower()?;
     load(&sources, &name, &mut modules, &mut uses, &mut skipped)?;
     check_identity(&modules, &uses.identity)?;
@@ -2698,60 +2742,39 @@ fn front(args: &Args) -> Result<Front> {
             "the {what} {n} named in the cfg is LOCAL to a module the root extends, so TLC finds no such definition (\"specified in the configuration file is not defined in the specification\")"
         )));
     }
-    // TLC sets an unscoped value or `<-` on the root's declaration itself, which its lookup
-    // reads before the body a module-scoped one replaces, so the scoped one is shadowed
-    let unscoped: HashSet<&str> = cfg
+    // an unscoped value or `<-` sits on the root's declaration, which TLC's lookup reads
+    // before the body every module-scoped one sets, so the root reads it whatever those say
+    let unscoped: HashSet<String> = cfg
         .substitutions
         .iter()
-        .map(|(x, _)| x.as_str())
-        .chain(cfg.constants.iter().map(|(x, _)| x.as_str()))
+        .map(|(x, _)| x.clone())
+        .chain(cfg.constants.iter().map(|(x, _)| x.clone()))
         .collect();
-    let shadowed = |m: &str, x: &str| {
-        unscoped.contains(x)
-            && scopes
-                .root_node(x)
-                .is_some_and(|r| scopes.node(m, x) == Some(r))
-    };
-    let scoped = std::mem::take(&mut cfg.scoped_substitutions)
-        .into_iter()
-        .filter(|(m, x, _)| !shadowed(m, x))
-        .collect();
-    cfg.scoped_substitutions = last_scoped(&scopes, scoped, |(m, x, _)| (m.as_str(), x.as_str()))?;
-    // TLC applies every module-scoped substitution after every module-scoped value, so a
-    // substitution of the same declaration wins
-    let substituted: Vec<Option<subst::DeclId>> = cfg
-        .scoped_substitutions
+    let reached = body_overrides(&scopes, &scoped_values, &cfg.scoped_substitutions)?;
+    // the names of the root's scope whose definition a module-scoped override reaches, through
+    // any body it reads, and no unscoped one sets, which TLC checks on states rather than at
+    // startup
+    let root_overridden: HashSet<String> = reached
         .iter()
-        .map(|(m, x, _)| scopes.node(m, x))
-        .collect();
-    let values = std::mem::take(&mut scoped_values)
-        .into_iter()
-        .filter(|s| !shadowed(&s.module, &s.name))
-        .filter(|s| {
-            let node = scopes.node(&s.module, &s.name);
-            node.is_none() || !substituted.contains(&node)
+        .map(|(_, o)| o.name())
+        .filter(|x| !unscoped.contains(*x))
+        .filter(|x| {
+            let Some(id) = scopes.root_node(x) else {
+                return false;
+            };
+            let held = declaration_defs(&modules, &id);
+            if held.is_empty() {
+                return scopes
+                    .body(&name, x)
+                    .is_some_and(|b| reached.iter().any(|(l, _)| *l == b));
+            }
+            held.iter().any(|&(i, j)| {
+                body_layers(&modules[i], &modules[i].defs[j])
+                    .iter()
+                    .any(|l| reached.iter().any(|(w, _)| w == l))
+            })
         })
-        .collect();
-    scoped_values = last_scoped(&scopes, values, |s| (s.module.as_str(), s.name.as_str()))?;
-    drop(unscoped);
-    // a module-scoped override reaches the root's own definition only where both modules'
-    // scopes name the same declaration, as through EXTENDS; another module's definition of
-    // that name, such as an instance's, leaves the root's as it was written
-    let root_overridden: HashSet<String> = cfg
-        .scoped_substitutions
-        .iter()
-        .map(|(m, x, _)| (m.as_str(), x.as_str()))
-        .chain(
-            scoped_values
-                .iter()
-                .map(|s| (s.module.as_str(), s.name.as_str())),
-        )
-        .filter(|&(m, x)| {
-            scopes
-                .root_node(x)
-                .is_some_and(|r| scopes.node(m, x) == Some(r))
-        })
-        .map(|(_, x)| x.to_string())
+        .map(str::to_string)
         .collect();
     refuse_written_reads(&modules, &cfg, &root_overridden, &sources.levels)?;
     resolve_standard_substitutions(&mut modules, &scopes, &mut cfg, &uses.standard_defs)?;
@@ -2788,17 +2811,11 @@ fn front(args: &Args) -> Result<Front> {
                 "CONSTANT {x} <-[{m}] {y}: a module holds {m}'s {n} and another of that name (a LOCAL definition), which the generator cannot tell apart"
             );
         }
-        scope_subst(&mut modules, &scopes, m, x, y)?;
+        if scopes.node(m, x).is_none() {
+            bail!("CONSTANT {x} <-[{m}] {y}: {m} defines no {x}");
+        }
     }
     for s in &scoped_values {
-        // TLC lets the substitution override the value, in either order
-        if cfg
-            .scoped_substitutions
-            .iter()
-            .any(|(m, x, _)| *m == s.module && *x == s.name)
-        {
-            continue;
-        }
         // a module that did not load defines nothing, which its note explains
         if skipped.contains(&s.module) {
             bail!(
@@ -2817,8 +2834,19 @@ fn front(args: &Args) -> Result<Front> {
                 s.name
             );
         }
-        cfg::scope_value(&mut modules, &uses.instance_params, s).map_err(|e| eyre!(e))?;
     }
+    // the bodies the scoped overrides reach, read again from the substitutions as the passes
+    // above left them: a standard operator's is applied by `resolve_standard_substitutions`,
+    // a symbol the spec defines goes by its lowered name, and a built-in right side by the
+    // definition installed for it
+    let winners = body_overrides(&scopes, &scoped_values, &cfg.scoped_substitutions)?;
+    apply_body_overrides(
+        &mut modules,
+        &scopes,
+        &winners,
+        &uses.instance_params,
+        &unscoped,
+    )?;
     // a PROPERTY or INVARIANT naming a declared constant or a definition the cfg gives a
     // value: TLC checks it once, at startup, ignoring one equal to TRUE and refusing any
     // other value where it reaches the name. A `<-` for the constant wins over its value,
@@ -2895,7 +2923,7 @@ fn front(args: &Args) -> Result<Front> {
         // root extends keeps its body
         let held = scopes
             .root_node(n)
-            .map(|id| held_defs(&modules, &id, Overrides::Declaration))
+            .map(|id| declaration_defs(&modules, &id))
             .unwrap_or_default();
         let mut found = !held.is_empty();
         for (i, j) in held {
@@ -3203,6 +3231,7 @@ fn compile_staged(
     // ASSUMEs, as it does with no behavior at all
     let stateless = g.vars.is_empty() && cfg.spec.is_some();
     let startup_true = check_constant_properties(&g, &cfg, &held, &valued)?;
+    check_empty_forall(&g, &cfg, &startup_true, args.skip_liveness)?;
     let undefined = |what: &str, n: &str| {
         config_error(format!(
             "the {what} {n} named in the cfg is not defined in the spec"
@@ -5761,48 +5790,6 @@ fn check_symbol_spellings(cfg: &cfg::Base) -> Result<()> {
     Ok(())
 }
 
-/// Of the module-scoped overrides `items` that reach one declaration, the one TLC applies
-/// last: it applies them module by module, each after the modules it reads, as SANY finishes
-/// them, so the override scoped to the module that reads the others' wins, and of two scoped
-/// to one module the later. Two whose modules neither reads the other are refused, as only
-/// SANY's order of unrelated modules decides
-fn last_scoped<T>(
-    scopes: &subst::Scopes,
-    items: Vec<T>,
-    key: impl Fn(&T) -> (&str, &str),
-) -> Result<Vec<T>> {
-    let nodes: Vec<Option<subst::DeclId>> = items
-        .iter()
-        .map(|t| {
-            let (m, x) = key(t);
-            scopes.node(m, x)
-        })
-        .collect();
-    let mut keep = vec![true; items.len()];
-    for i in 0..items.len() {
-        for j in i + 1..items.len() {
-            if nodes[i].is_none() || nodes[i] != nodes[j] {
-                continue;
-            }
-            let ((a, x), (b, _)) = (key(&items[i]), key(&items[j]));
-            if a == b || scopes.reads(b, a) {
-                keep[i] = false;
-            } else if scopes.reads(a, b) {
-                keep[j] = false;
-            } else {
-                bail!(
-                    "the cfg overrides {x} in {a} and in {b}, which reach one definition: TLC applies the one scoped to the module SANY finishes last, which neither module reading the other leaves to SANY's order"
-                );
-            }
-        }
-    }
-    Ok(items
-        .into_iter()
-        .zip(keep)
-        .filter_map(|(t, k)| k.then_some(t))
-        .collect())
-}
-
 /// Refuses what TLC reads past a module-scoped override, by the definition's written body,
 /// which the generator's one table of definitions cannot hold beside the override: a name
 /// the cfg checks (INIT, an INVARIANT, ...), which TLC evaluates from its own body, and the
@@ -6055,32 +6042,19 @@ fn written_as(md: &Module, d: &Def) -> (String, String) {
     }
 }
 
-/// Which definitions an override of a declaration reaches
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Overrides {
-    /// An unscoped value or `<-`, which TLC sets on the declaration the root's scope names: the
-    /// definition that is that declaration, and no INSTANCE copy, which SANY declares apart
-    Declaration,
-    /// A module-scoped `<-[M]` or `= [M]`, which TLC sets on the declaration's body: the
-    /// definition and every INSTANCE copy sharing that body, a named instance's `I!Op`
-    /// included, a standard operator's too
-    Body,
-}
-
-/// (module index, definition index) of every loaded definition the override of declaration
-/// `id` reaches as `reach` says. None for a standard operator's declaration itself, which
-/// stands for an operator the generator implements, so the uses of it are what an override
-/// reaches; a named instance's copy of one is its definition `I!Op` (`standard_alias`)
-fn held_defs(modules: &[Module], id: &subst::DeclId, reach: Overrides) -> Vec<(usize, usize)> {
+/// (module index, definition index) of every loaded definition that is the declaration `id`,
+/// which an unscoped value or `<-` sets as TLC sets the root's declaration: the definition
+/// written as it, or the copy the bare INSTANCE of `id` made, and no named instance's copy,
+/// which SANY declares apart. None for a standard operator's declaration itself, which stands
+/// for an operator the generator implements
+fn declaration_defs(modules: &[Module], id: &subst::DeclId) -> Vec<(usize, usize)> {
     use subst::Node;
     let holds = |md: &Module, d: &Def| {
         let named = md.named_copies.contains(&d.name);
         let by = md.copied_by.get(&d.name);
         let (from, ok) = match &id.at {
-            Node::Written(e) => (e, reach == Overrides::Body || (!named && by.is_none())),
-            Node::Copied { by: b, from } => {
-                (from, by == Some(b) && (reach == Overrides::Body || !named))
-            }
+            Node::Written(e) => (e, !named && by.is_none()),
+            Node::Copied { by: b, from } => (from, by == Some(b) && !named),
         };
         ok && written_as(md, d) == (from.clone(), id.name.clone())
     };
@@ -6095,28 +6069,120 @@ fn held_defs(modules: &[Module], id: &subst::DeclId, reach: Overrides) -> Vec<(u
     held
 }
 
-/// Applies the cfg's `x <-[M] y` as TLC does, by overriding the declaration x names in M's
-/// scope: one M writes or reaches through EXTENDS is shared by every module that reaches it
-/// and by every INSTANCE copy of it, and one a bare INSTANCE copied is that copy's alone. A
-/// declaration no loaded definition holds, such as a standard Len, is read as y wherever a
-/// module sharing it names it, ASSUMEs included
-fn scope_subst(
+/// A module-scoped override of the cfg, which TLC sets on the body of the definition it names
+/// in its module's scope (`SpecProcessor.processSpec`)
+#[derive(Clone, Debug)]
+enum BodyOverride {
+    /// `x = [M]v`, read through the constant `cfg::value_name(M, x)`
+    Value(cfg::ScopedValue),
+    /// `x <-[M] y`
+    Subst {
+        module: String,
+        name: String,
+        by: String,
+    },
+}
+
+impl BodyOverride {
+    fn module(&self) -> &str {
+        match self {
+            Self::Value(v) => &v.module,
+            Self::Subst { module, .. } => module,
+        }
+    }
+
+    fn name(&self) -> &str {
+        match self {
+            Self::Value(v) => &v.name,
+            Self::Subst { name, .. } => name,
+        }
+    }
+}
+
+/// The override each body holds once TLC has applied the cfg's module-scoped ones, in its
+/// order: every value, then every substitution, each kind module by module in SANY's order,
+/// which finishes a module after those it reads, so a later one on the same body replaces an
+/// earlier one whatever the cfg's order. Two on one body from modules neither of which reads
+/// the other are refused, as only SANY's order of unrelated modules decides. The cfg's
+/// entries are one per module and name already (`cfg::last_by`)
+fn body_overrides(
+    scopes: &subst::Scopes,
+    values: &[cfg::ScopedValue],
+    substs: &[(String, String, String)],
+) -> Result<Vec<(subst::DeclId, BodyOverride)>> {
+    let entries = values
+        .iter()
+        .map(|v| BodyOverride::Value(v.clone()))
+        .chain(substs.iter().map(|(m, x, y)| BodyOverride::Subst {
+            module: m.clone(),
+            name: x.clone(),
+            by: y.clone(),
+        }));
+    let mut held: Vec<(subst::DeclId, BodyOverride)> = Vec::new();
+    for o in entries {
+        let (m, x) = (o.module(), o.name());
+        // a name the module's scope does not hold is reported where it is applied
+        let layer = scopes.body(m, x).unwrap_or_else(|| subst::DeclId {
+            name: x.to_string(),
+            at: subst::Node::Written(m.to_string()),
+        });
+        let Some(k) = held.iter().position(|(l, _)| *l == layer) else {
+            held.push((layer, o));
+            continue;
+        };
+        let before = &held[k].1;
+        let replaces = match (before, &o) {
+            (BodyOverride::Value(_), BodyOverride::Subst { .. }) => true,
+            _ if scopes.reads(m, before.module()) => true,
+            _ if scopes.reads(before.module(), m) => false,
+            _ => bail!(
+                "the cfg overrides {x} in {} and in {m}, which reach one definition: TLC applies the one scoped to the module SANY finishes last, which neither module reading the other leaves to SANY's order",
+                before.module()
+            ),
+        };
+        if replaces {
+            held[k].1 = o;
+        }
+    }
+    Ok(held)
+}
+
+/// The bodies the definition `d` of module `md` reads, outermost first: one a substituting
+/// bare INSTANCE wrapped it in, each such INSTANCE's in turn, then the one its module wrote.
+/// TLC's lookup takes the override of the first that holds one
+fn body_layers(md: &Module, d: &Def) -> Vec<subst::DeclId> {
+    let (from, name) = written_as(md, d);
+    let mut layers = vec![subst::DeclId {
+        name: name.clone(),
+        at: subst::Node::Written(from.clone()),
+    }];
+    for by in md.wrapped_by.get(&d.name).into_iter().flatten() {
+        layers.push(subst::DeclId {
+            name: name.clone(),
+            at: subst::Node::Copied {
+                by: by.clone(),
+                from: from.clone(),
+            },
+        });
+    }
+    layers.reverse();
+    layers
+}
+
+/// Applies the cfg's module-scoped overrides as TLC holds them (`body_overrides`): each
+/// definition reads the override of the outermost body it reads that holds one, so one
+/// scoped to a module reaches every module and INSTANCE copy sharing that body, a named
+/// instance's `I!Op` included. A body no loaded definition holds, such as a standard
+/// operator's, is read as the substitution wherever a module sharing its declaration names
+/// it, ASSUMEs included, unless an unscoped override of that declaration, which TLC's lookup
+/// reads first, holds it
+fn apply_body_overrides(
     modules: &mut [Module],
     scopes: &subst::Scopes,
-    m: &str,
-    x: &str,
-    y: &str,
+    winners: &[(subst::DeclId, BodyOverride)],
+    instance_params: &HashMap<(String, String), usize>,
+    unscoped: &HashSet<String>,
 ) -> Result<()> {
-    use std::rc::Rc;
-    use warpspec_syntax::lower::Def;
-    let Some(id) = scopes.node(m, x) else {
-        bail!("CONSTANT {x} <-[{m}] {y}: {m} defines no {x}");
-    };
-    let from = match &id.at {
-        subst::Node::Written(e) | subst::Node::Copied { from: e, .. } => e,
-    };
-    let standard = scopes.standard_module(from);
-    let held = held_defs(modules, &id, Overrides::Body);
     let replace = |d: &Def, body| {
         Rc::new(Def {
             name: d.name.clone(),
@@ -6125,27 +6191,105 @@ fn scope_subst(
             body,
         })
     };
-    for (i, j) in held {
-        let d = modules[i].defs[j].clone();
-        if d.params.iter().any(|p| p == y) {
-            bail!("CONSTANT {x} <-[{m}] {y}: {} binds {y} itself", d.name);
+    let mut applied = vec![false; winners.len()];
+    for md in modules.iter_mut() {
+        for j in 0..md.defs.len() {
+            let d = md.defs[j].clone();
+            let layers = body_layers(md, &d);
+            let Some(k) = layers
+                .iter()
+                .find_map(|l| winners.iter().position(|(w, _)| w == l))
+            else {
+                continue;
+            };
+            applied[k] = true;
+            let body = match &winners[k].1 {
+                BodyOverride::Value(v) => {
+                    // a definition of a parameterized instance `P(a, b)!X` takes a and b first
+                    let leading = instance_params
+                        .get(&(md.name.clone(), d.name.clone()))
+                        .copied()
+                        .unwrap_or(0);
+                    if d.params.len() != leading {
+                        bail!(
+                            "CONSTANT {} = [{}]: {} takes arguments, so it cannot be given a value",
+                            v.name,
+                            v.module,
+                            d.name
+                        );
+                    }
+                    Ast::Ident(cfg::value_name(&v.module, &v.name))
+                }
+                BodyOverride::Subst { module, name, by } => {
+                    if d.params.iter().any(|p| p == by) {
+                        bail!(
+                            "CONSTANT {name} <-[{module}] {by}: {} binds {by} itself",
+                            d.name
+                        );
+                    }
+                    if d.params.is_empty() {
+                        Ast::Ident(by.clone())
+                    } else {
+                        Ast::Apply(
+                            by.clone(),
+                            d.params.iter().map(|p| Ast::Ident(p.clone())).collect(),
+                        )
+                    }
+                }
+            };
+            md.defs[j] = replace(&d, body);
         }
-        let body = if d.params.is_empty() {
-            Ast::Ident(y.to_string())
-        } else {
-            Ast::Apply(
-                y.to_string(),
-                d.params.iter().map(|p| Ast::Ident(p.clone())).collect(),
-            )
+    }
+    for ((layer, o), applied) in winners.iter().zip(applied) {
+        let from = match &layer.at {
+            subst::Node::Written(e) | subst::Node::Copied { from: e, .. } => e,
         };
-        modules[i].defs[j] = replace(&d, body);
+        match o {
+            BodyOverride::Value(v) if !applied => {
+                bail!(
+                    "CONSTANT {} = [{}]: no loaded module {} defines {}",
+                    v.name,
+                    v.module,
+                    v.module,
+                    v.name
+                );
+            }
+            BodyOverride::Subst { module, name, by } if scopes.standard_module(from) => {
+                let Some(id) = scopes.node(module, name) else {
+                    continue;
+                };
+                // the root's lookup reads its declaration's unscoped override first
+                if unscoped.contains(name) && scopes.root_node(name).as_ref() == Some(&id) {
+                    continue;
+                }
+                rename_standard_uses(modules, scopes, &id, module, name, by)?;
+            }
+            _ => {}
+        }
     }
-    // a standard operator's own declaration is no definition, so its uses are renamed in
-    // every module sharing it, beside the named instances' copies above
-    if !standard {
-        return Ok(());
-    }
-    let sharing = scopes.sharing(&id);
+    Ok(())
+}
+
+/// Renames the uses of the standard operator `x` in every module sharing its declaration `id`
+/// to `y`, as `x <-[m] y` makes TLC read y there: a standard operator's own declaration is no
+/// definition, so its uses are what the override reaches
+fn rename_standard_uses(
+    modules: &mut [Module],
+    scopes: &subst::Scopes,
+    id: &subst::DeclId,
+    m: &str,
+    x: &str,
+    y: &str,
+) -> Result<()> {
+    let replace = |d: &Def, body| {
+        Rc::new(Def {
+            name: d.name.clone(),
+            params: d.params.clone(),
+            op_arity: d.op_arity.clone(),
+            body,
+        })
+    };
+    let sharing = scopes.sharing(id);
     let err = |w: String| eyre!("CONSTANT {x} <-[{m}] {y}: {w}");
     for md in modules.iter_mut() {
         for j in 0..md.defs.len() {
@@ -8417,20 +8561,6 @@ mod tests {
                 ],
                 behavior,
                 "Multiply-defined symbol 'P",
-            ),
-            // TLC gives M's Val, which M takes from N, the value
-            (
-                "inherited",
-                &[
-                    (
-                        "Main",
-                        "EXTENDS M\nVARIABLE x\nInit == x = Val\nNext == UNCHANGED x",
-                    ),
-                    ("M", "EXTENDS N"),
-                    ("N", "Val == 0"),
-                ],
-                "CONSTANT Val = [M]1\nINIT Init\nNEXT Next\n",
-                "M does not define Val itself",
             ),
             (
                 "dupwith",

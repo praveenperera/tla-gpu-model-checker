@@ -724,3 +724,171 @@ fn the_specification_is_read_in_tlc_order() {
         }
     }
 }
+
+/// A module whose named instance of Helper reads Helper's `K` through a body of its own
+const NAMED_K: &str = "---- MODULE M ----\nEXTENDS Helper, Naturals\nI == INSTANCE Helper\nVARIABLE x\nTwo == 2\nThree == 3\nInit == x = 0\nNext == x' = I!K\nInv == x # 3\n====\n";
+
+/// TLC: an unscoped override sits on the root's declaration of `K`, while a scoped one
+/// replaces the body Helper wrote, which `I!K` reads, so `x` becomes 3 and `Inv` fails on
+/// the second state (exit 12), whichever form each override takes
+#[test]
+fn an_unscoped_override_leaves_a_named_instance_its_scoped_body() {
+    let helper = "---- MODULE Helper ----\nK == 1\n====\n";
+    for subs in [
+        "CONSTANT K <- Two\nCONSTANT K <-[Helper] Three\n",
+        "CONSTANT K = 2\nCONSTANT K <-[Helper] Three\n",
+        "CONSTANT K = 2\nCONSTANT K = [Helper] 3\n",
+    ] {
+        let cfg = format!("INIT Init\nNEXT Next\nINVARIANT Inv\n{subs}");
+        for b in BACKENDS {
+            for (at, (code, v)) in check_modes(NAMED_K, &cfg, &[("Helper", helper)], b) {
+                assert_eq!(code, Some(12), "{subs} on {at}: {v}");
+                assert_eq!(v["violation"]["property"], "Inv", "{subs} on {at}: {v}");
+                assert_eq!(xs(&v), [0, 3], "{subs} on {at}: {v}");
+            }
+        }
+    }
+}
+
+/// TLC: Mid's bare `INSTANCE Base` shares Base's body of `K`, and TLC applies scoped
+/// overrides module by module, Base before Mid, which reads it, so `K <-[Mid] B` wins over
+/// `K <-[Base] A` in either cfg order; `x` becomes 2 and `Inv` fails on the second state
+/// (exit 12)
+#[test]
+fn scoped_overrides_of_one_body_follow_module_order() {
+    let base = "---- MODULE Base ----\nK == 0\n====\n";
+    let mid = "---- MODULE Mid ----\nINSTANCE Base\n====\n";
+    let tla = "---- MODULE M ----\nEXTENDS Base, Naturals\nI == INSTANCE Mid\nVARIABLE x\nA == 1\nB == 2\nInit == x = 0\nNext == x' = I!K\nInv == x # 2\n====\n";
+    for subs in [
+        "CONSTANT K <-[Base] A\nCONSTANT K <-[Mid] B\n",
+        "CONSTANT K <-[Mid] B\nCONSTANT K <-[Base] A\n",
+    ] {
+        let cfg = format!("INIT Init\nNEXT Next\nINVARIANT Inv\n{subs}");
+        for b in BACKENDS {
+            for (at, (code, v)) in check_modes(tla, &cfg, &[("Base", base), ("Mid", mid)], b) {
+                assert_eq!(code, Some(12), "{subs} on {at}: {v}");
+                assert_eq!(v["violation"]["property"], "Inv", "{subs} on {at}: {v}");
+                assert_eq!(xs(&v), [0, 2], "{subs} on {at}: {v}");
+            }
+        }
+    }
+}
+
+/// TLC keeps the cfg's overrides in tables keyed by module and name, so a repeated scoped
+/// entry replaces the one before it before any is checked: `Next <-[M] Missing` is gone and
+/// the check passes (exit 0, 1 distinct, 2 generated)
+#[test]
+fn a_repeated_scoped_entry_keeps_the_last() {
+    let tla = "---- MODULE M ----\nEXTENDS Naturals, TLC\nVARIABLE x\nInit == x = 0\nNext == UNCHANGED x\nA == x' = 1\nInv == x = 0\n====\n";
+    let cfg =
+        "INIT Init\nNEXT Next\nCONSTANT Next <-[M] Missing\nCONSTANT Next <-[M] A\nINVARIANT Inv\n";
+    for b in BACKENDS {
+        for (at, r) in check_modes(tla, cfg, &[], b) {
+            assert_ok(r, 1, 2, &at);
+        }
+    }
+}
+
+/// TLC reads the PROPERTYs before it looks for a next-state relation, so a SPECIFICATION
+/// with none stops on the PROPERTY's `\A` over no values first (exit 77)
+#[test]
+fn an_empty_property_domain_comes_before_a_missing_next() {
+    let tla = "---- MODULE M ----\nEXTENDS Naturals, TLC\nVARIABLE x\nInit == x = 0\nNext == UNCHANGED x\nSpec == Init /\\ TRUE\nP == \\A i \\in {} : <>(x = i)\n====\n";
+    for b in BACKENDS {
+        let (code, v) = check(tla, "SPECIFICATION Spec\nPROPERTY P\n", None, b);
+        assert_eq!(code, Some(77), "{b}: {v}");
+        assert_eq!(v["trace"], Value::Null, "{b}: {v}");
+    }
+}
+
+/// TLC compares two records' fields in the order it interned their names, here `zFirst`
+/// before `aSecond`: where `zFirst` differs first it never compares `TRUE` with `0` and the
+/// check passes (exit 0, 1 distinct, 2 generated); where `zFirst` holds `TRUE` it stops
+/// there, in an ASSUME (exit 10) and in an invariant (exit 75)
+#[test]
+fn record_membership_compares_fields_in_tlc_order() {
+    let head = "---- MODULE M ----\nEXTENDS Naturals, TLC\nVARIABLE x\n";
+    let set = "{[zFirst |-> 0, aSecond |-> 0]}";
+    let differs = "[zFirst |-> 1, aSecond |-> TRUE]";
+    let stops = "[zFirst |-> TRUE, aSecond |-> 1]";
+    let assume = |r: &str| {
+        format!("{head}Init == x = 0\nNext == UNCHANGED x\nASSUME {r} \\notin {set}\n====\n")
+    };
+    let inv = |r: &str| {
+        format!("{head}Init == x = {r}\nNext == UNCHANGED x\nInv == x \\notin {set}\n====\n")
+    };
+    let plain = "INIT Init\nNEXT Next\n";
+    let checked = "INIT Init\nNEXT Next\nINVARIANT Inv\n";
+    for b in BACKENDS {
+        for (at, r) in check_modes(&assume(differs), plain, &[], b) {
+            assert_ok(r, 1, 2, &format!("ASSUME {at}"));
+        }
+        for (at, r) in check_modes(&inv(differs), checked, &[], b) {
+            assert_ok(r, 1, 2, &format!("invariant {at}"));
+        }
+        for (at, (code, v)) in check_modes(&assume(stops), plain, &[], b) {
+            assert_eq!(code, Some(10), "ASSUME {at}: {v}");
+            assert_eq!(v["trace"], Value::Null, "ASSUME {at}: {v}");
+        }
+        for (at, (code, v)) in check_modes(&inv(stops), checked, &[], b) {
+            assert_eq!(code, Some(75), "invariant {at}: {v}");
+            assert_eq!(v["error"]["invariant"], "Inv", "invariant {at}: {v}");
+            assert_eq!(
+                v["trace"].as_array().map(Vec::len),
+                Some(1),
+                "invariant {at}: {v}"
+            );
+        }
+    }
+}
+
+/// TLC holds a set enumeration it cannot sort as the spec wrote it and tests membership by
+/// comparing with each member in that order: `<<0, 0>>` is found before `<<TRUE, 0>>` stops
+/// it (exit 0, 1 distinct, 2 generated) but not after (exit 75); a liveness `\A` binding
+/// `S` to `{1, "a"}` finds `1` first (exit 0, 2 distinct, 3 generated) while `{"a", 1}`
+/// stops it building the tableau (exit 255)
+#[test]
+fn membership_in_an_unsorted_enumeration_follows_its_order() {
+    let inv = |set: &str| {
+        format!(
+            "---- MODULE M ----\nEXTENDS Naturals, TLC\nVARIABLE x\nInit == x = 0\nNext == UNCHANGED x\nInv == <<x, 0>> \\in {set}\n====\n"
+        )
+    };
+    let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\n";
+    let live = |set: &str| {
+        format!(
+            "---- MODULE M ----\nVARIABLE x\nSpec == x = FALSE /\\ [][x' = ~x]_x\nLive == \\A S \\in {{{set}}} : <>(1 \\in S)\n====\n"
+        )
+    };
+    let live_cfg = "SPECIFICATION Spec\nPROPERTY Live\n";
+    for b in BACKENDS {
+        for (at, r) in check_modes(&inv("{<<0, 0>>, <<TRUE, 0>>}"), cfg, &[], b) {
+            assert_ok(r, 1, 2, &at);
+        }
+        for (at, (code, v)) in check_modes(&inv("{<<TRUE, 0>>, <<0, 0>>}"), cfg, &[], b) {
+            assert_eq!(code, Some(75), "{at}: {v}");
+            assert_eq!(v["error"]["invariant"], "Inv", "{at}: {v}");
+            assert_eq!(xs(&v), [0], "{at}: {v}");
+        }
+        assert_ok(check(&live("{1, \"a\"}"), live_cfg, None, b), 2, 3, b);
+        let (code, v) = check(&live("{\"a\", 1}"), live_cfg, None, b);
+        assert_eq!(code, Some(255), "{b}: {v}");
+    }
+}
+
+/// TLC: `Val = [Mid]1` gives the value to the body Mid reads through EXTENDS, the one Base
+/// wrote and the root shares, so `x` starts at 1 and `Inv` fails on the first state (exit 12)
+#[test]
+fn a_scoped_value_reaches_the_body_its_module_extends() {
+    let base = "---- MODULE Base ----\nVal == 0\n====\n";
+    let mid = "---- MODULE Mid ----\nEXTENDS Base\n====\n";
+    let tla = "---- MODULE M ----\nEXTENDS Mid\nVARIABLE x\nInit == x = Val\nNext == UNCHANGED x\nInv == x = 0\n====\n";
+    let cfg = "CONSTANT Val = [Mid]1\nINIT Init\nNEXT Next\nINVARIANT Inv\n";
+    for b in BACKENDS {
+        for (at, (code, v)) in check_modes(tla, cfg, &[("Base", base), ("Mid", mid)], b) {
+            assert_eq!(code, Some(12), "{at}: {v}");
+            assert_eq!(v["violation"]["property"], "Inv", "{at}: {v}");
+            assert_eq!(xs(&v), [1], "{at}: {v}");
+        }
+    }
+}

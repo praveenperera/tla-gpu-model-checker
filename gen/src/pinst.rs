@@ -248,6 +248,7 @@ pub fn expand(inst: &Instance, ps: &[String], group: &[Module]) -> Result<Expand
         assumes: vec![],
         origins: x.origins,
         copied_by: x.copied_by,
+        wrapped_by: x.wrapped_by,
     })
 }
 

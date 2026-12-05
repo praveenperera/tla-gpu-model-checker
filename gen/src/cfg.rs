@@ -9,7 +9,6 @@
 //! arguments no entry names is an error
 
 use color_eyre::eyre::{Result, eyre};
-use std::collections::HashMap;
 use std::path::Path;
 use std::rc::Rc;
 use warpspec_syntax::cfg::{self as syntax, Constant, Name};
@@ -147,17 +146,18 @@ fn tables(c: &syntax::Config) -> Result<Vec<Table>> {
     Ok(tables)
 }
 
-/// The cfg's `X = v` entries with only the last for each name, which TLC keeps as it reads
-/// them one after another into one table
-fn last_values(values: impl Iterator<Item = (String, Value)>) -> Vec<(String, Value)> {
-    let values: Vec<_> = values.collect();
-    let later = |i: usize, n: &str| values[i + 1..].iter().any(|(m, _)| m == n);
-    values
-        .iter()
-        .enumerate()
-        .filter(|(i, (n, _))| !later(*i, n))
-        .map(|(_, x)| x.clone())
-        .collect()
+/// The cfg's entries of one of TLC's override tables with only the last for each key, which
+/// TLC keeps as it reads them one after another into that table: the values `X = v` and the
+/// substitutions `X <- Y` by name, and each module's `X = [M]v` and `X <-[M] Y` by module and
+/// name. The later entry keeps its place, so what TLC never holds is never checked
+fn last_by<T, K: PartialEq>(entries: impl Iterator<Item = T>, key: impl Fn(&T) -> K) -> Vec<T> {
+    let mut out: Vec<T> = Vec::new();
+    for e in entries {
+        let k = key(&e);
+        out.retain(|o| key(o) != k);
+        out.push(e);
+    }
+    out
 }
 
 fn from_config(c: syntax::Config) -> Result<Cfg, String> {
@@ -197,12 +197,16 @@ fn from_config(c: syntax::Config) -> Result<Cfg, String> {
             spec: c.specification.as_ref().map(s),
             init: c.init.as_ref().map(s),
             next: c.next.as_ref().map(s),
-            constants: last_values(c.values().map(|(n, v)| (s(n), v.clone()))),
-            substitutions: c.replacements().map(|(x, y)| (s(x), s(y))).collect(),
-            scoped_substitutions: c
-                .scoped_replacements()
-                .map(|(m, x, y)| (s(m), s(x), s(y)))
-                .collect(),
+            constants: last_by(c.values().map(|(n, v)| (s(n), v.clone())), |(n, _)| {
+                n.clone()
+            }),
+            substitutions: last_by(c.replacements().map(|(x, y)| (s(x), s(y))), |(x, _)| {
+                x.clone()
+            }),
+            scoped_substitutions: last_by(
+                c.scoped_replacements().map(|(m, x, y)| (s(m), s(x), s(y))),
+                |(m, x, _)| (m.clone(), x.clone()),
+            ),
             tables: Vec::new(),
             invariants: names(&c.invariants),
             properties: names(&c.properties),
@@ -214,14 +218,14 @@ fn from_config(c: syntax::Config) -> Result<Cfg, String> {
             postconditions: names(&c.postconditions),
             check_deadlock: c.check_deadlock(),
         },
-        scoped_values: c
-            .scoped_values()
-            .map(|(m, x, v)| ScopedValue {
+        scoped_values: last_by(
+            c.scoped_values().map(|(m, x, v)| ScopedValue {
                 module: s(m),
                 name: s(x),
                 value: v.clone(),
-            })
-            .collect(),
+            }),
+            |v| (v.module.clone(), v.name.clone()),
+        ),
     })
 }
 
@@ -311,69 +315,6 @@ pub fn install_builtin_subst(modules: &mut [Module], x: &str, y: &str) -> Option
         }));
     }
     Some(name)
-}
-
-/// Replaces the body of module `s.module`'s definition `s.name`, in every module that
-/// extends or instantiates it, by a read of the constant `value_name(..)`. M must define the
-/// name without parameters, as TLC requires; `instance_params` gives, by (module, definition),
-/// how many leading parameters a definition takes from parameterized instances
-pub fn scope_value(
-    modules: &mut [Module],
-    instance_params: &HashMap<(String, String), usize>,
-    s: &ScopedValue,
-) -> Result<(), String> {
-    let (m, x) = (&s.module, &s.name);
-    let mut found = false;
-    for md in modules.iter_mut() {
-        for d in md.defs.iter_mut() {
-            let ours = match md.origins.get(&d.name) {
-                Some((om, on)) => om == m && on == x,
-                None => md.name == *m && d.name == *x,
-            };
-            if !ours {
-                continue;
-            }
-            // a definition of a parameterized instance `P(a, b)!X` takes a and b first
-            let leading = instance_params
-                .get(&(md.name.clone(), d.name.clone()))
-                .copied()
-                .unwrap_or(0);
-            if d.params.len() != leading {
-                return Err(format!(
-                    "CONSTANT {x} = [{m}]: {} takes arguments, so it cannot be given a value",
-                    d.name
-                ));
-            }
-            found = true;
-            *d = Rc::new(Def {
-                name: d.name.clone(),
-                params: d.params.clone(),
-                op_arity: d.op_arity.clone(),
-                body: Ast::Ident(value_name(m, x)),
-            });
-        }
-    }
-    if !found {
-        let loaded = modules
-            .iter()
-            .any(|md| md.name == *m || md.origins.values().any(|(om, _)| om == m));
-        let elsewhere = modules.iter().any(|md| {
-            md.defs.iter().any(|d| match md.origins.get(&d.name) {
-                Some((_, on)) => on == x,
-                None => d.name == *x,
-            })
-        });
-        // TLC also reaches a definition M takes from a module it extends or instantiates,
-        // which the definitions' origins do not tell apart from that module's own
-        return Err(if loaded && elsewhere {
-            format!(
-                "CONSTANT {x} = [{m}]: {m} does not define {x} itself; a value for a definition {m} takes from another module is not supported"
-            )
-        } else {
-            format!("CONSTANT {x} = [{m}]: no loaded module {m} defines {x}")
-        });
-    }
-    Ok(())
 }
 
 #[cfg(test)]

@@ -31,6 +31,26 @@ const fn case(args: &'static [&'static str], exit: i32) -> Case {
 /// directory holds no such file
 const CASES: &[Case] = &[
     case(&["cli/tests/specs/tlc/Counter"], 0),
+    // TLC scans a set enumeration it cannot sort as written: it meets 1 before "a" here, and
+    // stops on the member before the one it seeks in the next three
+    case(&["cli/tests/specs/tlc/MixedMember"], 0),
+    case(&["cli/tests/specs/tlc/MixedStartup"], 10),
+    case(
+        &[
+            "-config",
+            "M.cfg",
+            "cli/tests/specs/tlc/cases/mixed_state/M",
+        ],
+        75,
+    ),
+    case(
+        &[
+            "-config",
+            "M.cfg",
+            "cli/tests/specs/tlc/cases/typed_model_order/M",
+        ],
+        75,
+    ),
     case(
         &[
             "-config",
@@ -1932,8 +1952,7 @@ fn exit_as_tlc_does(cases: &[Case]) {
 
 /// Specs TLC stops on, or checks, in a way warpspec cannot reproduce, which it refuses as
 /// unsupported rather than check: a call the cfg's substitution makes endless, `AssertError`, whose Java catches the error of
-/// its argument, membership in a set of mixed kinds, which TLC scans in the order the spec
-/// wrote it, a `TLCGet` key warpspec does not compute before checking, and a definition TLC
+/// its argument, a `TLCGet` key warpspec does not compute before checking, and a definition TLC
 /// reads as written past the cfg's module-scoped override of it, or a `<-` whose right side
 /// is overridden too (TLC exits 12, or 75 for `cfg_name_scoped_level`)
 #[test]
@@ -1945,10 +1964,6 @@ fn refuses_errors_it_cannot_reproduce() {
             "AssertErrorArg",
             "TLCExt!AssertError is implemented by TLC in Java",
         ),
-        ("MixedMember", "MixedMember", "depends on the order"),
-        ("MixedStartup", "MixedStartup", "depends on the order"),
-        ("M", "cases/mixed_state/M", "depends on the order"),
-        ("M", "cases/typed_model_order/M", "depends on the order"),
         ("M", "cases/rhs_cfg_value/M", "also overrides"),
         ("M", "cases/rhs_scoped_override/M", "also overrides"),
         ("M", "cases/cfg_name_written_body/M", "by its written body"),

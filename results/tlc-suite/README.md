@@ -10,13 +10,13 @@ The classes of `CyclicRedefineOp`, `FingerprintExceptionNext`, `EmptySubsetEq`, 
 
 | Class | Models |
 |---|---:|
-| match | 320 |
-| expected_unsupported | 213 |
+| match | 321 |
+| expected_unsupported | 212 |
 | mismatch | 35 |
 | timeout | 11 |
 | **total** | **579** |
 
-593 cfgs are in the directory; 14 have no spec to pair with and are left out. Of the expected_unsupported models, warpspec refuses 211 at generation (exit 1) and stops 2 on its own encoding's overflow (exit 75) where TLC raised no evaluation error; no run lacked a verdict (harness_error).
+593 cfgs are in the directory; 14 have no spec to pair with and are left out. Of the expected_unsupported models, warpspec refuses 210 at generation (exit 1) and stops 2 on its own encoding's overflow (exit 75) where TLC raised no evaluation error; no run lacked a verdict (harness_error).
 
 ## Mismatches
 

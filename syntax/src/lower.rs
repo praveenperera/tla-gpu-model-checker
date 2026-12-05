@@ -263,6 +263,11 @@ pub struct Module {
     /// module holding the copy: the module whose bare INSTANCE made the copy, which a cfg
     /// override scoped `<-[M]` to that module reaches; empty after [`lower`]
     pub copied_by: HashMap<String, String>,
+    /// For a definition INSTANCE copies brought in: the modules whose bare INSTANCE with
+    /// substitutions wrapped its body in a body of its own, innermost first, which a cfg
+    /// override scoped `<-[M]` to such a module sets apart from the body it wraps; a bare
+    /// INSTANCE without substitutions shares the body it copies; empty after [`lower`]
+    pub wrapped_by: HashMap<String, Vec<String>>,
     /// The definitions a named INSTANCE (`I == INSTANCE M`) copied in, `I!Op`, each a
     /// declaration of its own: a cfg override scoped `<-[M]` replaces the body it shares with
     /// M's `Op`, and so reaches it, while an unscoped one, set on the root's declaration,

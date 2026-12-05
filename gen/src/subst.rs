@@ -56,6 +56,9 @@ struct Sym {
     /// no module extending or instantiating that one sees it
     local: bool,
     node: Node,
+    /// The body the declaration has, which a scoped override sets: its own where it is
+    /// written or a substituting bare INSTANCE wrapped it, else the body it copied
+    body: Node,
 }
 
 /// The names a module sees, by name
@@ -112,6 +115,7 @@ impl<'a> Scopes<'a> {
             let Some(scope) = self.scope(from) else {
                 return;
             };
+            let substitutes = scope.values().any(|s| s.kind != Kind::Definition);
             for (n, sym) in scope.iter() {
                 let mut sym = sym.clone();
                 if sym.local {
@@ -122,13 +126,18 @@ impl<'a> Scopes<'a> {
                     if sym.kind != Kind::Definition {
                         continue;
                     }
-                    let from = match sym.node {
-                        Node::Written(w) | Node::Copied { from: w, .. } => w,
+                    let from = match &sym.node {
+                        Node::Written(w) | Node::Copied { from: w, .. } => w.clone(),
                     };
                     sym.node = Node::Copied {
                         by: m.to_string(),
-                        from,
+                        from: from.clone(),
                     };
+                    // SANY wraps the copied body in one of the instance's own only where the
+                    // instance substitutes a constant or variable of the module it reads
+                    if substitutes {
+                        sym.body = sym.node.clone();
+                    }
                     sym.local = local;
                 }
                 out.entry(n.clone()).or_insert(sym);
@@ -158,6 +167,7 @@ impl<'a> Scopes<'a> {
                     standard,
                     local: local.contains(n),
                     node: Node::Written(m.to_string()),
+                    body: Node::Written(m.to_string()),
                 },
             );
         };
@@ -308,6 +318,19 @@ impl Scopes<'_> {
     pub fn node(&self, m: &str, x: &str) -> Option<DeclId> {
         let scope = self.scope(m)?;
         decl(&scope, x)
+    }
+
+    /// The body the definition `x` names in module `m`'s scope has, which `x <-[m] y` and
+    /// `x = [m]v` set: shared with every declaration copying it, and wrapped apart by a
+    /// substituting bare INSTANCE
+    pub fn body(&self, m: &str, x: &str) -> Option<DeclId> {
+        let scope = self.scope(m)?;
+        entry(&scope, x)
+            .filter(|(_, s)| s.kind == Kind::Definition)
+            .map(|(n, s)| DeclId {
+                name: n.clone(),
+                at: s.body.clone(),
+            })
     }
 
     /// Whether module `a` reads module `b`, through EXTENDS and INSTANCE at any depth: SANY

@@ -84,7 +84,7 @@ EmptyOrderOfSolutions	EmptyOrderOfSolutions.tla	77			77	error:tautology			match	
 EmptySetEqAssume	EmptySetEqAssume.tla	0	0	0	1	stopped:generation			expected_unsupported	unsupported: the generator cannot evaluate the ASSUME at line 44, col 8 to line 44, col 26 of module EmptySetEqAssume (cannot enumerate the infinite set Nat), a	0.02	0.04
 EmptySetEqStates	EmptySetEqStates.tla	0	4	38	1	stopped:generation			expected_unsupported	no `x \in S` or `x \subseteq S` conjunct in an invariant to take its type from, and inferring from Init failed: x: Init gives it a set with no finite listing	0.01	0.01
 EmptySetEqStatesRcd	EmptySetEqStates.tla	0	1	3	1	stopped:generation			expected_unsupported	no `x \in S` or `x \subseteq S` conjunct in an invariant to take its type from, and inferring from Init failed: x: Init gives it a set with no finite listing	0.01	0.01
-EmptySubsetEq	EmptySubsetEq.tla	75	1	1	1	stopped:generation			expected_unsupported	evaluation error: {} compared with the members of {1, 2, 3, 4}	0.01	0.01
+EmptySubsetEq	EmptySubsetEq.tla	75	1	1	75	error:next_evaluation			match		0.29	0.04
 EvalOrder/InitEvalOrder1	InitEvalOrder.tla	0	1	2	0	ok	1	2	match		0.00	0.03
 EvalOrder/InitEvalOrder2	InitEvalOrder.tla	0	1	2	0	ok	1	2	match		0.00	0.04
 EvalOrder/InitEvalOrder3	InitEvalOrder.tla	0	1	2	0	ok	1	2	match		0.00	0.04
@@ -235,9 +235,9 @@ NoFairnessButLivePropNoWarningNoFair	NoFairnessButLiveProp.tla	0	2	3	0	ok	2	3	ma
 NoFairnessButLivePropNoWarningWithFair	NoFairnessButLiveProp.tla	0	2	3	0	ok	2	3	match		0.01	0.04
 NoFairnessButLivePropO	NoFairnessButLiveProp.tla	13	2	3	13	violation	2	3	match		0.01	0.04
 NoFairnessButLivePropP	NoFairnessButLiveProp.tla	0	2	3	0	ok	2	3	match		0.01	0.04
-NormalizationAssume	NormalizationAssume.tla	0	0	0	1	stopped:generation			expected_unsupported	unsupported: the generator cannot evaluate the ASSUME at line 13, col 8 to line 13, col 18 of module NormalizationAssume (1 \in {1, "a"}: whether TLC compares 1	0.01	0.02
-NormalizationLiveness	NormalizationLiveness.tla	0	2	3	1	stopped:generation			expected_unsupported	Live: state predicate 0: 1 \in {1, "a"}: whether TLC compares 1 with a member it cannot compare it with depends on the order the spec wrote the set in, which th	0.01	0.01
-NormalizationTLCSet	NormalizationTLCSet.tla	0	2	3	1	stopped:generation			expected_unsupported	x: no TypeOK type, and Init does not enumerate before a layout: TLCSet(1, C(Tup([Set([Int(1), Str("a")])]))): only integer registers are supported	0.01	0.01
+NormalizationAssume	NormalizationAssume.tla	0	0	0	1	stopped:generation			expected_unsupported	unsupported: the generator cannot evaluate the ASSUME at line 14, col 8 to line 14, col 20 of module NormalizationAssume (1 \in {1, "a"}: whether TLC compares 1	0.38	0.02
+NormalizationLiveness	NormalizationLiveness.tla	0	2	3	0	ok	2	3	match		0.29	0.04
+NormalizationTLCSet	NormalizationTLCSet.tla	0	2	3	1	stopped:generation			expected_unsupported	x: no TypeOK type, and Init does not enumerate before a layout: TLCSet(1, C(Tup([Set([Int(1), Str("a")])]))): only integer registers are supported	0.32	0.01
 PlusCalOptions	PlusCalOptions.tla	150			150	stopped:spec			match		0.01	0.01
 PossibleCountsTest	PossibleCountsTest.tla	0	3	4	151	stopped:config			mismatch	TLC exits 0 (), warpspec 151 (stopped:config: config error in module PossibleCountsTest.cfg at line 2, col 1 to line 2, col 9: expected a section keyword after SPECIFICATION's name, found _POSSIBLE)	0.01	0.01
 PossibleFailActionTest	PossibleFail.tla	10	3	4	151	stopped:config			mismatch	TLC exits 10 (The _POSSIBLE predicate BigJump at line 16, col 15 to line 16, col 24 of module PossibleFail was never witnessed.), warpspec 151 (stopped:config: config error in module PossibleFailActionTest.cfg at line 2, col 1 to line 2, col 9: expected a section keyword after SPECIFICATION's name, found _POSSIBLE)	0.01	0.01

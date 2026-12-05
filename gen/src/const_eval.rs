@@ -3547,7 +3547,7 @@ mod tests {
                 .tlc("RandomElement", std::slice::from_ref(&set))
                 .unwrap()
                 .unwrap();
-            assert!(v.member(&set).unwrap());
+            assert!(v.member(&set, &crate::stage::TlcOrder::default()).unwrap());
             b.leave(true, "ASSUME").unwrap();
             v
         };
@@ -3647,11 +3647,19 @@ mod tests {
         let id = CV::Tup((1..=9).map(CV::Int).collect());
         let mut swapped: Vec<CV> = (1..=9).map(CV::Int).collect();
         swapped.swap(0, 8);
-        assert!(id.member(&p).unwrap());
-        assert!(CV::Tup(swapped).member(&p).unwrap());
+        assert!(id.member(&p, &crate::stage::TlcOrder::default()).unwrap());
+        assert!(
+            CV::Tup(swapped)
+                .member(&p, &crate::stage::TlcOrder::default())
+                .unwrap()
+        );
         let mut dup: Vec<CV> = (1..=9).map(CV::Int).collect();
         dup[0] = CV::Int(2);
-        assert!(!CV::Tup(dup).member(&p).unwrap());
+        assert!(
+            !CV::Tup(dup)
+                .member(&p, &crate::stage::TlcOrder::default())
+                .unwrap()
+        );
         assert_eq!(
             permutations(&CV::set(vec![CV::Int(1), CV::Int(2)]))
                 .unwrap()
