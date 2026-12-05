@@ -1159,9 +1159,9 @@ impl<'a> Gen<'a> {
     /// Whether branch `br` already holds every variable's next value, as a liveness step
     /// atom's does, so an action inside it only tests the successor
     pub fn all_assigned(&self, br: &Cx) -> bool {
-        self.layout
-            .as_ref()
-            .is_some_and(|l| l.vars.iter().all(|(n, _)| br.assigns.contains_key(n)))
+        self.layout.as_ref().is_some_and(|l| {
+            !l.vars.is_empty() && l.vars.iter().all(|(n, _)| br.assigns.contains_key(n))
+        })
     }
 
     /// Whether a bound's set is one only the arena lists, staged on a copy of `br`

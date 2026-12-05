@@ -4289,19 +4289,9 @@ fn compile_staged(
         ));
     }
 
-    // TLC counts the distinct initial states as generated (ModelChecker.java sets the count
-    // to its fingerprint set's size after Init), while Init's branches can repeat a state, as
-    // the disjuncts of a P => Q that both hold do
-    let init_generated = init_brs
-        .iter()
-        .map(|b| {
-            lay.vars
-                .iter()
-                .map(|(n, _)| format!("{:?}", b.assigns.get(n)))
-                .collect::<Vec<_>>()
-        })
-        .collect::<BTreeSet<_>>()
-        .len();
+    // TLC counts every complete initial state Init generates (including duplicate disjuncts
+    // before all variables are assigned, and states CONSTRAINT/VIEW/SYMMETRY later prune or fold)
+    let init_generated = init_brs.len();
     let pruned_slots = slots.iter().filter(|s| s.pruned.is_some()).count();
     if pruned_slots > 0 {
         notes.push(format!(
@@ -6363,8 +6353,11 @@ mod tests {
         assert!(model.slots.is_empty());
     }
 
-    /// Init's overlapping disjuncts give each initial state once, in the order first reached,
-    /// so a simulation picks each as often as any other
+    /// Init's overlapping disjuncts keep each distinct initial state once (in the order first
+    /// reached, so a simulation picks each as often as any other), while counting every
+    /// complete state Init generates as TLC does (4 generated, 3 distinct for `0..1 \/ 1..2`);
+    /// once all variables are assigned, a later disjunction is a Boolean guard and does not
+    /// fork again (1 generated, 1 distinct for `x \in 0..2 /\ (x = 0 \/ x = 0)`)
     #[test]
     fn init_keeps_each_state_once() {
         let dir = std::env::temp_dir().join(format!("tla-gpu-gen-initdup-{}", std::process::id()));
@@ -6388,8 +6381,7 @@ mod tests {
             &mut BTreeSet::new(),
         )
         .expect("InitDup generates");
-        std::fs::remove_dir_all(&dir).unwrap();
-        assert_eq!((model.init.len(), model.init_generated), (3, 3));
+        assert_eq!((model.init.len(), model.init_generated), (3, 4));
         assert_eq!(
             model
                 .init
@@ -6400,6 +6392,27 @@ mod tests {
             "{:?}",
             model.init
         );
+        std::fs::write(
+            dir.join("InitGuard.tla"),
+            "---- MODULE InitGuard ----\nEXTENDS Naturals\nVARIABLE x\nInit == x \\in 0..2 /\\ (x = 0 \\/ x = 0)\nNext == x' = x\n====\n",
+        )
+        .unwrap();
+        std::fs::write(dir.join("InitGuard.cfg"), "INIT Init\nNEXT Next\n").unwrap();
+        let args = Args::parse_from([
+            "tla-gpu-gen",
+            dir.join("InitGuard.tla").to_str().unwrap(),
+            dir.join("InitGuard.cfg").to_str().unwrap(),
+            dir.join("out_guard.rs").to_str().unwrap(),
+        ]);
+        let (guard, _) = compile(
+            &args,
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            &mut BTreeSet::new(),
+        )
+        .expect("InitGuard generates");
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!((guard.init.len(), guard.init_generated), (1, 1));
     }
 
     /// Specs SANY accepts that the tla-mc front end refused now generate: SanyFront has a proof

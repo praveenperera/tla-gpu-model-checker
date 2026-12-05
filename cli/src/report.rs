@@ -123,6 +123,8 @@ pub struct Draft {
     pub stopped_dfid: Option<Stats>,
     /// Where a breadth-first search was when a failure stopped it, which TLC reports
     pub stopped_bfs: Option<StoppedBfs>,
+    /// Generated initial states reported by the runner's summary, when present
+    pub init_generated: Option<u64>,
     /// What `--coverage` and `--dump-dot` reported
     pub diagnostics: Diagnostics,
     /// The cfg's ALIAS, which the traces are printed through
@@ -180,6 +182,7 @@ impl Draft {
             continue_search: false,
             stopped_dfid: None,
             stopped_bfs: None,
+            init_generated: None,
             diagnostics: Diagnostics::default(),
             alias: None,
             trace_dumps: Vec::new(),

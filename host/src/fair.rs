@@ -371,6 +371,8 @@ struct FirstSink<'a, P: Spec> {
     seen: &'a mut HashSet<u64>,
     next: &'a mut Vec<P::St>,
     bits: Vec<u64>,
+    /// First non-action step atom error met on a real step from `cur`
+    step_atom_err: u64,
     f: Firsts,
     checks: PrunedChecks,
 }
@@ -378,7 +380,7 @@ struct FirstSink<'a, P: Spec> {
 impl<P: Spec> FirstSink<'_, P> {
     /// Whether the search met a failure, where TLC stops
     fn failed(&self) -> bool {
-        self.f.action.is_some() || self.f.stopped.is_some()
+        self.f.action.is_some() || self.f.stopped.is_some() || self.f.step != 0 || self.f.state != 0
     }
 
     /// Notes a failure that stops the search, unless one came before it
@@ -391,9 +393,6 @@ impl<P: Spec> FirstSink<'_, P> {
     fn step(&mut self, t: &P::St, real: bool) {
         self.bits.fill(0);
         let e = P::live_step(&self.cur, t, real, &mut self.bits);
-        if e != 0 && self.f.step == 0 {
-            self.f.step = u64::from(e);
-        }
         if real && !self.failed() {
             // the model evaluates the conjuncts in order and stops at an error
             self.f.action = P::meta().live.action.iter().enumerate().find_map(|(k, &(_, a))| {
@@ -407,6 +406,8 @@ impl<P: Spec> FirstSink<'_, P> {
             });
             if matches!(self.f.action, Some((_, false))) {
                 self.f.action_fault = Fault::from_code(P::step_fault(&self.cur, t));
+            } else if e != 0 && self.step_atom_err == 0 {
+                self.step_atom_err = u64::from(e);
             }
         }
     }
@@ -488,26 +489,42 @@ fn firsts<P: Spec>(depth: u64, checks: PrunedChecks, deadlock: bool) -> Firsts {
     }
 
     let mut f = Firsts::default();
-    for _ in 0..depth {
+    for d in 0..depth {
         let mut next = Vec::new();
         let mut sink = FirstSink::<P> {
             cur: level[0],
             seen: &mut seen,
             next: &mut next,
             bits: vec![0u64; words(P::meta().live.step_atoms)],
+            step_atom_err: 0,
             f: Firsts::default(),
             checks,
         };
+        let target = d + 1 == depth;
         for s in &level {
             sink.cur = *s;
-            // the stuttering step first, as the Tarjan pass takes it
-            sink.step(s, false);
+            sink.step_atom_err = 0;
+            let start = sink.next.len();
             if P::successors(s, false, &mut sink) == 0 && deadlock {
                 sink.stop(SafetyStop::Deadlock);
             }
+            // finish this source state's temporal graph checks before expanding the next
+            if !sink.failed() {
+                sink.bits.fill(0);
+                let e = P::live_step(s, s, false, &mut sink.bits);
+                if e != 0 {
+                    sink.f.step = u64::from(e);
+                } else if sink.step_atom_err != 0 {
+                    sink.f.step = sink.step_atom_err;
+                } else if let Some(e) = first_state(&sink.next[start..], false, &mut bits) {
+                    sink.f.state = e;
+                }
+            }
+            if target && sink.failed() {
+                break;
+            }
         }
         f = sink.f;
-        f.state = first_state(&next, false, &mut bits).unwrap_or(0);
         level = next;
         if level.is_empty() {
             break;
@@ -663,35 +680,21 @@ pub fn run<P: Spec, D: Dev>(
         tot.gen_in = init.len() as u64 + c[ctl::GEN_IN];
         tot.distinct = c[ctl::STATES];
         let err = mask_deadlock(c[ctl::ERR], deadlock);
+        let any_live = [ctl::ACTION, ctl::STEP_ERR, ctl::STATE_ERR]
+            .iter()
+            .any(|&i| c[i] != ctl::NONE);
         // TLC stops at the first failure it meets, in the order one worker generates the
-        // level, and counts the states up to it; the sweeps record in no fixed order, so a
-        // level that stops is replayed in order, as the Tarjan pass replays it
-        let mut replay = None;
-        if err != 0 || c[ctl::ACTION] != ctl::NONE {
+        // level, finishing each source state's temporal graph checks before expanding the
+        // next source state, and counts the states up to it; the sweeps record in no fixed
+        // order, so any failing level is replayed in order, as the Tarjan pass replays it
+        if err != 0 || any_live {
             let f = firsts::<P>(tot.depth, checks, deadlock);
             tot.gen_all = gen_all0 + f.gen_all;
             tot.gen_in = gen_in0 + f.gen_in;
             tot.distinct = hi + f.distinct;
-            match (f.stopped, &f.action) {
-                (Some(stop), _) => stop.check::<P>(err, inv_code(c[ctl::INV]))?,
-                (None, Some(_)) => {}
-                (None, None) if err & SPEC_ERRORS != 0 => {
-                    bail!("checker error: the level at depth {} failed where its replay in order did not", tot.depth)
-                }
-                // a capacity error alone
-                (None, None) => check::<P>(err, 0)?,
+            if let Some(stop) = f.stopped {
+                stop.check::<P>(err, inv_code(c[ctl::INV]))?;
             }
-            replay = Some(f);
-        }
-        // the sweeps tell whether the level has an action failure or an atom error, but not
-        // which one a one-worker search meets first, which the Tarjan pass reports
-        if [ctl::ACTION, ctl::STEP_ERR, ctl::STATE_ERR]
-            .iter()
-            .any(|&i| c[i] != ctl::NONE)
-        {
-            let f = replay.unwrap_or_else(|| firsts::<P>(tot.depth, checks, deadlock));
-            // TLC checks a [][A]_v conjunct on each transition as it generates it, before it
-            // evaluates any liveness predicate on the states reached
             match f.action {
                 Some((k, true)) => {
                     return Ok(report(
@@ -721,10 +724,14 @@ pub fn run<P: Spec, D: Dev>(
             }
             atom_error::<P>(P::meta().live.state_atoms, f.step, false)?;
             atom_error::<P>(0, f.state, false)?;
-            bail!(
-                "checker error: the liveness sweeps found a failure at depth {} that the ordered search did not",
-                tot.depth
-            );
+            if err & SPEC_ERRORS != 0 || any_live {
+                bail!(
+                    "checker error: the liveness sweeps found a failure at depth {} that the ordered search did not",
+                    tot.depth
+                );
+            }
+            // a capacity error alone
+            check::<P>(err, 0)?;
         }
         lo = hi;
     }

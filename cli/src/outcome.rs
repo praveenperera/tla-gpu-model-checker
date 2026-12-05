@@ -829,6 +829,8 @@ pub struct RunnerOutcome {
     pub stopped_dfid: Option<Stats>,
     /// Where a breadth-first search was when a failure stopped it
     pub stopped_bfs: Option<StoppedBfs>,
+    /// Generated initial states reported by the runner's summary, when present
+    pub init_generated: Option<u64>,
     /// What Print and PrintT printed as the search ran, one line each
     pub prints: Vec<String>,
 }
@@ -845,6 +847,8 @@ pub struct StoppedBfs {
     pub queue: u64,
     /// Distinct initial states, once level 1 started
     pub init: Option<u64>,
+    /// Generated initial states, once level 1 started
+    pub init_generated: Option<u64>,
 }
 
 impl StoppedBfs {
@@ -857,6 +861,7 @@ impl StoppedBfs {
             distinct: u("distinct")?,
             queue: u("queue")?,
             init: u("init"),
+            init_generated: u("init_generated"),
         })
     }
 }
@@ -880,6 +885,10 @@ pub fn parse_runner(success: bool, stdout: &str, stderr: &str) -> RunnerOutcome 
         .rev()
         .find(|l| l.trim_start().starts_with('{'))
         .and_then(|l| serde_json::from_str::<Value>(l).ok());
+    let init_generated = raw
+        .as_ref()
+        .and_then(|v| v.get("init_generated"))
+        .and_then(Value::as_u64);
     let simulation = raw.as_ref().and_then(simulation_of);
     let prints = runner_prints(stdout);
 
@@ -904,6 +913,7 @@ pub fn parse_runner(success: bool, stdout: &str, stderr: &str) -> RunnerOutcome 
             simulation,
             stopped_dfid: None,
             stopped_bfs: None,
+            init_generated,
             prints,
         };
     }
@@ -992,6 +1002,7 @@ pub fn parse_runner(success: bool, stdout: &str, stderr: &str) -> RunnerOutcome 
                 distinct: s.distinct,
                 queue: 0,
                 init: Some(s.search.init),
+                init_generated,
             }),
             _ => None,
         };
@@ -1005,6 +1016,7 @@ pub fn parse_runner(success: bool, stdout: &str, stderr: &str) -> RunnerOutcome 
             simulation,
             stopped_dfid: None,
             stopped_bfs,
+            init_generated,
             prints,
         };
     }
@@ -1069,6 +1081,7 @@ pub fn parse_runner(success: bool, stdout: &str, stderr: &str) -> RunnerOutcome 
         simulation,
         stopped_dfid,
         stopped_bfs,
+        init_generated,
         prints,
     }
 }
@@ -1156,6 +1169,7 @@ fn continued(
         simulation: None,
         stopped_dfid: None,
         stopped_bfs: None,
+        init_generated: v.get("init_generated").and_then(Value::as_u64),
         prints,
     };
     let Some(stats) = stats else {
@@ -1203,6 +1217,7 @@ fn continued(
         simulation: None,
         stopped_dfid: None,
         stopped_bfs: None,
+        init_generated: v.get("init_generated").and_then(Value::as_u64),
         prints,
     }
 }

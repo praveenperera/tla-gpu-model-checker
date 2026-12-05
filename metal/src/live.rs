@@ -10,8 +10,8 @@
 //! reported in the CPU pass's order: an invariant, deadlock or encoding overflow first, then
 //! per level a step atom's error and a state atom's error. The GPU keeps no order within a
 //! level, so a level where a step fails a `[][A]_v` conjunct, which TLC counts the states only
-//! up to, or where two atoms err, is `Verdict::Unordered`, which the caller checks on the CPU
-//! instead. So are initial states that fail two kinds of check (an
+//! up to, where a safety stop and an atom error occur together, or where two atoms err, is
+//! `Verdict::Unordered`, which the caller checks on the CPU instead. So are initial states that fail two kinds of check (an
 //! invariant, an atom, a PROPERTY's initial predicate), which TLC meets in Init's order
 //!
 //! The fixed points (product reachability, the forward spread of colors, the backward spread
@@ -982,11 +982,29 @@ fn record(run: &mut Run, tot: &mut Totals) -> Result<Option<Verdict>> {
                 )
             }
         };
+        let atom_err_msg = |base: u32, x: u32| {
+            format!("fails evaluating liveness atom {}", live.atom_name(base, x))
+        };
+        let step_err = failures(&c, 1);
+        let state_err = failures(&c, 2);
         if let Some(v) = stopped {
-            // TLC stops at the first failure it meets, and a step's failed [][A]_v conjunct
-            // can come before a successor's error, failed invariant or deadlock
+            // TLC stops at the first failure it meets in source-state order: a step's failed
+            // `[][A]_v` conjunct or an earlier source state's step/state atom error can come
+            // before a later source state's error, failed invariant or deadlock
             if let Some((a, _)) = failures(&c, 0) {
                 return Ok(Some(unordered(step(a), "stops the search".into())));
+            }
+            if let Some((a, _)) = step_err {
+                return Ok(Some(unordered(
+                    atom_err_msg(live.state_atoms, a),
+                    "stops the search".into(),
+                )));
+            }
+            if let Some((a, _)) = state_err {
+                return Ok(Some(unordered(
+                    atom_err_msg(0, a),
+                    "stops the search".into(),
+                )));
             }
             return Ok(Some(v));
         }
@@ -1004,14 +1022,18 @@ fn record(run: &mut Run, tot: &mut Totals) -> Result<Option<Verdict>> {
                 ))
             }));
         }
-        for (kind, base) in [(1, live.state_atoms), (2, 0)] {
-            if let Some((a, b)) = failures(&c, kind) {
+        if let (Some((a, _)), Some((b, _))) = (step_err, state_err) {
+            return Ok(Some(unordered(
+                atom_err_msg(live.state_atoms, a),
+                atom_err_msg(0, b),
+            )));
+        }
+        for (found, base) in [(step_err, live.state_atoms), (state_err, 0)] {
+            if let Some((a, b)) = found {
                 return Ok(Some(if a == b {
                     atom(base, a)
                 } else {
-                    let err =
-                        |x| format!("fails evaluating liveness atom {}", live.atom_name(base, x));
-                    unordered(err(a), err(b))
+                    unordered(atom_err_msg(base, a), atom_err_msg(base, b))
                 }));
             }
         }

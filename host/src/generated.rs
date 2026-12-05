@@ -2026,7 +2026,7 @@ fn pow2(n: u64) -> String {
 pub(crate) fn summary<P: Spec>(mode: &str, t: &Totals, secs: f64, extra: Value) -> Value {
     json!({
         "spec": P::meta().name, "mode": mode, "generated_model": true, "state_bytes": P::W * 8,
-        "init": P::init().len(), "distinct": t.distinct,
+        "init": P::init().len(), "init_generated": P::meta().init_generated, "distinct": t.distinct,
         "generated_all": t.gen_all, "generated_in_model": t.gen_in,
         "depth": t.depth, "widest_level": t.widest, "seconds": secs,
         "distinct_per_s": t.distinct as f64 / secs, "generated_per_s": t.gen_all as f64 / secs,

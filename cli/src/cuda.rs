@@ -671,6 +671,7 @@ fn search(
     }
     report.runner_log = parsed.log;
     report.runner = parsed.raw.or(ran.stopped);
+    report.init_generated = parsed.init_generated;
     let violation = matches!(
         parsed.verdict,
         Verdict::Violated { .. }
@@ -961,7 +962,7 @@ impl Ran {
         let secs = s.seconds.max(1e-9);
         let summary = json!({
             "spec": meta.name, "mode": "gpu", "generated_model": true,
-            "state_bytes": meta.words * 8, "init": meta.init_states(), "distinct": t.distinct,
+            "state_bytes": meta.words * 8, "init": meta.init_states(), "init_generated": meta.init_generated, "distinct": t.distinct,
             "generated_all": t.gen_all, "generated_in_model": t.gen_in,
             "depth": t.depth, "widest_level": t.widest, "seconds": s.seconds,
             "distinct_per_s": t.distinct as f64 / secs, "generated_per_s": t.gen_all as f64 / secs,

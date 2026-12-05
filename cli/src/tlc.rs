@@ -830,17 +830,31 @@ pub struct Live {
     pub init: bool,
 }
 
-/// TLC's message that the initial states are computed
-fn init_done(init: u64, at: SystemTime) -> Msg {
-    Msg::new(
-        2190,
-        Class::Info,
-        format!(
-            "Finished computing initial states: {init} distinct state{} generated at {}.",
-            if init == 1 { "" } else { "s" },
-            timestamp(at, ' ')
-        ),
-    )
+/// TLC's message that the initial states are computed: 2190 when every generated state is
+/// distinct, 2191 when duplicates or a CONSTRAINT/VIEW/SYMMETRY left fewer distinct
+fn init_done(init: u64, init_generated: Option<u64>, at: SystemTime) -> Msg {
+    let generated = init_generated.unwrap_or(init);
+    if generated != init {
+        Msg::new(
+            2191,
+            Class::Info,
+            format!(
+                "Finished computing initial states: {generated} state{} generated, with {init} of them distinct at {}.",
+                if generated == 1 { "" } else { "s" },
+                timestamp(at, ' ')
+            ),
+        )
+    } else {
+        Msg::new(
+            2190,
+            Class::Info,
+            format!(
+                "Finished computing initial states: {init} distinct state{} generated at {}.",
+                if init == 1 { "" } else { "s" },
+                timestamp(at, ' ')
+            ),
+        )
+    }
 }
 
 /// TLC's message that a depth-first search computed its initial states, which TLC prints
@@ -879,8 +893,15 @@ impl progress::Render for Progress {
             live.prints = header.prints.len();
         }
         match (live.init, snap) {
-            (false, progress::Snapshot::Bfs { init: Some(n), .. }) => {
-                out.push(init_done(*n, SystemTime::now()));
+            (
+                false,
+                progress::Snapshot::Bfs {
+                    init: Some(n),
+                    init_generated,
+                    ..
+                },
+            ) => {
+                out.push(init_done(*n, *init_generated, SystemTime::now()));
                 live.init = true;
             }
             (false, progress::Snapshot::Dfid { init: Some(n), .. }) => {
@@ -1310,11 +1331,10 @@ fn lines(out: &mut Lines, report: &Report, inv: &Invocation, clock: &Clock, live
                 found_failure(out, f, dfid, report.overflow_cause(), &draft.notes);
             }
         }
-        if let (false, Some(init)) = (
-            live.init,
-            closing(verdict, draft, searched).and_then(|s| s.init),
-        ) {
-            out.push(init_done(init, clock.finished));
+        if let (false, Some(s)) = (live.init, closing(verdict, draft, searched))
+            && let Some(init) = s.init
+        {
+            out.push(init_done(init, s.init_generated, clock.finished));
         }
     }
     // the states of a trace the ALIAS could not rewrite print as they are; a condition on
@@ -1568,6 +1588,7 @@ fn closing(verdict: &Verdict, draft: &Draft, searched: bool) -> Option<StoppedBf
             distinct: s.distinct,
             queue: 0,
             init: Some(s.search.init),
+            init_generated: draft.init_generated,
         }),
         None if searched && draft.mode == Mode::Exhaustive => draft.stopped_bfs,
         None => None,

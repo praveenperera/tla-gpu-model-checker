@@ -287,12 +287,14 @@ fn no_next_action(draft: &mut Draft, verdict: &mut Verdict) {
     // a --continue search runs to its end and names no level it stopped in, and Next
     // generates nothing here, so its totals are Init's, where TLC stops as level 1 starts
     if let Verdict::Violations { stats, .. } = &*verdict {
+        let init_generated = draft.init_generated;
         draft.stopped_bfs = Some(StoppedBfs {
             depth: 1,
-            generated: stats.generated,
+            generated: init_generated.unwrap_or(stats.generated),
             distinct: stats.distinct,
             queue: stats.distinct,
-            init: Some(stats.search.init),
+            init: Some(stats.distinct),
+            init_generated,
         });
     }
     *verdict = Verdict::Error(EvalError::NoNextAction);
@@ -580,13 +582,23 @@ fn run_into(
     }
 
     let mut plan = run_plan(opts, gpu);
+    if report.no_next_action
+        && let Search::Bfs(bfs) = &mut plan.search
+    {
+        // TLC stops at level 1 on TLC_STATES_AND_NO_NEXT_ACTION even under -continue,
+        // without expanding states through Next's synthetic error slot
+        bfs.continue_search = false;
+    }
     // TLC's registers are shared by every state's expansion, so a model that writes them is
     // searched on one worker, as TLC's -workers 1 does
     let source = std::fs::read_to_string(&ready.model_src)
         .map_err(|e| Stop::new(StopKind::Usage, format!("read the generated model: {e}")))?;
     // a tla-gpu-gen older than this warpspec writes no `invariant_failed`, so the zero-rustc
     // backends would report only the first invariant an initial state fails
-    if opts.continue_search && !source.contains("pub fn invariant_failed(") {
+    if opts.continue_search
+        && !report.no_next_action
+        && !source.contains("pub fn invariant_failed(")
+    {
         return Err(Stop::new(
             StopKind::Generation,
             "unsupported: the generator wrote no invariant_failed, so --continue would report only the first invariant an initial state fails".to_string(),
@@ -635,7 +647,7 @@ fn run_into(
     // the runner names an overflow beside the invariant a level failed, whose successor may
     // fail an invariant TLC checks first
     report.level_overflow = crate::outcome::level_overflowed(&output.stderr);
-    if opts.continue_search {
+    if opts.continue_search && !report.no_next_action {
         continued(report, opts, &mut parsed.verdict);
     }
     // a CUDA check reran the CPU runner for the trace, and keeps the GPU search's log
@@ -652,6 +664,7 @@ fn run_into(
         if verdict.stats().is_none() {
             report.stopped_bfs = parsed.stopped_bfs;
         }
+        report.init_generated = parsed.init_generated;
         return Ok(verdict);
     }
     report.timings.run_s = output.seconds;
@@ -676,6 +689,7 @@ fn run_into(
     }
     report.stopped_dfid = parsed.stopped_dfid;
     report.stopped_bfs = parsed.stopped_bfs;
+    report.init_generated = parsed.init_generated;
     report.diagnostics = Diagnostics::parse(report.runner.as_ref());
     if let Some(c) = report.diagnostics.coverage.as_mut() {
         c.list_untaken(&ready.actions);

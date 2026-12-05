@@ -97,13 +97,16 @@ struct Expansion<St> {
     err_at: Option<At>,
     /// a step atom whose evaluation raised an error (1-based)
     atom_err: u32,
+    /// in an ordered search, a state atom whose evaluation raised an error on a new successor
+    /// (1-based), recorded before the search moves on to the next source state
+    state_atom_err: u32,
     /// The first error reading the spilled runs, which ends the search
     io: Option<color_eyre::eyre::Report>,
 }
 
 impl<St> Expansion<St> {
     fn new() -> Self {
-        Self { runs: Vec::new(), fps: Vec::new(), fresh_ix: Vec::new(), fresh: Vec::new(), ebits: Vec::new(), gen_all: 0, gen_in: 0, err: 0, inv: 0, action: None, events: 0, action_at: (0, 0), err_at: None, atom_err: 0, io: None }
+        Self { runs: Vec::new(), fps: Vec::new(), fresh_ix: Vec::new(), fresh: Vec::new(), ebits: Vec::new(), gen_all: 0, gen_in: 0, err: 0, inv: 0, action: None, events: 0, action_at: (0, 0), err_at: None, atom_err: 0, state_atom_err: 0, io: None }
     }
 
     fn bytes(&self) -> usize {
@@ -216,6 +219,9 @@ struct EdgeSink<'a, P: Spec> {
     /// The new successors whose invariants an ordered search checked as it met them, across
     /// every expansion of the chunk, as the map gains them only once the chunk is merged
     checked: &'a Mutex<FpSet>,
+    /// New successors discovered from `cur` in an ordered search, whose state atoms are
+    /// evaluated once `cur`'s safety and action checks finish, before the next source state
+    ordered_fresh: Vec<P::St>,
     out: &'a mut Expansion<P::St>,
     ew: usize,
 }
@@ -250,6 +256,7 @@ impl<P: Spec> EdgeSink<'_, P> {
                 self.fail(ERR_INVARIANT);
                 return;
             }
+            self.ordered_fresh.push(*t);
         }
         let e = P::live_step(&self.cur, t, real && self.safety, &mut self.out.ebits[at..]);
         if e != 0 && self.out.atom_err == 0 {
@@ -374,6 +381,8 @@ enum Stop<St> {
     /// A new state fails an invariant, a successor leaves the encoding, a pruned successor
     /// fails a check or a state deadlocks
     Safety(SafetyStop),
+    /// Evaluating a liveness atom failed on a source state's steps or new successors
+    Atom { base: usize, code: u32 },
 }
 
 /// A level replayed in order up to its first failure, with the counts up to and including it
@@ -383,6 +392,8 @@ struct Replayed<St> {
     gen_in: u64,
     /// New states met, the one that fails included, as TLC adds a state before it checks it
     distinct: u64,
+    /// States left on the queue when the stop occurred
+    queue: u64,
 }
 
 /// The sink of a level's replay, which notes its first failure and counts up to it
@@ -394,6 +405,12 @@ struct ReplaySink<'a, P: Spec> {
     new: &'a FpSet,
     met: FpSet,
     bits: Vec<u64>,
+    sbits: Vec<u64>,
+    /// New states discovered from `cur`, whose state atoms run once `cur`'s safety and action
+    /// checks finish, before the next source state
+    fresh: Vec<P::St>,
+    /// First non-action step atom error met on a real step from `cur`
+    step_atom_err: u32,
     out: Replayed<P::St>,
 }
 
@@ -426,6 +443,7 @@ impl<P: Spec> GenSink<P::St> for ReplaySink<'_, P> {
             if c != 0 {
                 return self.stop(Stop::Safety(SafetyStop::Invariant(c)));
             }
+            self.fresh.push(*t);
         }
         self.bits.fill(0);
         let e = P::live_step(&self.cur, t, true, &mut self.bits);
@@ -441,6 +459,8 @@ impl<P: Spec> GenSink<P::St> for ReplaySink<'_, P> {
         });
         if let Some(f) = fail {
             self.stop(Stop::Action(f, self.cur_id, StepTo::Kept(*t)));
+        } else if e != 0 && self.step_atom_err == 0 {
+            self.step_atom_err = e;
         }
     }
 
@@ -481,7 +501,10 @@ fn replay_level<P: Spec>(g: &Rec, nodes: Nodes, lo: usize, hi: usize, deadlock: 
         new: &new,
         met: FpSet::default(),
         bits: vec![0u64; P::meta().live.step_atoms.div_ceil(64).max(1)],
-        out: Replayed { stop: None, gen_all: 0, gen_in: 0, distinct: 0 },
+        sbits: vec![0u64; P::meta().live.state_atoms.div_ceil(64).max(1)],
+        fresh: Vec::new(),
+        step_atom_err: 0,
+        out: Replayed { stop: None, gen_all: 0, gen_in: 0, distinct: 0, queue: 0 },
     };
     let mut a = lo;
     while a < hi && sink.out.stop.is_none() {
@@ -491,10 +514,34 @@ fn replay_level<P: Spec>(g: &Rec, nodes: Nodes, lo: usize, hi: usize, deadlock: 
             let s = P::load(w);
             sink.cur = s;
             sink.cur_id = (a + i) as u32;
+            sink.fresh.clear();
+            sink.step_atom_err = 0;
             if P::successors(&s, false, &mut sink) == 0 && deadlock {
                 sink.stop(Stop::Safety(SafetyStop::Deadlock));
             }
+            // TLC calls LiveCheck.addNextState for this source state before expanding the next
+            // state in the level, so a step or state atom error here stops the search before
+            // any later source state's invariant or action failure
+            if sink.out.stop.is_none() {
+                sink.bits.fill(0);
+                let e = P::live_step(&s, &s, false, &mut sink.bits);
+                if e != 0 {
+                    sink.stop(Stop::Atom { base: P::meta().live.state_atoms, code: e });
+                } else if sink.step_atom_err != 0 {
+                    sink.stop(Stop::Atom { base: P::meta().live.state_atoms, code: sink.step_atom_err });
+                } else {
+                    for t in &sink.fresh {
+                        sink.sbits.fill(0);
+                        let e = P::live_state(t, false, &mut sink.sbits);
+                        if e != 0 {
+                            sink.stop(Stop::Atom { base: 0, code: e });
+                            break;
+                        }
+                    }
+                }
+            }
             if sink.out.stop.is_some() {
+                sink.out.queue = (hi - 1 - (a + i)) as u64 + sink.out.distinct;
                 break;
             }
         }
@@ -1065,12 +1112,16 @@ fn explore<P: Spec>(
                 par_range(
                     0,
                     b - a,
-                    threads,
+                    if ordered { 1 } else { threads },
                     Expansion::<P::St>::new,
                     |out, i| {
                         let s = P::load(&words[i * P::W..(i + 1) * P::W]);
                         let id = (a + i) as u32;
                         let first = out.fps.len();
+                        if ordered && crate::rt::halted() {
+                            out.runs.push((id, first, 0));
+                            return;
+                        }
                         let mut sink = EdgeSink::<P> {
                             nodes,
                             safety,
@@ -1079,6 +1130,7 @@ fn explore<P: Spec>(
                             cur_id: id,
                             known,
                             checked,
+                            ordered_fresh: Vec::new(),
                             out,
                             ew,
                         };
@@ -1086,6 +1138,24 @@ fn explore<P: Spec>(
                         sink.push(&s, false);
                         if P::successors(&s, inline, &mut sink) == 0 && deadlock {
                             sink.fail(ERR_DEADLOCK);
+                        }
+                        // in an ordered search, finish this source state's atom checks before
+                        // moving on to the next source state in the level
+                        if ordered && !crate::rt::halted() {
+                            if sink.out.atom_err != 0 {
+                                crate::rt::halt();
+                            } else if !sink.ordered_fresh.is_empty() {
+                                let mut sbits = vec![0u64; sw];
+                                for t in &sink.ordered_fresh {
+                                    sbits.fill(0);
+                                    let e = P::live_state(t, false, &mut sbits);
+                                    if e != 0 {
+                                        sink.out.state_atom_err = e;
+                                        crate::rt::halt();
+                                        break;
+                                    }
+                                }
+                            }
                         }
 
                         let n = out.fps.len() - first;
@@ -1118,6 +1188,9 @@ fn explore<P: Spec>(
                 err_at = err_at.or(p.err_at);
                 if atom_err == 0 {
                     atom_err = p.atom_err;
+                }
+                if iaerr == 0 {
+                    iaerr = p.state_atom_err;
                 }
             }
 
@@ -1197,10 +1270,10 @@ fn explore<P: Spec>(
         }
 
         tot.distinct = g.states() as u64;
-        if safety && !ordered && (err | ierr != 0 || action.is_some()) {
+        if safety && !ordered && (err | ierr != 0 || action.is_some() || atom_err != 0 || iaerr != 0) {
             // TLC stops at the first failure it meets, in the order one worker generates the
-            // level, and counts the states up to it. This search checked the new states'
-            // invariants once the level was merged, so it finds that failure again in order
+            // level, finishing each source state's temporal graph checks before expanding the
+            // next source state, and counts the states up to it
             let r = replay_level::<P>(&g, nodes, lo, hi, deadlock)?;
             tot.gen_all = gen_all0 + r.gen_all;
             tot.gen_in = gen_in0 + r.gen_in;
@@ -1208,6 +1281,10 @@ fn explore<P: Spec>(
             match r.stop {
                 Some(Stop::Safety(stop)) => stop.check::<P>(err | ierr, first_failure(iinv, pruned))?,
                 Some(Stop::Action(f, from, to)) => action = Some((f, from, to)),
+                Some(Stop::Atom { base, code }) => {
+                    crate::progress::level(tot.depth + u64::from(r.distinct > 0), tot.gen_all, tot.distinct, r.queue);
+                    atom_error::<P>(base, code, false)?;
+                }
                 None => bail!("checker error: the level at depth {} failed where its replay in order did not", tot.depth),
             }
         } else if safety {

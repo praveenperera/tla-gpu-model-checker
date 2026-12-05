@@ -991,6 +991,95 @@ fn tool_frames_a_spec_with_no_next_state_action() {
     }
 }
 
+/// Duplicate initial disjuncts (`x = 0 \/ x = 0`) and pruned initial states (`x \in 0..2`
+/// under `CONSTRAINT x > 0`) generate more states than stay distinct: TLC frames 2191 with
+/// both counts before 2115, under `-continue` too, without synthetic Next errors inflating
+/// `runner.generated_all`
+#[test]
+fn tool_frames_2191_for_no_next_action_when_init_generates_more_than_distinct() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let cases = [
+        (
+            "InitDuplicate",
+            "---- MODULE InitDuplicate ----\nVARIABLE x\nSpec == x = 0 \\/ x = 0\n====\n",
+            "SPECIFICATION Spec\n",
+            "Finished computing initial states: 2 states generated, with 1 of them distinct at ",
+            2u64,
+            1u64,
+        ),
+        (
+            "NoNextCount",
+            "---- MODULE NoNextCount ----\nEXTENDS Integers\nVARIABLE x\nSpec == x \\in 0..2\nKeep == x > 0\n====\n",
+            "SPECIFICATION Spec\nCONSTRAINT Keep\n",
+            "Finished computing initial states: 3 states generated, with 2 of them distinct at ",
+            3u64,
+            2u64,
+        ),
+    ];
+    for (name, tla, cfg, init_prefix, want_gen, want_dist) in cases {
+        let spec = dir.path().join(format!("{name}.tla"));
+        let conf = dir.path().join(format!("{name}.cfg"));
+        std::fs::write(&spec, tla).expect("write spec");
+        std::fs::write(&conf, cfg).expect("write cfg");
+        let spec_s = spec.to_str().expect("utf8 path");
+        let conf_s = conf.to_str().expect("utf8 path");
+        for extra in [&[][..], &["-continue"]] {
+            let mut args = vec!["-tool", "-workers", "1", "-config", conf_s];
+            args.extend(extra);
+            args.push(spec_s);
+            let out = tlc(&args);
+            assert_eq!(out.status.code(), Some(75), "{name} {extra:?}");
+            let f = frames(&stdout(&out));
+            let tail: Vec<&(u16, u8, String)> = f.iter().skip_while(|(c, ..)| *c != 2189).collect();
+            let tail_codes: Vec<u16> = tail.iter().map(|(c, ..)| *c).collect();
+            assert_eq!(
+                tail_codes,
+                [2189, 2191, 2115, 2186],
+                "{name} {extra:?} {f:#?}"
+            );
+            assert!(
+                tail[1].2.starts_with(init_prefix),
+                "{name} {extra:?} {f:#?}"
+            );
+            assert_eq!(
+                (tail[2].1, tail[2].2.as_str()),
+                (
+                    1,
+                    "No next state actions defined to generate successor states from."
+                ),
+                "{name} {extra:?} {f:#?}"
+            );
+        }
+        // check --continue --json must not inflate generated counts via synthetic Next errors
+        let out = harness::run(&[
+            "check",
+            spec_s,
+            conf_s,
+            "--cpu",
+            "--cpu-backend",
+            "jit",
+            "--continue",
+            "--json",
+        ]);
+        assert_eq!(out.status.code(), Some(75), "{name}");
+        let v = json(&out);
+        assert_eq!(v["error"]["kind"], "no_next_action", "{name}: {v}");
+        assert_eq!(
+            v["runner"]["stopped_bfs"]["generated"], want_gen,
+            "{name}: {v}"
+        );
+        assert_eq!(
+            v["runner"]["stopped_bfs"]["distinct"], want_dist,
+            "{name}: {v}"
+        );
+        assert_eq!(
+            v["runner"]["stopped_bfs"]["init_generated"], want_gen,
+            "{name}: {v}"
+        );
+        assert!(v["runner"]["generated_all"].is_null(), "{name}: {v}");
+    }
+}
+
 /// The codes of `frames`
 fn codes(frames: &[(u16, u8, String)]) -> Vec<u16> {
     frames.iter().map(|(c, ..)| *c).collect()

@@ -527,6 +527,11 @@ impl<'a> Gen<'a> {
     }
 
     pub fn enumerate(&self, e: &'a Ast, env: &Env<'a>, br: Cx) -> R<Vec<Cx>> {
+        // in Init, once every variable is assigned TLC evaluates remaining conjuncts as Boolean
+        // guards rather than forking branches (Tool.getInitStates)
+        if br.init && self.all_assigned(&br) {
+            return self.guard_expr(br, env, e).map(|b| b.into_iter().collect());
+        }
         // every arm with locals of its own is a method, so a recursive action's frames stay
         // small even unoptimized, where each local keeps its own stack slot
         if let Some(folded) = self.enumerate_folded(e, env, &br)? {

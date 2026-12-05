@@ -327,3 +327,127 @@ fn a_safety_model_keeps_no_initial_orbit() {
     assert_eq!(out.status.code(), Some(0), "{v}");
     assert_eq!(totals(&v), (1, 2), "{v}");
 }
+
+/// A step that violates `[][x' = 0]_x` is pruned by CONSTRAINT `Keep`: TLC counts the pruned
+/// successor before stopping (exit 13, 2 generated and 1 distinct, trace 0 -> 1). The JIT
+/// once emitted constrained generation events after pruned checks, reporting 1 generated
+const PRUNED_COUNT: &str = r"---- MODULE PrunedCount ----
+VARIABLE x
+Init == x = 0
+Next == x' = 1
+Keep == x = 0
+P == [][x' = 0]_x
+====
+";
+
+/// The first action of `A \cdot B` generates an intermediate state before `B` violates `P`:
+/// TLC counts that intermediate state before stopping (exit 13, 3 generated and 2 distinct,
+/// trace 0 -> 2). The JIT once emitted constrained generation events after kept states,
+/// reporting 2 generated
+const CDOT_EARLY_STOP: &str = r"---- MODULE CdotEarlyStop ----
+VARIABLE x
+Init == x = 0
+A == x' = 1
+B == x' = 2
+Next == A \cdot B
+P == [][x' = 0]_x
+====
+";
+
+#[test]
+fn constrained_and_cdot_states_before_first_action_failure_are_counted() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let spill = dir.path().join("spill");
+    let spill = arg(&spill);
+    let cases = [
+        (
+            "PrunedCount",
+            PRUNED_COUNT,
+            "INIT Init\nNEXT Next\nCONSTRAINT Keep\nPROPERTY P\n",
+            (1u64, 2u64),
+            [json!({"x": 0}), json!({"x": 1})],
+            true,
+        ),
+        (
+            "CdotEarlyStop",
+            CDOT_EARLY_STOP,
+            "INIT Init\nNEXT Next\nPROPERTY P\n",
+            (2u64, 3u64),
+            [json!({"x": 0}), json!({"x": 2})],
+            false,
+        ),
+    ];
+    for b in BACKENDS {
+        for (name, tla, cfg, want_totals, want_trace, pruned_last) in &cases {
+            for extra in [&[][..], &["--spill", spill, "--spill-ram", "0"]] {
+                let (code, v) = check(dir.path(), name, tla, cfg, b, extra);
+                let at = format!("{name} {b} {extra:?}: {v}");
+                assert_eq!(code, Some(13), "{at}");
+                assert_eq!(v["violation"]["property"], "P", "{at}");
+                assert_eq!(totals(&v), *want_totals, "{at}");
+                assert_eq!(trace(&v), *want_trace, "{at}");
+                let last = v["trace"].as_array().expect("trace").last().expect("last");
+                assert_eq!(
+                    last["pruned"].as_bool().unwrap_or(false),
+                    *pruned_last,
+                    "{at}"
+                );
+            }
+        }
+    }
+}
+
+/// Expanding x = 1 generates x = 3, which divides by zero in P's state atom before expanding
+/// x = 2 in the same level generates x = 4 violating Inv. TLC stops on P's evaluation error
+/// (exit 255, 4 generated, 4 distinct, 2 on queue, depth 3, trace 0 -> 1); warpspec stops on
+/// evaluating P's atom (exit 76) rather than hiding it behind Inv (exit 12, trace 0 -> 2 -> 4)
+const ATOM_THIS_LEVEL: &str = r"---- MODULE AtomThisLevel ----
+EXTENDS Integers
+VARIABLE x
+Init == x = 0
+Next == CASE x = 0 -> x' \in {1, 2} [] x = 1 -> x' = 3 [] x = 2 -> x' = 4 [] OTHER -> UNCHANGED x
+Inv == x # 4
+P == <>(IF x = 3 THEN 1 \div (x - 3) = 0 ELSE FALSE)
+====
+";
+
+#[test]
+fn an_earlier_source_states_atom_error_stops_before_a_later_invariant_in_the_same_level() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let spill = dir.path().join("spill");
+    let spill = arg(&spill);
+    let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\nPROPERTY P\n";
+    let (spec, conf) = write_spec(dir.path(), "AtomThisLevel", ATOM_THIS_LEVEL, cfg);
+    for b in BACKENDS {
+        for extra in [&[][..], &["--spill", spill, "--spill-ram", "0"]] {
+            let mut args = vec![
+                "check",
+                arg(&spec),
+                arg(&conf),
+                "--cpu",
+                "--cpu-backend",
+                b,
+                "--json",
+            ];
+            args.extend(extra);
+            let out = run(&args);
+            let v = json(&out);
+            let at = format!("{b} {extra:?}: {v}");
+            assert_eq!(out.status.code(), Some(76), "{at}");
+            assert_eq!(v["result"], "error", "{at}");
+            assert_eq!(v["error"]["kind"], "evaluation", "{at}");
+            assert!(v["violation"].is_null(), "{at}");
+            assert!(v["trace"].is_null(), "{at}");
+            assert!(
+                v["error"]["message"]
+                    .as_str()
+                    .is_some_and(|m| m.contains("P: ") && !m.contains("Inv")),
+                "{at}"
+            );
+            assert_eq!(v["runner"]["stopped_bfs"]["generated"], 4, "{at}");
+            assert_eq!(v["runner"]["stopped_bfs"]["distinct"], 4, "{at}");
+            assert_eq!(v["runner"]["stopped_bfs"]["queue"], 2, "{at}");
+            assert_eq!(v["runner"]["stopped_bfs"]["depth"], 3, "{at}");
+        }
+    }
+}

@@ -234,7 +234,7 @@ pub fn run(
     let secs = out.seconds.max(1e-9);
     let summary = json!({
         "spec": model.meta.name, "mode": "metal", "generated_model": true,
-        "state_bytes": 8 * model.meta.words as u64, "init": init, "distinct": t.distinct,
+        "state_bytes": 8 * model.meta.words as u64, "init": init, "init_generated": model.meta.init_generated, "distinct": t.distinct,
         "generated_all": t.gen_all, "generated_in_model": t.gen_in,
         "depth": t.depth, "widest_level": t.widest, "seconds": out.seconds,
         "distinct_per_s": t.distinct as f64 / secs, "generated_per_s": t.gen_all as f64 / secs,
@@ -476,6 +476,7 @@ fn live(
     let mut summary = json!({
         "spec": model.meta.name, "mode": "metal-liveness", "generated_model": true,
         "state_bytes": 8 * model.meta.words as u64, "init": model.init_states(),
+        "init_generated": model.meta.init_generated,
         "distinct": tot.distinct, "generated_all": tot.gen_all, "generated_in_model": tot.gen_in,
         "depth": tot.depth, "widest_level": tot.widest, "seconds": secs,
         "distinct_per_s": tot.distinct as f64 / per_s, "generated_per_s": tot.gen_all as f64 / per_s,
@@ -703,7 +704,8 @@ pub fn run_compact(
     let secs = out.seconds.max(1e-9);
     let summary = json!({
         "spec": model.meta.name, "mode": "metal", "generated_model": true,
-        "state_bytes": 8 * model.meta.words as u64, "init": model.init_states(), "distinct": t.distinct,
+        "state_bytes": 8 * model.meta.words as u64, "init": model.init_states(),
+        "init_generated": model.meta.init_generated, "distinct": t.distinct,
         "generated_all": t.gen_all, "generated_in_model": t.gen_in,
         "depth": t.depth, "widest_level": t.widest, "seconds": out.seconds,
         "distinct_per_s": t.distinct as f64 / secs, "generated_per_s": t.gen_all as f64 / secs,
@@ -1107,6 +1109,7 @@ pub fn stage(
     report.runner_log = parsed.log;
     report.runner = parsed.raw;
     report.stopped_bfs = parsed.stopped_bfs;
+    report.init_generated = parsed.init_generated;
     let mut verdict = parsed.verdict;
     let failed = ran
         .stop
