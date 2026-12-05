@@ -2,7 +2,7 @@
 //!
 //! The generated model lists the initial states the search keeps (`init()`) apart from the
 //! failures of those the CONSTRAINT prunes (`SpecMeta::init_pruned`), and gives each its place
-//! in Init's order (`SpecMeta::init_at`). TLC checks each state as Init generates it, does
+//! in Init's order (`SpecMeta::init_replay`). TLC checks each state as Init generates it, does
 //! Init's prints and register writes as it goes, and stops at the first failure, so a search
 //! that keeps TLC's verdict, counts and prints walks them here in that order
 
@@ -29,10 +29,13 @@ pub enum Item {
 /// states first
 pub fn items<P: Spec>() -> Vec<(u32, Item)> {
     let (kept, pruned) = (P::init().len(), P::meta().init_pruned.len());
-    let at = P::meta().init_at;
+    let replay = P::meta().init_replay;
     // the model ABI and the generator give a place for each, or none
-    debug_assert!(at.is_empty() || at.len() == kept + pruned);
-    let place = |k: usize| at.get(k).copied().unwrap_or(k as u32);
+    debug_assert!(match replay {
+        crate::generated::InitReplay::Indexed(at) => at.is_empty() || at.len() == kept + pruned,
+        crate::generated::InitReplay::AllBeforeFirstCheck => true,
+    });
+    let place = |k: usize| replay.place(k);
     let mut v: Vec<(u32, Item)> = (0..kept).map(|i| (place(i), Item::Kept(i))).chain((0..pruned).map(|j| (place(kept + j), Item::Pruned(j)))).collect();
     // stable, so a kept state and a pruned one never share a place, but a kept state that
     // repeats an earlier one's place keeps its order
@@ -256,7 +259,7 @@ pub fn check_and_admit<P: Spec>(mut admit: impl FnMut(&P::St) -> Admit) -> Check
     let init = P::init();
     let mut outcome = Checked::Passed;
     for (at, item) in items::<P>() {
-        crate::rt::start_through(u64::from(at));
+        start_through::<P>(at);
         match item {
             Item::Kept(i) => {
                 let s = &init[i];
@@ -504,6 +507,12 @@ impl<P: Spec> LiveEval<P> {
     }
 }
 
+/// Does Init's effects a search does before it checks the state at place `at`, as the model's
+/// [`InitReplay`](crate::generated::InitReplay) numbers them
+pub fn start_through<P: Spec>(at: u32) {
+    crate::rt::start_through(P::meta().init_replay.effects_through(at));
+}
+
 /// `f` with every effect muted, as a search that did Init's effects already checks again
 fn muted<T>(f: impl FnOnce() -> T) -> T {
     let was = crate::rt::mute(crate::rt::Mute::All);
@@ -519,7 +528,7 @@ fn walk<P: Spec, F>(checks: PrunedChecks, candidates: Candidates, mut kept: impl
     let init = P::init();
     let mut seen = HashSet::with_capacity(init.len());
     for (at, item) in items::<P>() {
-        crate::rt::start_through(u64::from(at));
+        start_through::<P>(at);
         let fail = match item {
             Item::Kept(i) => {
                 let s = &init[i];

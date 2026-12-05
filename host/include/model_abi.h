@@ -259,8 +259,9 @@ typedef struct {
     uint32_t (*live_tableau)(void *ctx, const uint64_t *state, uint64_t *out);
     /* version 12: the place in Init's order of each state init emits, then of each
        pruned->init_codes entry (how many initial states Init generated before it); the
-       effects runtime->start does pass their place as fx. Empty (len 0) when the model gives
-       none, whose kept states then come first and its effects before them */
+       effects runtime->start does pass their place as fx. Empty (len 0) when the places are
+       the states' own indices, kept states first; the effects still pass those places. A
+       runner does every effect of an older table's start before it checks the first state */
     ws_u32_slice init_at;
 } ws_model_vtable;
 

@@ -118,6 +118,19 @@ fn c_model_runs_under_continue_and_dfid() {
     assert_eq!(v["dfid"]["complete"], true);
 }
 
+/// A model library's start sets two registers before its one initial state, whose invariant
+/// reads the second: a version 11 table, whose effect numbers say nothing of Init's order, has
+/// every effect done before the first check, as version 12 has by placing both at Init's start
+#[test]
+fn startup_effects_run_before_the_first_check() {
+    for (name, defines) in [("runtime_start_v11", &["-DABI_V11"][..]), ("runtime_start_v12", &[][..])] {
+        let lib = build_from("runtime_start.c", name, defines);
+        let (ok, v, stderr) = host(&["gen-cpu-bfs", "--lib", lib.to_str().unwrap(), "--threads", "1"]);
+        assert!(ok, "{name}: {v} {stderr}");
+        assert_eq!(counts(&v), (1, 2, 1), "{name}: {v}");
+    }
+}
+
 /// A checkpoint of a model library resumes under the same library, with TLC's counts or the
 /// whole trace from Init, and is refused under another library
 #[test]

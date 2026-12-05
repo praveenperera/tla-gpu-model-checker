@@ -66,7 +66,7 @@ use std::sync::{Mutex, OnceLock};
 
 use color_eyre::eyre::{Result, WrapErr, bail, ensure, eyre};
 
-use crate::generated::{Fault, GenSink, InitStop, LiveCheck, LiveMeta, ModelCode, OverflowAction, Spec, SpecMeta};
+use crate::generated::{Fault, GenSink, InitReplay, InitStop, LiveCheck, LiveMeta, ModelCode, OverflowAction, Spec, SpecMeta};
 use crate::trace;
 
 /// The version of the table layout this runner reads, and a model it builds declares
@@ -346,8 +346,9 @@ pub struct ModelVTable {
     /// `pruned.init_codes` entry: how many initial states Init generated before its state.
     /// The effects `runtime.start` does carry their place as their number, the `fx` of
     /// `reg_set` and `pr_begin`: each follows the checks of the states placed before it. Empty
-    /// (len 0) when the model gives none, whose kept states then come first and its effects
-    /// before them
+    /// (len 0) when the places are the states' own indices, kept states first, which the
+    /// effects still carry. An older table's effects are all done before the first check
+    /// ([`InitReplay::AllBeforeFirstCheck`])
     pub init_at: U32Slice,
 }
 
@@ -797,11 +798,19 @@ unsafe fn parse(vt: *const ModelVTable, lib: Option<libloading::Library>, code: 
     if let Some(why) = init.bad {
         bail!("init emitted {why}");
     }
-    // SAFETY: the caller's contract; an older table's zeroed field reads as no places
-    let init_at = unsafe { items(vt.init_at.ptr, vt.init_at.len, "init_at")? };
-    let kept = init.states.len() / m.words;
-    ensure!(init_at.is_empty() || init_at.len() == kept + init_pruned.len(), "init_at holds {} places for {kept} initial states and {} pruned ones", init_at.len(), init_pruned.len());
-    let init_at: &'static [u32] = Vec::leak(init_at.to_vec());
+    // an older table numbers its start's effects without regard to Init's order, and promises
+    // them all before its first state is checked
+    let init_replay = if version >= 12 {
+        let kept = init.states.len() / m.words;
+        let n = vt.init_at.len;
+        // the length is checked before the slice is borrowed, which a wrong one need not back
+        ensure!(n == 0 || n == kept + init_pruned.len(), "init_at holds {n} places for {kept} initial states and {} pruned ones", init_pruned.len());
+        // SAFETY: the caller's contract
+        let init_at = unsafe { items(vt.init_at.ptr, n, "init_at")? };
+        InitReplay::Indexed(Vec::leak(init_at.to_vec()))
+    } else {
+        InitReplay::AllBeforeFirstCheck
+    };
     let meta: &'static SpecMeta = Box::leak(Box::new(SpecMeta {
         name,
         code,
@@ -822,7 +831,7 @@ unsafe fn parse(vt: *const ModelVTable, lib: Option<libloading::Library>, code: 
         pruned_property: if pruned.is_some() { PRUNED_PROPERTY } else { 0 },
         pruned_truncated: if pruned.is_some() { PRUNED_TRUNCATED } else { 0 },
         init_pruned,
-        init_at,
+        init_replay,
         pruned_checks: pruned.is_some(),
         live,
         intern: intern.map(|_| crate::generated::InternHooks { export: dynamic_export, install: dynamic_install }),
@@ -2073,7 +2082,10 @@ mod tests {
                 successors_batch: None,
                 overflow_site: Some(Self::overflow_site),
                 live_tableau: l.on.then_some(Self::live_tableau as LiveTableauFn),
-                init_at: u32s(m.init_at),
+                init_at: u32s(match m.init_replay {
+                    InitReplay::Indexed(at) => at,
+                    InitReplay::AllBeforeFirstCheck => &[],
+                }),
             }))
         }
     }
@@ -2375,16 +2387,21 @@ mod tests {
         assert_eq!(interned(6), (false, false));
         assert_eq!(interned(7), (true, true));
 
-        // version 11's table ends before `init_at`, so a stray slice there is never read,
-        // while version 12 reads and validates `init_at`
+        // version 11's table ends before `init_at`, so a stray slice there is never read, and
+        // its start's effects all run before Init's first check; version 12 reads and
+        // validates `init_at`, here backed by 99 live places that are too many
         let vt = Bridge::<P>::vtable(true).cast_mut();
         unsafe {
             (*vt).abi_version = 11;
             (*vt).init_at = U32Slice { ptr: std::ptr::dangling(), len: 99 };
         }
         let loaded = unsafe { parse(vt, None, ModelCode::Library(0)) }.expect("v11 ignores init_at");
-        assert!(loaded.meta.init_at.is_empty());
-        refuse(&|v, _| v.init_at = U32Slice { ptr: std::ptr::dangling(), len: 99 }, "init_at holds 99 places");
+        assert_eq!(loaded.meta.init_replay, InitReplay::AllBeforeFirstCheck);
+        let vt = Bridge::<P>::vtable(true);
+        let loaded = unsafe { parse(vt, None, ModelCode::Library(0)) }.expect("a v12 table");
+        assert!(matches!(loaded.meta.init_replay, InitReplay::Indexed(_)));
+        let many: &'static [u32] = Vec::leak(vec![0u32; 99]);
+        refuse(&|v, _| v.init_at = U32Slice { ptr: many.as_ptr(), len: many.len() }, "init_at holds 99 places");
 
         // temporal PROPERTIES under SYMMETRY load: `liveness.rs` checks them over every state
         let vt = Bridge::<generated::live_weak::Params>::vtable(true).cast_mut();

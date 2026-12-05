@@ -261,10 +261,9 @@ pub struct SpecMeta {
     /// Init's states the CONSTRAINT prunes that fail a check TLC still makes on them, one
     /// failure code each
     pub init_pruned: &'static [u32],
-    /// The place in Init's order of each of `init()`'s states, then of each `init_pruned`
-    /// entry: how many initial states Init generated before its state. Empty for a model
-    /// that gives none, whose kept states come first ([`crate::init_order`])
-    pub init_at: &'static [u32],
+    /// How Init's states are ordered and when the model's start effects run among their
+    /// checks ([`crate::init_order`])
+    pub init_replay: InitReplay,
     /// Whether CONSTRAINT or ACTION_CONSTRAINT prunes states TLC still checks, which GPU
     /// kernels built without `--cfg warpspec_gpu_pruned_checks` skip
     pub pruned_checks: bool,
@@ -279,6 +278,40 @@ pub struct SpecMeta {
     /// `--dump-dot` and `--coverage` reads: every generated model, and a model library of ABI
     /// version 3 on
     pub labels_each_copy: bool,
+}
+
+/// How a model places Init's states in Init's order and numbers the effects its start does
+/// (`RuntimeMeta::start`), which decides when a search does each among Init's checks
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InitReplay {
+    /// Each effect is numbered by the place in Init's order of the state Init generated after
+    /// it, so the search does it once the states before that place are checked. Holds the place
+    /// of each of `init()`'s states, then of each `init_pruned` entry: how many initial states
+    /// Init generated before it; empty when the places are the states' own indices, kept states
+    /// first. Every generated model, and a model library of ABI version 12 on
+    Indexed(&'static [u32]),
+    /// A model library before ABI version 12, whose effect numbers say nothing of Init's
+    /// order: its kept states come first, and every effect of its start is done before the
+    /// first state is checked, as those versions promise
+    AllBeforeFirstCheck,
+}
+
+impl InitReplay {
+    /// The place in Init's order of item `k`: `init()[k]`, or `init_pruned[k - init().len()]`
+    pub fn place(self, k: usize) -> u32 {
+        match self {
+            Self::Indexed(at) => at.get(k).copied().unwrap_or(k as u32),
+            Self::AllBeforeFirstCheck => k as u32,
+        }
+    }
+
+    /// The highest effect number a search does before it checks the state at place `at`
+    pub fn effects_through(self, at: u32) -> u64 {
+        match self {
+            Self::Indexed(_) => u64::from(at),
+            Self::AllBeforeFirstCheck => u64::MAX,
+        }
+    }
 }
 
 /// The arena of a generated model whose states hold handles into it, as the generator's
@@ -1125,7 +1158,7 @@ macro_rules! models {
                         pruned_property: $name::PRUNED_PROPERTY,
                         pruned_truncated: $name::PRUNED_TRUNCATED,
                         init_pruned: $name::INIT_PRUNED,
-                        init_at: $name::INIT_AT,
+                        init_replay: $crate::generated::InitReplay::Indexed($name::INIT_AT),
                         pruned_checks: $name::HAS_PRUNED_CHECKS,
                         live: $crate::generated::LiveMeta {
                             on: $name::live::ON,

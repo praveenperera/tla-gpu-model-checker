@@ -613,7 +613,7 @@ pub fn reconstruct_all<P: Spec>(targets: &[Target], checks: PrunedChecks, thread
     let mut first_at = Vec::new();
     let mut pruned_at = Vec::new();
     for (at, item) in crate::init_order::items::<P>() {
-        crate::rt::start_through(u64::from(at));
+        crate::init_order::start_through::<P>(at);
         match item {
             crate::init_order::Item::Kept(k) => {
                 let s = &P::init()[k];
