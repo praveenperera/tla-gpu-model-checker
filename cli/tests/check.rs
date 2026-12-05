@@ -7873,12 +7873,12 @@ fn dump_dot_and_coverage_match_tlc() {
         },
         Case {
             // Big's step to the state that fails Small is written before Div fails to
-            // evaluate, as TLC tries Big first. Div's error in Small's level may come first
-            // in TLC's order (`MultiOverflowInv`), which no layout settles, so the run stops
-            // on it (75) rather than report the violation
+            // evaluate, as TLC tries Big first, and one-worker TLC stops there, so the
+            // labeled search reports Small (TLC 2026.11.28 exits 12) where the plain search,
+            // which keeps no order in the level, stops on Div's error (75)
             args: &["cli/tests/specs/DivStep.tla"],
             oracle: "divstep",
-            exit: 75,
+            exit: 12,
             coverage: None,
             pruned: 0,
         },
@@ -8177,7 +8177,7 @@ fn dump_dot_and_coverage_match_tlc() {
         "--coverage",
         "--json",
     ]);
-    assert_eq!(out.status.code(), Some(75), "{}", stdout(&out));
+    assert_eq!(out.status.code(), Some(12), "{}", stdout(&out));
     let v = json(&out);
     assert_eq!(v["coverage_constraint_pruned"], 0);
 
@@ -10799,9 +10799,10 @@ mod runtime_builtins {
 
 /// `--dump-dot` and `--coverage` under every CPU backend: the zero-rustc backend runs the
 /// labeled search through the model ABI, so each writes the dump and counts rustc does and
-/// reaches the plain search's verdict, with deadlock checked and under `--no-deadlock`, and
-/// each places a successor that fails to evaluate where `successors` met it and labels each
-/// copy of a successor with the action that built it
+/// reaches the plain search's verdict, with deadlock checked and under `--no-deadlock`, or
+/// TLC's where the plain search ranks a level's failures and stops on one TLC never meets,
+/// and each places a successor that fails to evaluate where `successors` met it and labels
+/// each copy of a successor with the action that built it
 #[test]
 fn dump_dot_and_coverage_agree_across_cpu_backends() {
     let cases: [(&str, &[&str], &str, i32); 8] = [
@@ -10810,9 +10811,10 @@ fn dump_dot_and_coverage_agree_across_cpu_backends() {
         ("cli/tests/specs/MultiLabel.tla", &[], "ok", 0),
         // a state whose successors the CONSTRAINT all pruned is ranked
         ("cli/tests/specs/OnlyPruned.tla", &[], "ok", 0),
-        // the dump keeps Big's step, built before Div fails to evaluate, and Div's error in
-        // Small's level stops the run
-        ("cli/tests/specs/DivStep.tla", &[], "error", 75),
+        // the dump keeps Big's step, built before Div fails to evaluate, and stops the run
+        // there, as one-worker TLC does (exit 12), where Div's error in Small's level stops
+        // the plain search (75)
+        ("cli/tests/specs/DivStep.tla", &[], "error", 12),
         ("specs/regress/TraceDeadlock.tla", &[], "deadlock", 11),
         (
             "specs/regress/TraceDeadlock.tla",
@@ -10859,7 +10861,12 @@ fn dump_dot_and_coverage_agree_across_cpu_backends() {
             let at = format!("{spec} {flags:?} {backend}");
             assert_eq!(v["cpu_backend"], backend, "{at}: {v}");
             assert_eq!(out.status.code(), Some(code), "{at}: {v}");
-            assert_eq!(verdict(&v), verdict(&plain), "{at}");
+            if plain["exit_code"] == code {
+                assert_eq!(verdict(&v), verdict(&plain), "{at}");
+            } else {
+                assert_eq!(v["violation"]["property"], "Small", "{at}: {v}");
+                assert_eq!(v["trace"][1]["vars"]["x"], 2, "{at}: {v}");
+            }
             let text = std::fs::read_to_string(&dot).expect("the dump");
             seen.push((backend, text, coverage_rows(&v)));
         }

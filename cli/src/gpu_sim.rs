@@ -290,6 +290,7 @@ mod tests {
             traces: 2000,
             depth: 30,
             seed: 7,
+            num: 2000,
         }
     }
 

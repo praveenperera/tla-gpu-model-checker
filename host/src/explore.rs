@@ -370,8 +370,8 @@ struct Dump {
     witness: Option<WitnessLog>,
     /// The search passed the point where one-worker TLC stops
     stopped: bool,
-    /// TLC's totals at that point, when it is a new successor that fails an invariant and the
-    /// search knows how many successors TLC generated before it
+    /// TLC's totals at that point, when it is a deadlock, or a new successor that fails an
+    /// invariant and the search knows how many successors TLC generated before it
     at_stop: Option<AtStop>,
 }
 
@@ -384,6 +384,43 @@ struct AtStop {
     distinct: u64,
     /// States queued and not yet expanded
     queue: u64,
+}
+
+/// Where one-worker TLC stops in the level the search expands, as far as the search
+/// knows it: TLC stops at the first failure it meets, while the search meets every failure
+/// of the level before it ranks them
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FirstStop {
+    /// No state of the level has failed so far
+    Clear,
+    /// A state with no successor, which TLC reports before expanding any later one
+    Deadlock,
+    /// A new successor fails the invariant with this `invariants_hold` code, the first it
+    /// fails
+    Invariant(u32),
+    /// A successor that failed to evaluate, or a pruned one that fails a check, comes first,
+    /// or their places among the others are not known, so the level's failures are ranked
+    /// as the plain search ranks them
+    Unplaced,
+}
+
+impl FirstStop {
+    /// The stop, once `at` is met in TLC's order, if none came before it
+    fn meet(&mut self, at: Self) {
+        if *self == Self::Clear {
+            *self = at;
+        }
+    }
+
+    /// The error bits and invariant code the run stops with, given the level's whole `err`
+    /// and lowest `inv`: TLC's first stop when the search knows it
+    fn reported(self, err: u64, inv: u32) -> (u64, u32) {
+        match self {
+            Self::Deadlock => (ERR_DEADLOCK, 0),
+            Self::Invariant(code) => (ERR_INVARIANT, code),
+            Self::Clear | Self::Unplaced => (err, inv),
+        }
+    }
 }
 
 /// How the search ended, apart from a failure of the runner itself
@@ -678,6 +715,7 @@ fn search<P: Spec>(
         tot.widest = tot.widest.max(level.len() as u64);
         crate::progress::level(tot.depth, tot.gen_all, tot.distinct, level.len() as u64);
         let action_stop = bound.action && bound.levels == Some(tot.depth);
+        let mut first = FirstStop::Clear;
         let mut next = Vec::new();
         let mut pos = 0;
         while pos < level.len() {
@@ -699,25 +737,40 @@ fn search<P: Spec>(
                         c.pruned(e.gen_all - e.gen_in - e.failed);
                     }
 
-                    // the level reports the error `check` ranks first, as the plain search
-                    // does, while the dump stops where TLC meets the first: a deadlock
-                    // before writing anything from the state, and a successor that fails
-                    // to evaluate after the ones the actions before it built
+                    // the level reports the failure TLC meets first when the search knows it,
+                    // and otherwise the error `check` ranks first, as the plain search does,
+                    // while the dump stops where TLC meets the first: a deadlock before
+                    // writing anything from the state, and a successor that fails to evaluate
+                    // after the ones the actions before it built
                     if e.failed > 0 {
                         err |= ERR_ENCODING;
                     }
+                    if e.dead {
+                        // one-worker TLC stops here, having queued the new states before it,
+                        // and its depth is the deepest state it found
+                        if !dump.stopped {
+                            let found = next.len() as u64;
+                            dump.at_stop = Some(AtStop {
+                                depth: if found == 0 { tot.depth } else { tot.depth + 1 },
+                                generated: gen_before,
+                                distinct: tot.distinct.saturating_add(found),
+                                queue: ((level.len() - src) as u64).saturating_add(found),
+                            });
+                        }
+                        err |= ERR_DEADLOCK;
+                        first.meet(FirstStop::Deadlock);
+                        dump.stopped = true;
+                    }
                     // a pruned successor that fails a check stops the run after its level,
-                    // ranked as a kept one would be, and the dump after this state
+                    // ranked as a kept one would be, and the dump after this state, as its
+                    // place among this state's successors is not known
                     err |= e.pruned_err;
                     inv = first_failure(inv, e.pruned_inv);
-                    if e.pruned_err != 0
-                        && let Some(w) = dump.witness()
-                    {
-                        w.inexact("a successor the CONSTRAINT prunes fails a check, and which of the other successors TLC generated before it is not known")?;
-                    }
-                    if e.dead {
-                        err |= ERR_DEADLOCK;
-                        dump.stopped = true;
+                    if e.pruned_err != 0 {
+                        first.meet(FirstStop::Unplaced);
+                        if let Some(w) = dump.witness() {
+                            w.inexact("a successor the CONSTRAINT prunes fails a check, and which of the other successors TLC generated before it is not known")?;
+                        }
                     }
                     // TLC ranks a state whose successors the CONSTRAINT all pruned too; one
                     // that failed is ranked only by the edges written before its failure,
@@ -731,6 +784,9 @@ fn search<P: Spec>(
 
                     for s in &chunk.succ[e.first..e.first + e.len] {
                         if s.before_failure == 0 {
+                            // the failed successor comes before this one, and may be an error
+                            // TLC raises or only the encoding's limit, where TLC carries on
+                            first.meet(FirstStop::Unplaced);
                             dump.stopped = true;
                         }
                         let new = seen.insert(s.fp);
@@ -780,10 +836,14 @@ fn search<P: Spec>(
                                 }
                                 err |= ERR_INVARIANT;
                                 inv = first_failure(inv, s.inv);
+                                first.meet(FirstStop::Invariant(s.inv));
                                 dump.stopped = true;
                             }
                         }
                         copies_before = copies_before.saturating_add(u64::from(s.mult));
+                    }
+                    if e.failed > 0 {
+                        first.meet(FirstStop::Unplaced);
                     }
                     if e.failed > 0 || e.pruned_err != 0 {
                         dump.stopped = true;
@@ -794,8 +854,10 @@ fn search<P: Spec>(
 
         tot.distinct += next.len() as u64;
         dump.level()?;
-        // a level's errors stop the run once it is expanded, as in the plain search
-        if let Err(e) = check::<P>(err, inv) {
+        // a level's errors stop the run once it is expanded, as in the plain search, with the
+        // failure TLC stops at, so the verdict, its trace and the totals at the stop agree
+        let (stop_err, stop_inv) = first.reported(err, inv);
+        if let Err(e) = check::<P>(stop_err, stop_inv) {
             return Ok(Ended::Spec(e));
         }
         level = next;

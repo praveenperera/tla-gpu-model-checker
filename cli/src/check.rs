@@ -46,13 +46,38 @@ impl Threads {
     }
 }
 
+/// `--threads`: a count TLC's `-workers` takes too, a Java int, from 1 to 2^31 - 1, or `auto`
 pub fn parse_threads(s: &str) -> Result<Threads, String> {
     if s == "auto" {
         return Ok(Threads::Auto);
     }
     s.parse::<NonZeroUsize>()
+        .ok()
+        .filter(|n| i32::try_from(n.get()).is_ok())
         .map(Threads::Fixed)
-        .map_err(|_| format!("expected a positive thread count or `auto`, not {s:?}"))
+        .ok_or_else(|| format!("expected a thread count from 1 to 2147483647 or `auto`, not {s:?}"))
+}
+
+/// `--num-traces`: a count as [`parse_count`] reads it, up to 2^63 - 1, the largest
+/// `-simulate num` TLC takes, a Java long
+pub fn parse_traces(s: &str) -> Result<u64, String> {
+    let n = parse_count(s)?;
+    if i64::try_from(n).is_err() {
+        return Err(format!("TLC simulates at most 2^63 - 1 behaviors, not {s}"));
+    }
+    Ok(n)
+}
+
+/// `--depth` under `--simulate`: a count as [`parse_count`] reads it, up to 2^31 - 1, the
+/// largest `-depth` TLC takes, a Java int
+pub fn parse_sim_depth(s: &str) -> Result<u64, String> {
+    let n = parse_count(s)?;
+    if i32::try_from(n).is_err() {
+        return Err(format!(
+            "TLC walks at most 2^31 - 1 steps a behavior, not {s}"
+        ));
+    }
+    Ok(n)
 }
 
 /// A positive count written as a number or as `2^k`
@@ -759,7 +784,7 @@ pub(crate) fn prepare(
             (None, None) => RunSeed::Random,
         },
         simulate: opts.simulate.map(|s| SimulateMode {
-            traces: s.traces,
+            num: s.num,
             depth: s.depth,
         }),
         no_deadlock: opts.no_deadlock,

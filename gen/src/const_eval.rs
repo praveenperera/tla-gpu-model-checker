@@ -20,7 +20,7 @@ use crate::stage::TlcOrder;
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
-use std::num::NonZeroUsize;
+use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
 
 /// What `TLCGet("config")` reports and where file operators resolve relative paths
@@ -33,7 +33,7 @@ pub struct Config {
     pub fingerprint: Option<i64>,
     /// TLC's workers, which `TLCGet("config").worker` reports and each keep a copy of every
     /// register
-    pub workers: NonZeroUsize,
+    pub workers: Workers,
     /// The cfg's CHECK_DEADLOCK
     pub deadlock: bool,
     /// The directory relative file names are resolved against, TLC's working directory
@@ -67,14 +67,37 @@ pub enum Effects {
     Withhold,
 }
 
+/// How many workers TLC runs: a Java int, from 1 to 2^31 - 1, as TLC's `-workers` takes it
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Workers(NonZeroU32);
+
+impl Workers {
+    /// TLC's default
+    pub const ONE: Self = Self(NonZeroU32::MIN);
+
+    /// `n` workers, when TLC can run that many
+    pub fn new(n: u64) -> Option<Self> {
+        u32::try_from(n)
+            .ok()
+            .filter(|&n| i32::try_from(n).is_ok())
+            .and_then(NonZeroU32::new)
+            .map(Self)
+    }
+
+    pub fn get(self) -> u32 {
+        self.0.get()
+    }
+}
+
 /// How TLC runs the spec, `TLCGet("config").mode` with the settings that mode reports
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum RunMode {
     /// TLC's breadth-first search, `bfs`
     #[default]
     Bfs,
-    /// TLC's random simulation, `simulate`, of `traces` behaviors of up to `depth` steps
-    Simulate { traces: u64, depth: u64 },
+    /// TLC's random simulation, `simulate`, of up to `depth` steps a behavior; `num` is its
+    /// `-simulate num`, the Java long it parsed, or Long.MAX_VALUE when not given
+    Simulate { num: i64, depth: u64 },
 }
 
 /// Where the run's seed comes from, which decides what `TLCGet("config").seed` reports and
@@ -114,7 +137,7 @@ impl Default for Config {
         Self {
             seed: Seed::Random,
             fingerprint: None,
-            workers: NonZeroUsize::MIN,
+            workers: Workers::ONE,
             deadlock: true,
             io_dir: PathBuf::from("."),
             replay: None,
@@ -1291,14 +1314,29 @@ impl Builtins {
                 if let Some(why) = &run.named_unknown {
                     return Err(unknown(why));
                 }
-                let workers = self.workers();
-                let mut named: Vec<(CV, CV)> = self
-                    .registers
-                    .borrow()
+                let workers = self.workers().get();
+                let registers = self.registers.borrow();
+                let named_regs: Vec<_> = registers
                     .iter()
                     .filter(|(k, _)| matches!(k, CV::Str(s) if s.starts_with("s:")))
-                    .map(|(k, v)| (k.clone(), CV::Tup(vec![v.clone(); workers])))
                     .collect();
+                // a copy of each register for each worker, which a run with TLC's largest
+                // worker counts cannot hold, where TLC runs out of memory too
+                let copies = u64::try_from(named_regs.len())
+                    .ok()
+                    .and_then(|n| n.checked_mul(u64::from(workers)))
+                    .filter(|&n| n <= MAX_NAMED_COPIES);
+                if copies.is_none() {
+                    return Err(unknown(&format!(
+                        "it holds a copy of each of the {} named registers for each of TLC's {workers} workers, more than the {MAX_NAMED_COPIES} copies warpspec builds",
+                        named_regs.len()
+                    )));
+                }
+                let mut named: Vec<(CV, CV)> = named_regs
+                    .into_iter()
+                    .map(|(k, v)| (k.clone(), CV::Tup(vec![v.clone(); workers as usize])))
+                    .collect();
+                drop(registers);
                 let counts = match run.possible {
                     Some(_) => run.possible_counts()?,
                     None => CV::Tup(Vec::new()),
@@ -1452,8 +1490,8 @@ impl Builtins {
     }
 
     /// The workers the run had, which TLC keeps a copy of each register for
-    pub fn workers(&self) -> usize {
-        self.config.workers.get()
+    pub fn workers(&self) -> Workers {
+        self.config.workers
     }
 
     /// The fields of `TLCGet("config")` in the run's mode, each its value or why it is not
@@ -1463,7 +1501,7 @@ impl Builtins {
         let long = |v: i64| CV::Str(v.to_string());
         let mut f = vec![
             ("deadlock", Ok(CV::Bool(self.config.deadlock))),
-            ("worker", Ok(CV::Int(self.workers() as i64))),
+            ("worker", Ok(CV::Int(i64::from(self.workers().get())))),
             (
                 "seed",
                 self.config
@@ -1485,12 +1523,17 @@ impl Builtins {
                         .ok_or(Unknown::Fingerprint),
                 ),
             ]),
-            RunMode::Simulate { traces, depth } => {
-                let int = |n: u64| CV::Int(i64::try_from(n).unwrap_or(i64::MAX));
+            RunMode::Simulate { num, depth } => {
+                // TLC reports `num` times the workers as a Java int, the long product cut to
+                // its low 32 bits, so a run with no `num` reports -1 on one worker
+                let traces = num.wrapping_mul(i64::from(self.workers().get())) as i32;
                 f.extend([
                     ("mode", Ok(CV::Str("simulate".into()))),
-                    ("traces", Ok(int(traces))),
-                    ("depth", Ok(int(depth))),
+                    ("traces", Ok(CV::Int(i64::from(traces)))),
+                    (
+                        "depth",
+                        Ok(CV::Int(i64::try_from(depth).unwrap_or(i64::MAX))),
+                    ),
                     ("aril", Ok(long(0))),
                     ("sched", Ok(CV::Str("random".into()))),
                 ])
@@ -3160,6 +3203,10 @@ pub const PER_STATE: &str = "the generated model does not track it yet";
 /// The named register TLC's `_Possible` module counts each `_POSSIBLE` predicate's
 /// witnesses in
 pub const POSSIBLE_REGISTER: &str = "s:_possible";
+
+/// The most register copies `TLCGet("all:named")` builds, a copy of each named register for
+/// each worker
+const MAX_NAMED_COPIES: u64 = 1 << 20;
 
 const COUNTERS: &[&str] = &["distinct", "generated", "diameter", "queue", "duration"];
 

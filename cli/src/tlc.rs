@@ -379,11 +379,7 @@ pub fn parse(args: &[OsString]) -> Result<Invocation, ArgError> {
                 }));
             }
             "-deadlock" => inv.no_deadlock = true,
-            "-workers" => {
-                let v = value("-workers")?;
-                inv.workers =
-                    Some(check::parse_threads(&v).map_err(|why| bad("-workers", &v, why))?);
-            }
+            "-workers" => inv.workers = Some(workers(&value("-workers")?)?),
             "-continue" => inv.continue_search = true,
             "-dfid" => {
                 let v = value("-dfid")?;
@@ -394,7 +390,7 @@ pub fn parse(args: &[OsString]) -> Result<Invocation, ArgError> {
                 // TLC's sub-options follow as one argument, `num=10,file=t`
                 sim_options = args.next_if(|n| n.contains('=') && !n.starts_with('-'));
             }
-            "-depth" => depth = Some(count("-depth", &value("-depth")?)?),
+            "-depth" => depth = Some(sim_depth(&value("-depth")?)?),
             "-seed" => {
                 let v = value("-seed")?;
                 // TLC's seed is a Java long
@@ -552,7 +548,7 @@ pub fn parse(args: &[OsString]) -> Result<Invocation, ArgError> {
     if let Some(options) = sim_options {
         for option in options.split(',') {
             match option.split_once('=') {
-                Some(("num", n)) => traces = Some(count("-simulate num", n)?),
+                Some(("num", n)) => traces = Some(sim_num(n)?),
                 _ => {
                     return Err(ArgError::Unsupported {
                         flag: format!("-simulate {option}"),
@@ -564,7 +560,9 @@ pub fn parse(args: &[OsString]) -> Result<Invocation, ArgError> {
     }
     if simulate {
         inv.simulate = Some(runner::Simulate {
-            traces: traces.unwrap_or(runner::Simulate::DEFAULT_TRACES),
+            // without num TLC walks behaviors until it is stopped, and reports Long.MAX_VALUE
+            num: traces.unwrap_or(i64::MAX),
+            traces: traces.map_or(runner::Simulate::DEFAULT_TRACES, i64::unsigned_abs),
             depth: depth.unwrap_or(runner::Simulate::DEFAULT_DEPTH),
             seed: seed.unwrap_or_else(check::random_seed),
         });
@@ -654,8 +652,58 @@ fn bad(flag: &str, value: &str, why: String) -> ArgError {
     }
 }
 
-fn count(flag: &str, v: &str) -> Result<u64, ArgError> {
-    check::parse_count(v).map_err(|why| bad(flag, v, why))
+/// `-workers N|auto` as TLC parses it: a Java int, of at least 1
+fn workers(v: &str) -> Result<Threads, ArgError> {
+    if v == "auto" {
+        return Ok(Threads::Auto);
+    }
+    let n: i32 = v.parse().map_err(|_| {
+        ArgError::Tlc(format!(
+            "Error: worker number or 'auto' required. But encountered {v}"
+        ))
+    })?;
+    usize::try_from(n)
+        .ok()
+        .and_then(NonZeroUsize::new)
+        .map(Threads::Fixed)
+        .ok_or_else(|| ArgError::Tlc("Error: at least one worker required.".into()))
+}
+
+/// `-simulate num=N` as TLC parses it, a Java long, of which warpspec walks only a positive
+/// number of behaviors
+fn sim_num(v: &str) -> Result<i64, ArgError> {
+    let n: i64 = v.parse().map_err(|_| {
+        bad(
+            "-simulate num",
+            v,
+            "TLC reads it as a Java long, and stops on any other value".into(),
+        )
+    })?;
+    match n > 0 {
+        true => Ok(n),
+        false => Err(bad(
+            "-simulate num",
+            v,
+            "warpspec walks a positive number of behaviors".into(),
+        )),
+    }
+}
+
+/// `-depth N` as TLC parses it, a Java int, of which warpspec walks only a positive number of
+/// steps
+fn sim_depth(v: &str) -> Result<u64, ArgError> {
+    let n: i32 = v.parse().map_err(|_| {
+        ArgError::Tlc(format!(
+            "Error: An integer for trace length required. But encountered {v}"
+        ))
+    })?;
+    u64::try_from(n).ok().filter(|&n| n > 0).ok_or_else(|| {
+        bad(
+            "-depth",
+            v,
+            "warpspec walks a positive number of steps".into(),
+        )
+    })
 }
 
 /// The options `warpspec check` refuses together, refused here before any check runs
@@ -762,10 +810,9 @@ impl Invocation {
                 fp: self.fp,
                 // TLC's workers, one unless -workers says otherwise, whatever threads warpspec
                 // runs
-                workers: TlcWorkers(
-                    self.workers
-                        .map_or(NonZeroUsize::MIN, Threads::count_nonzero),
-                ),
+                workers: self
+                    .workers
+                    .map_or_else(TlcWorkers::default, TlcWorkers::of),
                 ..GenFlags::default()
             },
             dfid: self.dfid,
@@ -2358,11 +2405,19 @@ mod tests {
             .expect("a simulation parses")
             .simulate
             .expect("a simulation");
-        assert_eq!((sim.traces, sim.depth, sim.seed), (7, 9, -3i64 as u64));
+        assert_eq!(
+            (sim.traces, sim.depth, sim.seed, sim.num),
+            (7, 9, -3i64 as u64, 7)
+        );
         // -simulate without sub-options leaves the next argument alone
         let bare = parsed(&["-simulate", "S"]).expect("a bare -simulate parses");
         assert_eq!(bare.spec, PathBuf::from("S.tla"));
-        assert_eq!(bare.simulate.map(|s| s.traces), Some(10_000));
+        // without num TLC walks until stopped and reports Long.MAX_VALUE, where warpspec
+        // walks its default
+        assert_eq!(
+            bare.simulate.map(|s| (s.traces, s.num)),
+            Some((10_000, i64::MAX))
+        );
 
         let inv = parsed(&["-depth", "5", "-seed", "-1", "-dfid", "6", "S"]).expect("parses");
         assert_eq!(inv.dfid, NonZeroU32::new(6));
@@ -2448,10 +2503,21 @@ mod tests {
         for (argv, want) in cases {
             assert_eq!(parsed(argv).as_ref().err(), Some(want), "{argv:?}");
         }
+        // TLC's own words for a count it does not take
         let bad = parsed(&["-workers", "zero", "S"]).expect_err("a bad count");
-        assert!(
-            matches!(&bad, ArgError::BadValue { flag, value, .. } if flag == "-workers" && value == "zero"),
-            "{bad:?}"
+        assert_eq!(
+            bad,
+            ArgError::Tlc("Error: worker number or 'auto' required. But encountered zero".into())
+        );
+        let bad = parsed(&["-workers", "-1", "S"]).expect_err("no worker");
+        assert_eq!(
+            bad,
+            ArgError::Tlc("Error: at least one worker required.".into())
+        );
+        let workers = parsed(&["-workers", "+2147483647", "S"]).expect("TLC's largest count");
+        assert_eq!(
+            workers.workers,
+            Some(Threads::Fixed(NonZeroUsize::new(2147483647).unwrap()))
         );
         assert_eq!(
             ArgError::Unknown("-bogus".into()).to_string(),

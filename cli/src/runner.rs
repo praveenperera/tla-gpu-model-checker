@@ -522,6 +522,10 @@ pub struct Simulate {
     /// The most steps a behavior takes after its initial state
     pub depth: u64,
     pub seed: u64,
+    /// TLC's `-simulate num`, the Java long `TLCGet("config").traces` is computed from:
+    /// `traces` when it was given, and Long.MAX_VALUE when `warpspec tlc` was given none, as
+    /// TLC then walks behaviors until it is stopped
+    pub num: i64,
 }
 
 impl Simulate {
@@ -1285,6 +1289,7 @@ mod tests {
                 traces: 500,
                 depth: 40,
                 seed: 9,
+                num: 500,
             }),
         };
         let args: Vec<String> = command_for(&Exe::Built("/r".into()), &plan)
@@ -1307,6 +1312,7 @@ mod tests {
                     traces: 500,
                     depth: 40,
                     seed: 9,
+                    num: 500,
                 },
                 behavior: 141,
             },

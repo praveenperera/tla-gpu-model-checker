@@ -1,6 +1,6 @@
 //! Running `tla-gpu-gen`, the spec-to-Rust generator
 
-use std::num::NonZeroUsize;
+use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Instant;
@@ -61,7 +61,7 @@ pub struct GenFlags {
     /// alike; `check` sets it
     pub seed: RunSeed,
     /// TLC's `-simulate num=N` and `-depth`, or None for its breadth-first search: the mode
-    /// `TLCGet("config")` reports, which every generator run is given (`--simulate-traces`,
+    /// `TLCGet("config")` reports, which every generator run is given (`--simulate-num`,
     /// `--simulate-depth`); `check` sets it from the run's simulation
     pub simulate: Option<SimulateMode>,
     /// TLC's `-fp` (`--fp`), which `TLCGet("config").fingerprint` reports; without it TLC
@@ -76,13 +76,28 @@ pub struct GenFlags {
 }
 
 /// How many workers TLC runs, as `TLCGet("config").worker` reports them: 1 unless given, as
-/// TLC's default
+/// TLC's default, and at most 2^31 - 1, as TLC's count is a Java int
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct TlcWorkers(pub NonZeroUsize);
+pub struct TlcWorkers(NonZeroU32);
+
+impl TlcWorkers {
+    /// The workers TLC runs for `threads`: `check::parse_threads` keeps a given count within
+    /// TLC's, and `auto` is the machine's cores, which TLC's `-workers auto` runs too
+    pub fn of(threads: crate::check::Threads) -> Self {
+        let n = u32::try_from(threads.count())
+            .unwrap_or(u32::MAX)
+            .min(i32::MAX as u32);
+        Self(NonZeroU32::new(n).unwrap_or(NonZeroU32::MIN))
+    }
+
+    pub fn get(self) -> u32 {
+        self.0.get()
+    }
+}
 
 impl Default for TlcWorkers {
     fn default() -> Self {
-        Self(NonZeroUsize::MIN)
+        Self(NonZeroU32::MIN)
     }
 }
 
@@ -108,8 +123,8 @@ impl FpIndex {
 /// A simulation's settings `TLCGet("config")` reports
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SimulateMode {
-    /// The behaviors it walks, `-simulate num=N`
-    pub traces: u64,
+    /// TLC's `-simulate num=N`, the Java long it parsed, or Long.MAX_VALUE when not given
+    pub num: i64,
     /// The most steps each takes, `-depth N`
     pub depth: u64,
 }
@@ -132,7 +147,7 @@ pub enum RunSeed {
 /// The run's settings `TLCGet("config")` reports, which every generator run over the spec
 /// is given so that each evaluates as the others did
 fn run_settings(cmd: &mut Command, flags: &GenFlags) {
-    cmd.arg("--workers").arg(flags.workers.0.to_string());
+    cmd.arg("--workers").arg(flags.workers.get().to_string());
     match flags.seed {
         RunSeed::Random => {}
         RunSeed::Picked(s) => {
@@ -146,7 +161,7 @@ fn run_settings(cmd: &mut Command, flags: &GenFlags) {
         cmd.arg("--fp").arg(fp.get().to_string());
     }
     if let Some(sim) = flags.simulate {
-        cmd.arg("--simulate-traces").arg(sim.traces.to_string());
+        cmd.arg("--simulate-num").arg(sim.num.to_string());
         cmd.arg("--simulate-depth").arg(sim.depth.to_string());
     }
     if flags.no_deadlock {
@@ -881,7 +896,7 @@ pub fn input_key(
             flags.seed,
             flags.simulate,
             flags.fp.map(FpIndex::get),
-            flags.workers.0,
+            flags.workers.get(),
             flags.no_deadlock
         )
         .as_bytes(),

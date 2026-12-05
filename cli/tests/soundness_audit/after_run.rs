@@ -301,3 +301,49 @@ fn a_config_field_warpspec_does_not_know_is_refused() {
         );
     }
 }
+
+/// TLC (2026.11.28): `-workers 2 -simulate num=1` reports 2 traces, so Init is x = 2 and
+/// fails Inv, exit 12
+const SIM_WORKERS: &str = "---- MODULE SimWorkers ----
+EXTENDS TLC
+VARIABLE x
+Init == x = TLCGet(\"config\").traces
+Next == UNCHANGED x
+Inv == x = 1
+====
+";
+
+#[test]
+fn a_simulation_reports_its_traces_times_the_workers() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let (spec, conf) = write_spec(
+        dir.path(),
+        "SimWorkers",
+        SIM_WORKERS,
+        "INIT Init\nNEXT Next\nINVARIANT Inv\n",
+    );
+    for b in BACKENDS {
+        let out = run(&[
+            "check",
+            arg(&spec),
+            arg(&conf),
+            "--cpu",
+            "--cpu-backend",
+            b,
+            "--threads",
+            "2",
+            "--simulate",
+            "--num-traces",
+            "1",
+            "--depth",
+            "1",
+            "--seed",
+            "1",
+            "--json",
+        ]);
+        let v = json(&out);
+        assert_eq!(out.status.code(), Some(12), "{b}: {v}");
+        assert_eq!(v["violation"]["property"], "Inv", "{b}: {v}");
+        assert_eq!(v["trace"][0]["vars"]["x"], 2, "{b}: {v}");
+    }
+}

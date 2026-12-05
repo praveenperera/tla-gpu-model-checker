@@ -126,7 +126,7 @@ pub fn evaluate(args: &crate::Args, input: &Path) -> Result<()> {
     let at = |modules: &[Module], op: &str| {
         location(modules, op).map(|(m, r)| format!("{r} of module {m}"))
     };
-    let workers = g.builtins.workers() as u64;
+    let workers = u64::from(g.builtins.workers().get());
     let preds = possible::preds(&g, &modules, &cfg.possible, &levels, at).map_err(|m| eyre!(m))?;
     // a run that stopped with an error checks nothing after it, but TLC evaluated the
     // predicates on each initial state as it computed it, and on each successor it met, so
@@ -141,7 +141,7 @@ pub fn evaluate(args: &crate::Args, input: &Path) -> Result<()> {
     };
     if let Some(stopped) = after_error {
         let log = req["possible_log"].as_str().map(Path::new);
-        let workers = g.builtins.workers() as u64;
+        let workers = u64::from(g.builtins.workers().get());
         let met = match (stopped, log) {
             (StoppedIn::InitialStates, _) => possible::at_init_stop(
                 &g,

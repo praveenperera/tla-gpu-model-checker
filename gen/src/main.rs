@@ -42,7 +42,6 @@ use shadow::Loaded;
 use stage::{Cx, Env, Gen, V};
 use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use ty::{Edge, Layout, Promotion, Reach, Step, Ty};
@@ -142,18 +141,19 @@ struct Args {
     /// reports; without it TLC picks one at random, so reading it is refused
     #[arg(long, value_parser = clap::value_parser!(u8).range(0..fp64::POLYS.len() as i64))]
     fp: Option<u8>,
-    /// TLC's `-simulate num=N`: the run is TLC's simulation of N behaviors, which
-    /// `TLCGet("config")` reports, with `--simulate-depth`; without them it is TLC's
-    /// breadth-first search
-    #[arg(long, requires = "simulate_depth")]
-    simulate_traces: Option<u64>,
-    /// TLC's `-depth N` under `-simulate`: the most steps a behavior takes
-    #[arg(long, requires = "simulate_traces")]
+    /// TLC's `-simulate num=N`, the Java long TLC parsed, 9223372036854775807 when the run
+    /// gave none: the run is TLC's simulation, whose `TLCGet("config").traces` is N times the
+    /// workers as a Java int, with `--simulate-depth`; without them it is TLC's breadth-first
+    /// search
+    #[arg(long, requires = "simulate_depth", allow_negative_numbers = true)]
+    simulate_num: Option<i64>,
+    /// TLC's `-depth N` under `-simulate`, a Java int: the most steps a behavior takes
+    #[arg(long, requires = "simulate_num", value_parser = clap::value_parser!(u64).range(0..=i32::MAX as u64))]
     simulate_depth: Option<u64>,
     /// TLC's workers, which `TLCGet("config").worker` reports and each keep a copy of every
     /// register
-    #[arg(long, default_value_t = NonZeroUsize::MIN)]
-    workers: NonZeroUsize,
+    #[arg(long, default_value = "1", value_parser = parse_workers)]
+    workers: const_eval::Workers,
     /// TLC's `-deadlock`: `TLCGet("config").deadlock` is FALSE whatever the cfg's
     /// CHECK_DEADLOCK; the model's own deadlock check is the runner's to skip
     #[arg(long)]
@@ -1835,6 +1835,14 @@ fn startup_defs<'a>(modules: &'a [Module], g: &Gen) -> Vec<&'a str> {
         .collect()
 }
 
+/// `--workers`: TLC's worker count, a Java int of at least 1
+fn parse_workers(s: &str) -> std::result::Result<const_eval::Workers, String> {
+    s.parse::<u64>()
+        .ok()
+        .and_then(const_eval::Workers::new)
+        .ok_or_else(|| format!("expected a worker count from 1 to 2147483647, not {s:?}"))
+}
+
 /// What the run an `--io-record` lists saw: each file it wrote as it was before, and what each process it ran gave
 fn read_io_record(p: &Path) -> Result<const_eval::Record> {
     let text = std::fs::read_to_string(p).map_err(|e| eyre!("{}: {e}", p.display()))?;
@@ -2774,8 +2782,8 @@ fn builtins_config(
         } else {
             const_eval::Effects::Perform
         },
-        mode: match (args.simulate_traces, args.simulate_depth) {
-            (Some(traces), Some(depth)) => const_eval::RunMode::Simulate { traces, depth },
+        mode: match (args.simulate_num, args.simulate_depth) {
+            (Some(num), Some(depth)) => const_eval::RunMode::Simulate { num, depth },
             _ => const_eval::RunMode::Bfs,
         },
     })

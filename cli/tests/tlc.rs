@@ -4211,3 +4211,130 @@ fn a_witness_search_closes_with_tlcs_totals_at_the_stop() {
         );
     }
 }
+
+/// The search that writes `_POSSIBLE`'s witness log reports the failure one-worker TLC
+/// stops at, with its trace, totals and witnesses, though a deadlock or an invariant earlier
+/// in the cfg fails later in the same level (TLC 2026.11.28: InvBeforeDeadlock reports Inv,
+/// InvOrder reports B, DeadlockStop the deadlock at x = 2 before x = 13 fails Inv)
+#[test]
+fn a_witness_search_reports_the_failure_tlc_stops_at() {
+    let cases = [
+        (
+            "InvBeforeDeadlock",
+            12,
+            "Error: Invariant Inv is violated.\nError: The behavior up to this point is:\nState 1: <Initial predicate>\nx = 0\n\nState 2: <Next>\nx = 2\n",
+            "[Seen |-> 1, Never |-> 0]",
+            "3 states generated, 3 distinct states found, 1 states left on queue.\nThe depth of the complete state graph search is 2.\n",
+        ),
+        (
+            "InvOrder",
+            12,
+            "Error: Invariant B is violated.\nError: The behavior up to this point is:\nState 1: <Initial predicate>\nx = 0\n\nState 2: <Next>\nx = 1\n",
+            "[Seen |-> 1, Late |-> 0]",
+            "2 states generated, 2 distinct states found, 0 states left on queue.\nThe depth of the complete state graph search is 2.\n",
+        ),
+        (
+            "DeadlockStop",
+            11,
+            "Error: Deadlock reached.\nError: The behavior up to this point is:\nState 1: <Initial predicate>\nx = 0\n\nState 2: <Next>\nx = 2\n",
+            "[Seen |-> 1, Late |-> 0]",
+            "5 states generated, 5 distinct states found, 2 states left on queue.\nThe depth of the complete state graph search is 3.\n",
+        ),
+    ];
+    for backend in BACKENDS {
+        for (spec, exit, trace, witnesses, totals) in cases {
+            let (code, text) = one_worker(backend, spec, &[]);
+            assert_eq!(code, Some(exit), "{backend} {spec}: {text}");
+            assert!(text.contains(trace), "{backend} {spec}: {text}");
+            assert!(text.contains(witnesses), "{backend} {spec}: {text}");
+            assert!(text.contains(totals), "{backend} {spec}: {text}");
+        }
+    }
+}
+
+/// `TLCGet("config").traces` is TLC's `-simulate num` times its workers as a Java int, read
+/// in Init and in a POSTCONDITION alike, with Long.MAX_VALUE for a run with no num (TLC
+/// 2026.11.28: SimWorkers starts at x = 2, -2, 2 and -2147483648 below; SimTraces prints
+/// 15)
+#[test]
+fn a_simulation_reports_tlcs_trace_count() {
+    let sim = |workers: &'static str, num: Option<&'static str>| {
+        let mut args = vec!["-workers", workers, "-simulate"];
+        args.extend(num);
+        args.extend(["-depth", "1", "-seed", "1"]);
+        args
+    };
+    let cases = [
+        (sim("2", Some("num=1")), "x = 2\n"),
+        (sim("2", None), "x = -2\n"),
+        (sim("2", Some("num=4611686018427387905")), "x = 2\n"),
+        (sim("1", Some("num=2147483648")), "x = -2147483648\n"),
+    ];
+    for backend in BACKENDS {
+        for (args, state) in &cases {
+            let spec = format!("{DIR}/SimWorkers");
+            let out = tlc_on(backend, &repo(), &[&args[..], &[spec.as_str()]].concat());
+            let text = stdout(&out);
+            assert_eq!(out.status.code(), Some(12), "{backend} {args:?}: {text}");
+            assert!(
+                text.contains(&format!(
+                    "Error: Invariant Inv is violated by the initial state:\n{state}"
+                )),
+                "{backend} {args:?}: {text}"
+            );
+        }
+        let spec = format!("{DIR}/SimTraces");
+        let args = [&sim("3", Some("num=5"))[..], &[spec.as_str()]].concat();
+        let out = tlc_on(backend, &repo(), &args);
+        let text = stdout(&out);
+        assert_eq!(out.status.code(), Some(0), "{backend}: {text}");
+        assert!(text.contains("<<\"traces\", 15>>\n"), "{backend}: {text}");
+    }
+}
+
+/// TLC reads `-workers` as a Java int of at least 1, `-simulate num` as a Java long and
+/// `-depth` as a Java int, and stops with exit 1 on anything else before it checks a state;
+/// a count it takes but cannot build the workers' register copies for is refused (TLC
+/// 2026.11.28 runs out of memory under -workers 2147483647)
+#[test]
+fn worker_and_simulation_counts_are_read_as_tlc_reads_them() {
+    let spec = format!("{DIR}/NamedWorkerRange");
+    let cases: [(&[&str], &str); 5] = [
+        (
+            &["-workers", "2147483648"],
+            "Error: worker number or 'auto' required. But encountered 2147483648",
+        ),
+        (&["-workers", "0"], "Error: at least one worker required."),
+        (
+            &["-workers", "zero"],
+            "Error: worker number or 'auto' required. But encountered zero",
+        ),
+        (
+            &["-simulate", "num=9223372036854775808", "-depth", "1"],
+            "bad value \"9223372036854775808\" for -simulate num",
+        ),
+        (
+            &["-simulate", "-depth", "3000000000"],
+            "Error: An integer for trace length required. But encountered 3000000000",
+        ),
+    ];
+    for backend in BACKENDS {
+        for (args, why) in cases {
+            let out = tlc_on(backend, &repo(), &[args, &[spec.as_str()]].concat());
+            let text = stdout(&out);
+            assert_eq!(out.status.code(), Some(1), "{backend} {args:?}: {text}");
+            assert!(text.contains(why), "{backend} {args:?}: {text}");
+            assert!(
+                !text.contains("states generated"),
+                "{backend} {args:?}: {text}"
+            );
+        }
+        let out = tlc_on(backend, &repo(), &["-workers", "2147483647", &spec]);
+        let text = stdout(&out);
+        assert_eq!(out.status.code(), Some(1), "{backend}: {text}");
+        assert!(
+            text.contains("it holds a copy of each of the 1 named registers for each of TLC's 2147483647 workers, more than the 1048576 copies warpspec builds"),
+            "{backend}: {text}"
+        );
+    }
+}

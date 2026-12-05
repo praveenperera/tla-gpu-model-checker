@@ -428,11 +428,11 @@ struct CheckArgs {
     simulate: bool,
     /// With --simulate: behaviors to walk (a number or 2^k), TLC's `-simulate num=N`
     /// [default: 10000]
-    #[arg(long, alias = "traces", value_name = "N", value_parser = check::parse_count, requires = "simulate")]
+    #[arg(long, alias = "traces", value_name = "N", value_parser = check::parse_traces, requires = "simulate")]
     num_traces: Option<u64>,
     /// With --simulate: the most steps a behavior takes after its initial state (a number or
     /// 2^k) [default: 100]
-    #[arg(long, value_name = "N", value_parser = check::parse_count, requires = "simulate")]
+    #[arg(long, value_name = "N", value_parser = check::parse_sim_depth, requires = "simulate")]
     depth: Option<u64>,
     /// With --simulate: the seed every random choice derives from, so a run repeats exactly
     /// [default: a random seed, which the report prints]
@@ -934,10 +934,15 @@ fn check_options(args: CheckArgs, cpu_backend: CpuBackendChoice) -> CheckOptions
             args.gpu,
         ),
         cpu_backend,
-        simulate: args.simulate.then(|| runner::Simulate {
-            traces: args.num_traces.unwrap_or(runner::Simulate::DEFAULT_TRACES),
-            depth: args.depth.unwrap_or(runner::Simulate::DEFAULT_DEPTH),
-            seed: args.seed.unwrap_or_else(check::random_seed),
+        simulate: args.simulate.then(|| {
+            let traces = args.num_traces.unwrap_or(runner::Simulate::DEFAULT_TRACES);
+            runner::Simulate {
+                traces,
+                // `check::parse_traces` keeps it within TLC's long
+                num: i64::try_from(traces).unwrap_or(i64::MAX),
+                depth: args.depth.unwrap_or(runner::Simulate::DEFAULT_DEPTH),
+                seed: args.seed.unwrap_or_else(check::random_seed),
+            }
         }),
         replay: args.replay,
         seed: None,
@@ -967,7 +972,7 @@ fn check_options(args: CheckArgs, cpu_backend: CpuBackendChoice) -> CheckOptions
             all_init: false,
             postconditions: Vec::new(),
             // `TLCGet("config").worker` is the threads the check asks for
-            workers: generator::TlcWorkers(args.threads.count_nonzero()),
+            workers: generator::TlcWorkers::of(args.threads),
             ..Default::default()
         },
         dfid: args.dfid,
@@ -1193,7 +1198,8 @@ mod tests {
             runner::Simulate {
                 traces: 10_000,
                 depth: 100,
-                seed: 5
+                seed: 5,
+                num: 10_000,
             }
         );
         let random = opts(&["--simulate", "--num-traces", "2^4", "--depth", "7"])
