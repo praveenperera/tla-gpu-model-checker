@@ -452,28 +452,31 @@ impl<P: Spec> Engine<'_, P> {
                 (Via::Init, _) if !self.checks.init.is_empty() => {
                     state_bits.fill(0);
                     at_level(0);
-                    // the state atoms are evaluated in order up to the first error, which
-                    // leaves the atoms after it unknown: TLC stops on an error in any property,
-                    // so the run does too, rather than leave an initial-state property unchecked
+                    // initial-state conjuncts are evaluated first in cfg order, stopping at an
+                    // error, so walking cfg order reports whichever fails or errs first
                     let failed = P::live_state(&n.state, true, &mut state_bits);
-                    if failed != 0 {
-                        return Ok(Some(Failed { node: id, kind: "property evaluation error", name: atom_property::<P>(self.checks.init, failed - 1) }));
-                    }
-                    if let Some((p, _)) = self.checks.init.iter().find(|(_, a)| !holds(&state_bits, *a)) {
-                        return Ok(Some(Failed { node: id, kind: "initial-state property", name: p.to_string() }));
+                    for &(p, a) in self.checks.init {
+                        if failed == a + 1 {
+                            return Ok(Some(Failed { node: id, kind: "property evaluation error", name: atom_property::<P>(self.checks.init, a) }));
+                        }
+                        if !holds(&state_bits, a) {
+                            return Ok(Some(Failed { node: id, kind: "initial-state property", name: p.to_string() }));
+                        }
                     }
                 }
                 (Via::Slot(_), Some(parent)) if !self.checks.action.is_empty() => {
                     step_bits.fill(0);
                     at_level(n.level - 1);
                     let failed = P::live_step(&self.nodes[parent].state, &self.nodes[id].state, true, &mut step_bits);
-                    // the `[][A]_v` atoms are evaluated before any other, so an error in another
-                    // (an unchecked temporal property's) leaves them all known
-                    if failed != 0 && self.checks.action.iter().any(|(_, a)| *a == failed - 1) {
-                        return Ok(Some(Failed { node: id, kind: "property evaluation error", name: atom_property::<P>(self.checks.action, failed - 1) }));
-                    }
-                    if let Some((p, _)) = self.checks.action.iter().find(|(_, a)| !holds(&step_bits, *a)) {
-                        return Ok(Some(Failed { node: id, kind: "action property", name: p.to_string() }));
+                    // the `[][A]_v` atoms are evaluated first in cfg order, stopping at an error,
+                    // so walking cfg order reports whichever fails or errs first
+                    for &(p, a) in self.checks.action {
+                        if failed == a + 1 {
+                            return Ok(Some(Failed { node: id, kind: "property evaluation error", name: atom_property::<P>(self.checks.action, a) }));
+                        }
+                        if !holds(&step_bits, a) {
+                            return Ok(Some(Failed { node: id, kind: "action property", name: p.to_string() }));
+                        }
                     }
                 }
                 _ => {}
