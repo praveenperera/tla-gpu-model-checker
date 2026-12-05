@@ -1482,13 +1482,20 @@ fn check_invariants(
                 "The invariant of {n} is equal to {v}"
             )));
         }
-        if g.cfg_def(n).is_none() {
-            return Err(config_error(format!(
-                "the INVARIANT {n} named in the cfg is not defined in the spec"
-            )));
-        }
-        let r = g.subst.get(n.as_str()).map_or(n.as_str(), String::as_str);
-        if g.defs.get(r).is_some_and(|d| !d.params.is_empty()) {
+        let d = match g.cfg_binding(n) {
+            act::CfgBinding::JavaMethod(op) => {
+                return Err(config_error(format!(
+                    "The invariant of {n} is equal to the Java method {op}"
+                )));
+            }
+            act::CfgBinding::Undefined => {
+                return Err(config_error(format!(
+                    "the INVARIANT {n} named in the cfg is not defined in the spec"
+                )));
+            }
+            act::CfgBinding::Def(d) => d,
+        };
+        if !d.params.is_empty() {
             return Err(config_error(format!(
                 "the INVARIANT {n} takes arguments, and TLC requires one that takes none"
             )));
@@ -1497,6 +1504,7 @@ fn check_invariants(
             constant_value(g, "invariant", n, body)?;
             continue;
         }
+        let r = g.subst.get(n.as_str()).map_or(n.as_str(), String::as_str);
         if levels.get(r).is_some_and(|l| *l >= Level::Action) {
             return Err(Rejected::InvariantLevel {
                 invariant: n.clone(),
@@ -1517,6 +1525,11 @@ fn check_init_next(g: &Gen, cfg: &cfg::Base, startup: &StartupScope<'_>) -> Resu
         ("NEXT", "next state action", &cfg.next),
     ] {
         let Some(n) = n else { continue };
+        if matches!(g.cfg_binding(n), act::CfgBinding::JavaMethod(_)) {
+            return Err(config_error(format!(
+                "The {kind} {n} cannot be a constant."
+            )));
+        }
         let val_target = g.subst.get(n.as_str()).map_or(n.as_str(), String::as_str);
         let given = |x: &str| cfg.constants.iter().any(|(c, _)| c == x);
         let constant = given(val_target)
@@ -1549,6 +1562,11 @@ fn check_init_next(g: &Gen, cfg: &cfg::Base, startup: &StartupScope<'_>) -> Resu
 /// no arguments
 fn check_specification(g: &Gen, cfg: &cfg::Base, startup: &StartupScope<'_>) -> Result<()> {
     let Some(s) = &cfg.spec else { return Ok(()) };
+    if let act::CfgBinding::JavaMethod(op) = g.cfg_binding(s) {
+        return Err(config_error(format!(
+            "The value of {s} is equal to the Java method {op}"
+        )));
+    }
     let val_target = g.subst.get(s.as_str()).map_or(s.as_str(), String::as_str);
     if let Some(v) = cfg
         .constants
@@ -1601,15 +1619,7 @@ fn missing_next(cfg: &cfg::Base) -> color_eyre::Report {
 /// TRUE where TLC holds a value for it, a cfg value or a constant TLC computes at startup,
 /// or else a definition taking no arguments. A standard operator is a Java method to TLC,
 /// which is no constraint whatever value the cfg gives it
-fn check_constraints(
-    g: &Gen,
-    modules: &[Module],
-    cfg: &cfg::Base,
-    startup: &StartupScope<'_>,
-    standard_defs: &HashSet<String>,
-) -> Result<()> {
-    let user = |n: &str| modules.iter().any(|m| m.defs.iter().any(|d| d.name == n));
-    let declared = |n: &str| modules.iter().any(|m| m.constants.iter().any(|c| c == n));
+fn check_constraints(g: &Gen, cfg: &cfg::Base, startup: &StartupScope<'_>) -> Result<()> {
     let value = |n: &str| cfg.constants.iter().find(|(c, _)| c == n).map(|(_, v)| v);
     for (what, names) in [
         ("constraint", &cfg.constraints),
@@ -1619,28 +1629,21 @@ fn check_constraints(
             let has = |v: &dyn std::fmt::Display| {
                 config_error(format!("The {what} of {n} is equal to {v}"))
             };
-            let sub = cfg
-                .substitutions
-                .iter()
-                .find(|(x, _)| x == n)
-                .map(|(_, y)| y.as_str());
-            // what TLC holds for n: n's own value or definition, or what `n <- y` reads; the
-            // definitions the generator adds for the cfg (`[=]Len/1`) stand for n itself
-            let r = match sub {
-                Some(y) if !y.starts_with('[') && (declared(y) || user(y)) => y,
-                Some(_) | None => n.as_str(),
+            let d = match g.cfg_binding(n) {
+                act::CfgBinding::JavaMethod(op) => {
+                    return Err(has(&format!("the Java method {op}")));
+                }
+                act::CfgBinding::Def(d) => Some(d),
+                act::CfgBinding::Undefined => None,
             };
-            let standard = !user(r) && !declared(r) && standard_defs.contains(r);
-            if standard {
-                return Err(has(&format!("the Java method {r}")));
-            }
+            let r = g.subst.get(n.as_str()).map_or(n.as_str(), String::as_str);
             if let Some(v) = value(r) {
                 if *v != cfg::Value::Bool(true) {
                     return Err(has(v));
                 }
                 continue;
             }
-            if g.defs.get(r).is_some_and(|d| !d.params.is_empty()) {
+            if d.is_some_and(|d| !d.params.is_empty()) {
                 return Err(config_error(format!(
                     "TLC requires {what} not to take any argument, but one was given: {n}"
                 )));
@@ -1762,10 +1765,23 @@ fn check_cfg_names(g: &Gen, cfg: &cfg::Base) -> Result<()> {
     ] {
         named.extend(ns.iter().map(|n| (what, n)));
     }
-    if let Some((what, n)) = named.into_iter().find(|(_, n)| g.cfg_def(n).is_none()) {
-        return Err(config_error(format!(
-            "the {what} {n} named in the cfg is not defined in the spec"
-        )));
+    for (what, n) in named {
+        match g.cfg_binding(n) {
+            act::CfgBinding::Def(_) => {}
+            // PROPERTY, CONSTRAINT and ACTION_CONSTRAINT report Java methods in TLC's order
+            act::CfgBinding::JavaMethod(_)
+                if matches!(what, "PROPERTY" | "CONSTRAINT" | "ACTION_CONSTRAINT") => {}
+            act::CfgBinding::JavaMethod(op) => {
+                return Err(config_error(format!(
+                    "The {what} {n} is equal to the Java method {op}"
+                )));
+            }
+            act::CfgBinding::Undefined => {
+                return Err(config_error(format!(
+                    "the {what} {n} named in the cfg is not defined in the spec"
+                )));
+            }
+        }
     }
     if let Some(n) = cfg
         .properties
@@ -1903,6 +1919,11 @@ fn check_constant_properties<'c>(
         if let Some(v) = held.get(n) {
             return Err(config_error(format!("The property of {n} is equal to {v}")));
         }
+        if let act::CfgBinding::JavaMethod(op) = g.cfg_binding(n) {
+            return Err(config_error(format!(
+                "The property of {n} is equal to the Java method {op}"
+            )));
+        }
         // TLC checks at startup only a direct constant definition or built-in substitution;
         // a declared constant or a definition supplied via `<-` is checked on states
         if let Some(body) = startup.binding(g, n).constant_body() {
@@ -1916,6 +1937,11 @@ fn check_constant_properties<'c>(
         // zero-argument conjunct it holds as a value other than TRUE
         let value = |m: &str| {
             if let Some(v) = held.get(m) {
+                return Some(cfg_cv(v));
+            }
+            if g.java_methods.contains_key(m)
+                && let Some((_, v)) = cfg.constants.iter().find(|(c, _)| c == m)
+            {
                 return Some(cfg_cv(v));
             }
             // TLC computes each constant-level definition with no `<-` once, at startup, a
@@ -2843,6 +2869,8 @@ struct Front {
     /// The names in the root's scope whose definition a module-scoped override replaces,
     /// which TLC checks on states rather than at startup
     root_overridden: HashSet<String>,
+    /// Names that hold a standard Java method in TLC's top-level cfg `defns` table
+    java_methods: HashMap<String, String>,
 }
 
 /// Loads and checks `args.spec` and reads `args.cfg`, refusing what the generator does not
@@ -2918,7 +2946,8 @@ fn front(args: &Args) -> Result<Front> {
         .map(str::to_string)
         .collect();
     refuse_written_reads(&modules, &cfg, &root_overridden, &sources.levels)?;
-    resolve_standard_substitutions(&mut modules, &scopes, &mut cfg, &uses.standard_defs)?;
+    let standard_substs =
+        resolve_standard_substitutions(&mut modules, &scopes, &mut cfg, &uses.standard_defs)?;
     // the definition the cfg names (through a `<-`) as its module wrote it, before the
     // module-scoped overrides replace its body
     let written = |n: &String| {
@@ -3094,6 +3123,19 @@ fn front(args: &Args) -> Result<Front> {
             tables.push((name, cfg_cv(v)));
         }
     }
+    // standard module operators that no user definition, declared constant or explicit `<-`
+    // substitution replaces remain Java methods in TLC's top-level cfg table even when the cfg
+    // gives them an expression-level value (`CONSTANT Nat = TRUE`); an explicit `x <- StdOp`
+    // also binds `x` to that Java method
+    let mut java_methods = standard_substs;
+    for s in &uses.standard_defs {
+        let user = modules.iter().any(|m| m.defs.iter().any(|d| d.name == *s));
+        let declared = modules.iter().any(|m| m.constants.contains(s));
+        let explicit_sub = cfg.substitutions.iter().any(|(x, _)| x == s);
+        if !user && !declared && !explicit_sub {
+            java_methods.insert(s.clone(), s.clone());
+        }
+    }
     cfg.substitutions.extend(standard_values);
     let unscoped: Vec<&str> = cfg
         .substitutions
@@ -3129,6 +3171,7 @@ fn front(args: &Args) -> Result<Front> {
         held,
         builtin_substs,
         root_overridden,
+        java_methods,
     })
 }
 
@@ -3193,6 +3236,8 @@ struct CfgValues<'c> {
     scoped: &'c [cfg::ScopedValue],
     /// The constant function each table `F(a, b) = v` became, by its constant's name
     tables: Vec<(String, CV)>,
+    /// Names that hold a standard Java method in TLC's top-level cfg `defns` table
+    java_methods: HashMap<String, String>,
 }
 
 /// The stager over `modules`, with the cfg's constants and substitutions
@@ -3208,6 +3253,7 @@ fn new_gen<'a>(
     let CfgValues {
         scoped: scoped_values,
         tables,
+        java_methods,
     } = values;
     // the arena interns constants in TLC's order of names, which `order` is about to own
     let seeds = std::cell::RefCell::new(stage::dynv::Seeds::new(&order));
@@ -3259,6 +3305,7 @@ fn new_gen<'a>(
             .chain(tables)
             .collect(),
         subst: cfg.substitutions.iter().cloned().collect(),
+        java_methods,
         abstract_vars: std::mem::take(&mut uses.abstract_vars),
         inst_scope,
         memo: Default::default(),
@@ -3317,6 +3364,7 @@ fn compile_staged(
         held,
         builtin_substs,
         root_overridden,
+        java_methods,
     } = front(args)?;
     let named = checked_names(&cfg);
     let mut g = new_gen(
@@ -3326,6 +3374,7 @@ fn compile_staged(
         CfgValues {
             scoped: &scoped_values,
             tables,
+            java_methods,
         },
         cdot,
         order.clone(),
@@ -3425,10 +3474,7 @@ fn compile_staged(
                     init_next_written
                         .get(x)
                         .map(|d| &d.body)
-                        .or_else(|| {
-                            let r = g.subst.get(x).unwrap_or(x);
-                            g.defs.get(r.as_str()).map(|d| &d.body)
-                        })
+                        .or_else(|| g.cfg_def(x).map(|d| &d.body))
                         .ok_or_else(|| undefined(what, x))
                 };
                 (read("INIT", i)?, read("NEXT", n)?, Vec::new())
@@ -3446,7 +3492,7 @@ fn compile_staged(
                 ));
             }
         };
-    check_constraints(&g, &modules, &cfg, &startup, &uses.standard_defs)?;
+    check_constraints(&g, &cfg, &startup)?;
     check_tableau(&g, &cfg, &startup_true, &spec_temporal, args.skip_liveness)?;
     check_assumes(&g, &modules)?;
     // TLC's registers keep what the ASSUMEs set, so Init and the search start from them
@@ -3741,18 +3787,25 @@ fn compile_staged(
     let view_def = match &cfg.view {
         None => None,
         Some(n) => {
+            let d = match g.cfg_binding(n) {
+                act::CfgBinding::JavaMethod(_) => {
+                    return Err(config_error(format!(
+                        "The view function {n} cannot be a constant."
+                    )));
+                }
+                act::CfgBinding::Def(d) => d,
+                act::CfgBinding::Undefined => {
+                    bail!("VIEW {n}: the view function is not defined in the specification");
+                }
+            };
             // the cfg's `n <- m` makes m the view, as TLC evaluates it; `check_substitutions`
             // refuses a chain of them
             let r = g.subst.get(n.as_str()).map_or(n.as_str(), String::as_str);
-            // a variable is no definition, and TLC refuses it as the view too
-            let d = g.defs.get(r).ok_or(eyre!(
-                "VIEW {n}: the view function is not defined in the specification"
-            ))?;
             // a module-scoped override (`<-[M]`) of the view's own definition does not reach
             // TLC's view, which takes the body as the module wrote it
             let written = view_written
                 .as_deref()
-                .filter(|w| !std::ptr::eq(*w, *d) && w.params.is_empty())
+                .filter(|w| !std::ptr::eq(*w, d) && w.params.is_empty())
                 // a cfg value is the view's value, which TLC rejects as a constant
                 .filter(|_| !g.consts.contains_key(r));
             let d = written.unwrap_or(d);
@@ -5344,6 +5397,7 @@ fn eval_alias(args: &Args, input: &Path) -> Result<()> {
         levels,
         order,
         tables,
+        java_methods,
         ..
     } = front(args)?;
     let g = new_gen(
@@ -5353,6 +5407,7 @@ fn eval_alias(args: &Args, input: &Path) -> Result<()> {
         CfgValues {
             scoped: &scoped_values,
             tables,
+            java_methods,
         },
         cdot,
         order.clone(),
@@ -6040,7 +6095,7 @@ fn resolve_standard_substitutions(
     scopes: &subst::Scopes,
     cfg: &mut cfg::Base,
     standard_defs: &HashSet<String>,
-) -> Result<()> {
+) -> Result<HashMap<String, String>> {
     use warpspec_syntax::lower::{resolve_def_symbols, resolve_symbols, spelling};
     let defined: HashSet<String> = modules
         .iter()
@@ -6111,6 +6166,7 @@ fn resolve_standard_substitutions(
     // `[cfg]+(l, r) == l + r` stands for, as `x <- FALSE` takes `[cfg]FALSE`
     let mut operators = Vec::new();
     let mut named = Vec::new();
+    let mut standard_substs = HashMap::new();
     let pairs = cfg
         .substitutions
         .iter_mut()
@@ -6126,9 +6182,15 @@ fn resolve_standard_substitutions(
         spec_symbol(x);
         spec_symbol(y);
         if let Some(lowered) = standard(y) {
+            if m.is_none() {
+                standard_substs.insert(x.clone(), lowered.to_string());
+            }
             operators.push(lowered);
             *y = cfg::table_name(lowered);
         } else if named_standard(y) {
+            if m.is_none() {
+                standard_substs.insert(x.clone(), y.clone());
+            }
             // TLC calls the Java operator with as many arguments as x takes, whatever its own
             // arity, so two replacements by it may take different numbers of them
             let name = format!("{}/{k}", cfg::table_name(y));
@@ -6170,7 +6232,7 @@ fn resolve_standard_substitutions(
         }
     }
     if applied.is_empty() {
-        return Ok(());
+        return Ok(standard_substs);
     }
     let user = |op: &str| applied.contains(op);
     let copied = |op: &str| scoped_symbols.contains(op);
@@ -6190,7 +6252,7 @@ fn resolve_standard_substitutions(
             a.expr = resolve_symbols(&a.expr, &user);
         }
     }
-    Ok(())
+    Ok(standard_substs)
 }
 
 /// The standard operator whose own declaration a named instance copied as `d` (`I!+`), which

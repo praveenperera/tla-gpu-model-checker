@@ -33,6 +33,17 @@ fn int_code(v: &V) -> String {
 /// Action composition
 pub const CDOT: &str = "\\cdot";
 
+/// What TLC's top-level `defns` table holds for a name in the cfg file
+#[derive(Clone, Copy, Debug)]
+pub enum CfgBinding<'s, 'a> {
+    /// A standard module Java method (directly, even with a cfg value override, or via `x <- StdOp`)
+    JavaMethod(&'s str),
+    /// A spec definition, declared constant, cfg table, or user/built-in `<-` substitution
+    Def(&'a Def),
+    /// Not defined in the spec
+    Undefined,
+}
+
 impl<'a> Gen<'a> {
     /// Records the action a branch is named for, in the order Next reaches it, so coverage
     /// can list one no slot takes where TLC lists it
@@ -1321,15 +1332,33 @@ impl<'a> Gen<'a> {
         self.defs.get(n).copied().filter(|d| d.params.is_empty())
     }
 
-    /// The definition an INVARIANT, PROPERTY or constraint of the cfg names: the one a `<-`
-    /// puts in place of that name, constant or definition, which TLC checks under the name,
-    /// else the definition of that name
-    pub fn cfg_def(&self, n: &str) -> Option<&'a Def> {
-        self.subst
+    /// What TLC's top-level `defns` table holds for a name in the cfg file: a standard Java
+    /// method (even when the cfg gives it an expression-level value, or via `x <- StdOp`), a
+    /// spec/substituted definition, or nothing
+    pub fn cfg_binding<'s>(&'s self, n: &str) -> CfgBinding<'s, 'a> {
+        if let Some(op) = self.java_methods.get(n) {
+            return CfgBinding::JavaMethod(op.as_str());
+        }
+        match self
+            .subst
             .get(n)
             .and_then(|r| self.defs.get(r.as_str()))
             .or_else(|| self.defs.get(n))
             .copied()
+        {
+            Some(d) => CfgBinding::Def(d),
+            None => CfgBinding::Undefined,
+        }
+    }
+
+    /// The definition an INVARIANT, PROPERTY or constraint of the cfg names: the one a `<-`
+    /// puts in place of that name, constant or definition, which TLC checks under the name,
+    /// else the definition of that name; none for a standard Java method
+    pub fn cfg_def(&self, n: &str) -> Option<&'a Def> {
+        match self.cfg_binding(n) {
+            CfgBinding::Def(d) => Some(d),
+            CfgBinding::JavaMethod(_) | CfgBinding::Undefined => None,
+        }
     }
 
     /// The cfg's SPECIFICATION `Init /\ [][Next]_v /\ ...` split as TLC splits it
@@ -1339,7 +1368,8 @@ impl<'a> Gen<'a> {
     /// conjunct the generator cannot check, is left for the caller to refuse in TLC's order
     pub fn spec_parts(&self, spec: &str) -> R<SpecParts<'a>> {
         let d = self
-            .spec_def(spec)
+            .cfg_def(spec)
+            .filter(|d| !self.consts.contains_key(spec) && d.params.is_empty())
             .ok_or_else(|| format!("no definition {spec} without parameters"))?;
         let mut parts = SpecParts::default();
         let mut inits = Vec::new();

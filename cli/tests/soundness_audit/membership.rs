@@ -47,3 +47,74 @@ fn membership_errors_as_tlc_does() {
         assert_verdict(inv, &spec(inv), CFG, &[], Verdict::Error(75));
     }
 }
+
+/// TLC tests set membership by asking `member.equals(query)` even inside aggregates:
+/// `Any.equals(a_A)` is FALSE while `a_A.equals(Any)` stops with exit 75
+#[test]
+fn membership_uses_member_as_left_operand_in_aggregates() {
+    let vary = |inv: &str| {
+        format!(
+            "---- MODULE M ----\nEXTENDS Naturals, TLC, Sequences\nCONSTANTS a_A, a_B\nVARIABLES x, y\nInit == x = 0 /\\ y = a_A\nNext == x' = 1 /\\ y' = a_B\nInv == {inv}\n====\n"
+        )
+    };
+    let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\nCONSTANTS a_A = a_A a_B = a_B\n";
+    for inv in [
+        "<<y>> \\notin {<<Any>>}",
+        "[f |-> y] \\notin {[f |-> Any]}",
+        "{y} \\notin {{Any}}",
+    ] {
+        assert_verdict(inv, &vary(inv), cfg, &[], Verdict::Ok(2, 3));
+    }
+    assert_verdict(
+        "member Any then matching y violates",
+        &vary("<<a_A>> \\notin {<<Any>>, <<y>>}"),
+        cfg,
+        &[],
+        Verdict::Violated(12, "Inv"),
+    );
+    for inv in [
+        "<<Any>> \\notin {<<y>>}",
+        "[f |-> Any] \\notin {[f |-> y]}",
+        "{Any} \\notin {{y}}",
+    ] {
+        assert_verdict(inv, &vary(inv), cfg, &[], Verdict::Error(75));
+    }
+}
+
+/// TLC checks record-set, function-set, and product membership in its interned field/key
+/// order and short-circuits at the first field outside its set: later clashing fields are
+/// not tested, while an earlier clashing field raises exit 75
+#[test]
+fn record_set_membership_follows_tlc_field_order_and_short_circuits() {
+    let two_state = |inv: &str| {
+        format!(
+            "---- MODULE M ----\nEXTENDS Naturals, TLC\nVARIABLE x\nInit == x = 0\nNext == x' = 1\nInv == {inv}\n====\n"
+        )
+    };
+    let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\n";
+    for inv in [
+        "[zFirst |-> x + 1, aSecond |-> TRUE] \\notin [zFirst: {0}, aSecond: {0}]",
+        "[zFirst |-> 1, aSecond |-> TRUE] \\notin [zFirst: {0}, aSecond: {0}]",
+        "<<x + 1, TRUE>> \\notin ({0} \\X {0})",
+        "[zFirst |-> x + 1, aSecond |-> TRUE] \\notin [{\"zFirst\", \"aSecond\"} -> {0}]",
+    ] {
+        assert_verdict(inv, &two_state(inv), cfg, &[], Verdict::Ok(2, 3));
+    }
+    for inv in [
+        "[zFirst |-> TRUE, aSecond |-> x + 1] \\notin [zFirst: {0}, aSecond: {0}]",
+        "[zFirst |-> TRUE, aSecond |-> 1] \\notin [zFirst: {0}, aSecond: {0}]",
+        "<<TRUE, x + 1>> \\notin ({0} \\X {0})",
+        "[zFirst |-> TRUE, aSecond |-> x + 1] \\notin [{\"zFirst\", \"aSecond\"} -> {0}]",
+    ] {
+        assert_verdict(inv, &two_state(inv), cfg, &[], Verdict::Error(75));
+    }
+}
+
+/// Membership of a powerset in a powerset of a homogeneous set stays O(N log N) instead of
+/// scanning every element pairwise
+#[test]
+fn nested_powerset_membership_stays_fast() {
+    let tla = "---- MODULE M ----\nEXTENDS Integers\nVARIABLE x\nInit == x = 0\nNext == x' = x\nASSUME (SUBSET (1..13)) \\in SUBSET {E \\in SUBSET (1..21) : \\A e \\in E : e <= 13}\n====\n";
+    let cfg = "INIT Init\nNEXT Next\n";
+    assert_verdict("nested powerset", tla, cfg, &[], Verdict::Ok(1, 2));
+}

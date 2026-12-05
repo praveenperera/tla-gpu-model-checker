@@ -112,3 +112,103 @@ fn a_constant_substitution_fails_where_computing_it_fails() {
         Verdict::Ok(1, 2),
     );
 }
+
+/// TLC keeps a Java method in its cfg `defns` table for standard nullary operators such as
+/// `Nat`, `Int`, and `Any`: giving one a cfg value (`CONSTANT Nat = TRUE`) overrides
+/// expression evaluation (`Inv == Nat`), not the top-level cfg entry, so `INVARIANT Nat`,
+/// `PROPERTY Nat`, and `CONSTRAINT Nat` (and `Foo <- Nat`) still fail with exit 151, while
+/// expression-level uses and explicit `Nat <- Inv` / `Nat <- TRUE` keep working
+#[test]
+fn standard_operator_cfg_value_remains_java_method_for_cfg_checks() {
+    let base = |ext: &str, extra: &str| {
+        format!(
+            "---- MODULE M ----\nEXTENDS {ext}\nVARIABLE x\nInit == x = 0\nNext == UNCHANGED x\n{extra}\n====\n"
+        )
+    };
+    for (label, ext, extra, cfg) in [
+        (
+            "INVARIANT Nat with Nat = TRUE",
+            "Naturals",
+            "",
+            "INIT Init\nNEXT Next\nCONSTANT Nat = TRUE\nINVARIANT Nat\n",
+        ),
+        (
+            "PROPERTY Nat with Nat = TRUE",
+            "Naturals",
+            "",
+            "INIT Init\nNEXT Next\nCONSTANT Nat = TRUE\nPROPERTY Nat\n",
+        ),
+        (
+            "CONSTRAINT Nat with Nat = TRUE",
+            "Naturals",
+            "",
+            "INIT Init\nNEXT Next\nCONSTANT Nat = TRUE\nCONSTRAINT Nat\n",
+        ),
+        (
+            "INVARIANT Int with Int = TRUE",
+            "Integers",
+            "",
+            "INIT Init\nNEXT Next\nCONSTANT Int = TRUE\nINVARIANT Int\n",
+        ),
+        (
+            "PROPERTY Int with Int = TRUE",
+            "Integers",
+            "",
+            "INIT Init\nNEXT Next\nCONSTANT Int = TRUE\nPROPERTY Int\n",
+        ),
+        (
+            "INVARIANT Any with Any = TRUE",
+            "TLC",
+            "",
+            "INIT Init\nNEXT Next\nCONSTANT Any = TRUE\nINVARIANT Any\n",
+        ),
+        (
+            "PROPERTY Any with Any = TRUE",
+            "TLC",
+            "",
+            "INIT Init\nNEXT Next\nCONSTANT Any = TRUE\nPROPERTY Any\n",
+        ),
+        (
+            "INVARIANT Foo with Foo <- Nat",
+            "Naturals",
+            "CONSTANT Foo",
+            "INIT Init\nNEXT Next\nCONSTANT Foo <- Nat\nINVARIANT Foo\n",
+        ),
+        (
+            "PROPERTY Foo with Foo <- Nat",
+            "Naturals",
+            "CONSTANT Foo",
+            "INIT Init\nNEXT Next\nCONSTANT Foo <- Nat\nPROPERTY Foo\n",
+        ),
+    ] {
+        assert_verdict(label, &base(ext, extra), cfg, &[], Verdict::Error(151));
+    }
+    for (label, ext, extra, cfg) in [
+        (
+            "Inv == Nat with Nat = TRUE",
+            "Naturals",
+            "Inv == Nat",
+            "INIT Init\nNEXT Next\nCONSTANT Nat = TRUE\nINVARIANT Inv\n",
+        ),
+        (
+            "P == []Nat with Nat = TRUE",
+            "Naturals",
+            "P == []Nat",
+            "INIT Init\nNEXT Next\nCONSTANT Nat = TRUE\nPROPERTY P\n",
+        ),
+        (
+            "INVARIANT Nat with Nat <- Inv",
+            "Naturals",
+            "Inv == x = 0",
+            "INIT Init\nNEXT Next\nCONSTANT Nat <- Inv\nINVARIANT Nat\n",
+        ),
+        (
+            "CONSTRAINT Nat with Nat <- TRUE",
+            "Naturals",
+            "",
+            "INIT Init\nNEXT Next\nCONSTANT Nat <- TRUE\nCONSTRAINT Nat\n",
+        ),
+    ] {
+        assert_verdict(label, &base(ext, extra), cfg, &[], Verdict::Ok(1, 2));
+    }
+}

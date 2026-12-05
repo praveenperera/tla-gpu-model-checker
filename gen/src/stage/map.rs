@@ -593,7 +593,7 @@ impl<'a> Gen<'a> {
         let mut found = V::C(CV::Bool(false));
         for y in ys {
             let reached = self.not(cx, found.clone())?;
-            let same = self.eq_reached(cx, &reached, x, y)?;
+            let same = self.eq_reached(cx, &reached, y, x)?;
             found = self.or(cx, found, same)?;
             if matches!(found, V::C(CV::Bool(true))) {
                 break;
@@ -611,7 +611,7 @@ impl<'a> Gen<'a> {
             .map(|i| (u.list[i].clone(), self.dom_bit(cx, ws, i)))
             .collect();
         self.search_unordered(cx, false, items, |cx, y, g| {
-            self.test_reached(cx, g, |cx| self.eq(cx, x, &V::C(y.clone())))
+            self.test_reached(cx, g, |cx| self.eq(cx, &V::C(y.clone()), x))
         })
     }
 

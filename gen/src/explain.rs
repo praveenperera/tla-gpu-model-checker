@@ -53,6 +53,7 @@ pub fn explain_error(args: &Args, input: &Path) -> Result<()> {
         cdot,
         order,
         tables,
+        java_methods,
         ..
     } = front(args)?;
     let mut g = new_gen(
@@ -62,6 +63,7 @@ pub fn explain_error(args: &Args, input: &Path) -> Result<()> {
         CfgValues {
             scoped: &scoped_values,
             tables,
+            java_methods,
         },
         cdot,
         order.clone(),

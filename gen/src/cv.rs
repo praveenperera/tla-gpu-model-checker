@@ -680,6 +680,17 @@ impl CV {
                 // the value, and stops on comparing two values it does not compare, at the top
                 // or inside, as `{} \in 1..4` and `<<1>> \in {<<TRUE>>}` do
                 let found = xs.binary_search(self).is_ok();
+                // xs is sorted by CV::kind(): Bool(1), Int(2) and Str(3) each occupy a
+                // contiguous range, so a matching primitive can never stop on any member
+                let same_prim = matches!(
+                    (self, xs.first(), xs.last()),
+                    (CV::Bool(_), Some(CV::Bool(_)), Some(CV::Bool(_)))
+                        | (CV::Int(_), Some(CV::Int(_)), Some(CV::Int(_)))
+                        | (CV::Str(_), Some(CV::Str(_)), Some(CV::Str(_)))
+                );
+                if xs.is_empty() || same_prim {
+                    return Ok(found);
+                }
                 let stops = xs.iter().filter(|x| eq_stops(x, self, ord)).count();
                 if stops == 0 {
                     return Ok(found);
@@ -728,50 +739,127 @@ impl CV {
                     if !set_eq(&dom, d)? {
                         return Ok(false);
                     }
+                    let keys: Vec<&CV> = g.iter().map(|(k, _)| k).collect();
+                    if let Some(order) = ord.members(&keys) {
+                        for i in order {
+                            if !g[i].1.member(c, ord)? {
+                                return Ok(false);
+                            }
+                        }
+                        return Ok(true);
+                    }
+                    let (mut failed, mut missing) = (None, false);
                     for (_, v) in &g {
-                        if !v.member(c, ord)? {
-                            return Ok(false);
+                        match v.member(c, ord) {
+                            Ok(true) => {}
+                            Ok(false) => missing = true,
+                            Err(m) if m.starts_with(EVAL_ERROR) => {
+                                failed.get_or_insert(m);
+                            }
+                            Err(m) => return Err(m),
                         }
                     }
-                    Ok(true)
+                    match (failed, missing) {
+                        (Some(_), true) => Err(format!(
+                            "{self} \\in {s}: whether TLC finds a value outside the codomain before one whose test stops it depends on TLC's domain order, which the generator does not know"
+                        )),
+                        (Some(m), false) => Err(m),
+                        (None, missing) => Ok(!missing),
+                    }
                 }
-                Sym::Subset(b) => match self {
-                    CV::Set(xs) => {
-                        for x in xs {
+                Sym::Subset(b) => {
+                    let owned;
+                    let xs: &[CV] = match self {
+                        CV::Set(xs) => xs,
+                        // a described set, such as SUBSET (1..13), by its members, refused when it
+                        // has too many to list
+                        CV::Sym(_) => {
+                            owned = self.elems()?;
+                            &owned
+                        }
+                        _ => return self.wrong_kind(s),
+                    };
+                    // when no member of either set can fail comparison with any other, binary
+                    // search matches TLC in O(|xs| log |bs|) instead of scanning bs per element
+                    if let CV::Set(bs) = b
+                        && !SortShape::all(xs.iter())
+                            .unify(SortShape::all(bs.iter()))
+                            .bad()
+                    {
+                        return Ok(xs.iter().all(|x| bs.binary_search(x).is_ok()));
+                    }
+                    if let Some(sorted) = ord.sort(xs) {
+                        for x in sorted {
                             if !x.member(b, ord)? {
                                 return Ok(false);
                             }
                         }
-                        Ok(true)
+                        return Ok(true);
                     }
-                    // a described set, such as SUBSET (1..13), by its members, refused when it
-                    // has too many to list
-                    CV::Sym(_) => {
-                        for x in self.elems()? {
-                            if !x.member(b, ord)? {
-                                return Ok(false);
+                    let (mut failed, mut missing) = (None, false);
+                    for x in xs {
+                        match x.member(b, ord) {
+                            Ok(true) => {}
+                            Ok(false) => missing = true,
+                            Err(m) if m.starts_with(EVAL_ERROR) => {
+                                failed.get_or_insert(m);
                             }
+                            Err(m) => return Err(m),
                         }
-                        Ok(true)
                     }
-                    _ => self.wrong_kind(s),
-                },
+                    match (failed, missing) {
+                        (Some(_), true) => Err(format!(
+                            "{self} \\in {s}: whether TLC finds an element outside {b} before one whose test stops it depends on TLC's element order, which the generator does not know"
+                        )),
+                        (Some(m), false) => Err(m),
+                        (None, missing) => Ok(!missing),
+                    }
+                }
                 Sym::RecSet(fs) => match self {
                     CV::Rec(rf) => {
                         if rf.len() != fs.len() {
                             return Ok(false);
                         }
-                        let mut sorted = fs.clone();
-                        sorted.sort_by(|a, b| a.0.cmp(&b.0));
-                        for ((n, v), (m, s)) in rf.iter().zip(&sorted) {
-                            if n != m || !v.member(s, ord)? {
-                                return Ok(false);
+                        // TLC normalizes both field lists into its interned-name order and walks
+                        // them together, stopping at the first name mismatch or failing field test
+                        let rf_names: Vec<&str> = rf.iter().map(|(n, _)| n.as_str()).collect();
+                        let fs_names: Vec<&str> = fs.iter().map(|(n, _)| n.as_str()).collect();
+                        if let (Some(ro), Some(fo)) = (ord.fields(&rf_names), ord.fields(&fs_names))
+                        {
+                            for (&ri, &fi) in ro.iter().zip(&fo) {
+                                if rf[ri].0 != fs[fi].0 || !rf[ri].1.member(&fs[fi].1, ord)? {
+                                    return Ok(false);
+                                }
+                            }
+                            return Ok(true);
+                        }
+                        let mut by_name: BTreeMap<&str, &CV> =
+                            fs.iter().map(|(m, fset)| (m.as_str(), fset)).collect();
+                        let (mut failed, mut missing) = (None, false);
+                        for (n, v) in rf {
+                            let Some(fset) = by_name.remove(n.as_str()) else {
+                                missing = true;
+                                continue;
+                            };
+                            match v.member(fset, ord) {
+                                Ok(true) => {}
+                                Ok(false) => missing = true,
+                                Err(e) if e.starts_with(EVAL_ERROR) => {
+                                    failed.get_or_insert(e);
+                                }
+                                Err(e) => return Err(e),
                             }
                         }
-                        Ok(true)
+                        match (failed, missing) {
+                            (Some(_), true) => Err(format!(
+                                "{self} \\in {s}: whether TLC tests a field whose membership stops it before one that differs depends on TLC's string interning order, which the generator does not know"
+                            )),
+                            (Some(e), false) => Err(e),
+                            (None, missing) => Ok(!missing),
+                        }
                     }
                     // the empty tuple is the record with no fields to TLC
-                    CV::Tup(xs) if xs.is_empty() => Ok(false),
+                    CV::Tup(xs) if xs.is_empty() => Ok(fs.is_empty()),
                     // TLC converts no other value to a record
                     _ => self.wrong_kind(s),
                 },
@@ -893,6 +981,103 @@ fn java_set(s: &Sym) -> Option<u8> {
         Sym::Seq(_) => Some(2),
         Sym::Any => Some(3),
         _ => None,
+    }
+}
+
+/// The shape of a value for checking whether TLC can compare and sort values without
+/// stopping: a function carries its domain's shape and per-argument value shapes, since TLC
+/// compares two functions' domains, then their values argument by argument
+#[derive(Clone, PartialEq)]
+pub(crate) enum SortShape {
+    /// an untyped model value or an empty collection, which compares with anything
+    Any,
+    Bool,
+    Int,
+    Str,
+    /// a typed model value, by its type
+    Model(char),
+    Set(Box<SortShape>),
+    Fun(Box<SortShape>, BTreeMap<CV, SortShape>),
+    /// values TLC may fail to compare
+    Bad,
+}
+
+impl SortShape {
+    pub(crate) fn of(c: &CV) -> SortShape {
+        let fun = |dom: SortShape, kv: BTreeMap<CV, SortShape>| SortShape::Fun(Box::new(dom), kv);
+        match c {
+            CV::Bool(_) => SortShape::Bool,
+            CV::Int(_) => SortShape::Int,
+            CV::Str(_) => SortShape::Str,
+            CV::Model(m) => model_type(m).map_or(SortShape::Any, SortShape::Model),
+            CV::Tup(xs) => fun(
+                if xs.is_empty() {
+                    SortShape::Any
+                } else {
+                    SortShape::Int
+                },
+                (1..)
+                    .zip(xs)
+                    .map(|(i, x)| (CV::Int(i), SortShape::of(x)))
+                    .collect(),
+            ),
+            CV::Rec(fs) => fun(
+                if fs.is_empty() {
+                    SortShape::Any
+                } else {
+                    SortShape::Str
+                },
+                fs.iter()
+                    .map(|(n, x)| (CV::Str(n.clone()), SortShape::of(x)))
+                    .collect(),
+            ),
+            CV::Fun(kv) => fun(
+                SortShape::all(kv.iter().map(|(k, _)| k)),
+                kv.iter()
+                    .map(|(k, x)| (k.clone(), SortShape::of(x)))
+                    .collect(),
+            ),
+            CV::Set(xs) => SortShape::Set(Box::new(SortShape::all(xs.iter()))),
+            // Java sets such as `Seq({})` compare only with their own kind even when finite
+            CV::Sym(s) if java_set(s).is_some() => SortShape::Bad,
+            CV::Sym(_) => match (c.finite(), c.elems()) {
+                (Ok(true), Ok(xs)) => SortShape::of(&CV::Set(xs)),
+                _ => SortShape::Bad,
+            },
+        }
+    }
+
+    /// The shape of values that compare with every one of `xs`
+    pub(crate) fn all<'c>(xs: impl Iterator<Item = &'c CV>) -> SortShape {
+        xs.fold(SortShape::Any, |a, x| a.unify(SortShape::of(x)))
+    }
+
+    pub(crate) fn unify(self, o: SortShape) -> SortShape {
+        match (self, o) {
+            (SortShape::Any, x) | (x, SortShape::Any) => x,
+            (SortShape::Set(a), SortShape::Set(b)) => SortShape::Set(Box::new(a.unify(*b))),
+            (SortShape::Fun(d1, mut m1), SortShape::Fun(d2, m2)) => {
+                for (k, x) in m2 {
+                    let y = match m1.remove(&k) {
+                        Some(y) => y.unify(x),
+                        None => x,
+                    };
+                    m1.insert(k, y);
+                }
+                SortShape::Fun(Box::new(d1.unify(*d2)), m1)
+            }
+            (a, b) if a == b && a != SortShape::Bad => a,
+            _ => SortShape::Bad,
+        }
+    }
+
+    pub(crate) fn bad(&self) -> bool {
+        match self {
+            SortShape::Bad => true,
+            SortShape::Set(x) => x.bad(),
+            SortShape::Fun(d, m) => d.bad() || m.values().any(SortShape::bad),
+            _ => false,
+        }
     }
 }
 
