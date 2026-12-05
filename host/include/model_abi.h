@@ -1,4 +1,4 @@
-/* The warpspec model ABI, version 10, for C99 (host/src/model_abi.rs is the reference)
+/* The warpspec model ABI, version 11, for C99 (host/src/model_abi.rs is the reference)
  *
  * A model library exports `warpspec_model_vtable`, returning a table that stays valid while
  * the library is loaded. A state is `words` 64-bit words. Every callback may run on many
@@ -20,7 +20,8 @@
  * which tell a false Assert and an evaluation error from an encoding overflow, and
  * init_error. Version 9 appends successors_batch, which hands over a state's successors in one
  * call. Version 10 appends overflow_site, which names what an overflowing action's failed
- * check was; a runner reads all ten
+ * check was. Version 11 appends tableau_atoms to the liveness tables, which a model with a
+ * VIEW gives; a runner reads all eleven
  */
 #ifndef WARPSPEC_MODEL_ABI_H
 #define WARPSPEC_MODEL_ABI_H
@@ -29,7 +30,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#define WS_ABI_VERSION 10u
+#define WS_ABI_VERSION 11u
 
 /* successors events, in the order Next generates the successors */
 #define WS_SUCC_KEPT 0u        /* generated, kept by the CONSTRAINT; `state` points at it */
@@ -109,6 +110,10 @@ typedef struct {
     size_t n_action;
     const ws_liveness_check *checks;
     size_t n_checks;
+    /* version 11: the state atoms the checks' tableaux read, which TLC tests on each successor
+     * as Next generates it rather than on the state its VIEW stands for */
+    const uint32_t *tableau_atoms;
+    size_t n_tableau_atoms;
 } ws_liveness_tables;
 
 typedef struct {

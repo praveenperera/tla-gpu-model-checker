@@ -178,75 +178,53 @@ pub const HAS_PRUNED_CHECKS: bool = true;
 pub fn enabled(s: &State) -> [u64; MASK_WORDS] {
     let mut m = [0u64; MASK_WORDS];
     {
-        // Next System InitiateProbe
-        let v0: u64 = (s[0] >> 27) & 0x1;
-        let v1: u64 = (s[0] >> 21) & 0x3;
-        let v2: i64 = (v1 as i64) + -1;
-        let v3: u64 = (s[0] >> 10) & 0x1f;
-        let v4: i64 = (v3 as i64) + -19;
-        let v5: bool = v2 == 0i64;
-        let v6: bool = v0 == 0;
-        let v7: i64 = if v6 { 1i64 } else { 0i64 };
-        let v8: u64 = (s[0] >> 25) & 0x1;
-        let v10: bool = v8 == 0;
-        let v11: i64 = if v10 { 1i64 } else { 0i64 };
-        let v12: i64 = v7 + v11;
-        let v13: u64 = (s[0] >> 0) & 0x1f;
-        let v14: i64 = (v13 as i64) + -27;
-        let v17: i64 = v14.wrapping_add(v4);
-        let v18: bool = 0i64 < v17;
-        let v19: i64 = if v18 { 1i64 } else { 0i64 };
-        let v20: i64 = v12 + v19;
-        let v21: bool = 0i64 < v20;
-        m[0] |= (((v5) && (v21)) as u64) << 0;
-    }
-    {
-        // Next System i=1 PassToken(1)
-        let v32: u64 = (s[0] >> 24) & 0x1;
-        let v33: bool = v32 != 0;
-        let v34: bool = !v33;
-        let v36: u64 = (s[0] >> 21) & 0x3;
-        let v37: i64 = (v36 as i64) + -1;
-        let v40: bool = v37 == 1i64;
-        m[0] |= (((v34) && (v40)) as u64) << 1;
-    }
-    {
-        // Next Environment i=0 SendMsg(0) j=1
-        let v55: u64 = (s[0] >> 23) & 0x1;
-        let v56: bool = v55 != 0;
-        m[0] |= (((v56)) as u64) << 2;
-    }
-    {
-        // Next Environment i=0 RecvMsg(0)
-        let v76: u64 = (s[0] >> 15) & 0x7;
-        let v77: i64 = (v76 as i64) + -1;
-        let v80: bool = 0i64 < v77;
-        m[0] |= (((v80)) as u64) << 3;
-    }
-    {
-        // Next Environment i=0 Deactivate(0)
-        let v98: u64 = (s[0] >> 23) & 0x1;
-        let v99: bool = v98 != 0;
-        m[0] |= (((v99)) as u64) << 4;
-    }
-    {
-        // Next Environment i=1 SendMsg(1) j=0
-        let v119: u64 = (s[0] >> 24) & 0x1;
-        let v120: bool = v119 != 0;
-        m[0] |= (((v120)) as u64) << 5;
-    }
-    {
-        // Next Environment i=1 RecvMsg(1)
-        let v140: u64 = (s[0] >> 18) & 0x7;
-        let v141: i64 = (v140 as i64) + -1;
-        let v142: bool = 0i64 < v141;
-        m[0] |= (((v142)) as u64) << 6;
-    }
-    {
-        // Next Environment i=1 Deactivate(1)
-        let v162: u64 = (s[0] >> 24) & 0x1;
-        let v163: bool = v162 != 0;
-        m[0] |= (((v163)) as u64) << 7;
+    // Next System InitiateProbe
+    let v0: u64 = (s[0] >> 27) & 0x1;
+    let v1: u64 = (s[0] >> 21) & 0x3;
+    let v2: i64 = (v1 as i64) + -1;
+    let v3: u64 = (s[0] >> 10) & 0x1f;
+    let v4: i64 = (v3 as i64) + -19;
+    let v5: bool = v2 == 0i64;
+    let v6: bool = v0 == 0;
+    let v7: i64 = if v6 { 1i64 } else { 0i64 };
+    let v8: u64 = (s[0] >> 25) & 0x1;
+    let v10: bool = v8 == 0;
+    let v11: i64 = if v10 { 1i64 } else { 0i64 };
+    let v12: i64 = v7 + v11;
+    let v13: u64 = (s[0] >> 0) & 0x1f;
+    let v14: i64 = (v13 as i64) + -27;
+    let v17: i64 = v14.wrapping_add(v4);
+    let v18: bool = 0i64 < v17;
+    let v19: i64 = if v18 { 1i64 } else { 0i64 };
+    let v20: i64 = v12 + v19;
+    let v21: bool = 0i64 < v20;
+    m[0] |= (((v5) && (v21)) as u64) << 0;
+    // Next System i=1 PassToken(1)
+    let v32: u64 = (s[0] >> 24) & 0x1;
+    let v33: bool = v32 != 0;
+    let v34: bool = !v33;
+    let v40: bool = v2 == 1i64;
+    m[0] |= (((v34) && (v40)) as u64) << 1;
+    // Next Environment i=0 SendMsg(0) j=1
+    let v55: u64 = (s[0] >> 23) & 0x1;
+    let v56: bool = v55 != 0;
+    m[0] |= (((v56)) as u64) << 2;
+    // Next Environment i=0 RecvMsg(0)
+    let v76: u64 = (s[0] >> 15) & 0x7;
+    let v77: i64 = (v76 as i64) + -1;
+    let v80: bool = 0i64 < v77;
+    m[0] |= (((v80)) as u64) << 3;
+    // Next Environment i=0 Deactivate(0)
+    m[0] |= (((v56)) as u64) << 4;
+    // Next Environment i=1 SendMsg(1) j=0
+    m[0] |= (((v33)) as u64) << 5;
+    // Next Environment i=1 RecvMsg(1)
+    let v140: u64 = (s[0] >> 18) & 0x7;
+    let v141: i64 = (v140 as i64) + -1;
+    let v142: bool = 0i64 < v141;
+    m[0] |= (((v142)) as u64) << 6;
+    // Next Environment i=1 Deactivate(1)
+    m[0] |= (((v33)) as u64) << 7;
     }
     m
 }
@@ -2139,6 +2117,9 @@ pub mod live {
 
     /// The SPECIFICATION's fairness: (strong, ENABLED <<A>>_v state atom, <<A>>_v step atom)
     pub const FAIR: &[(bool, u32, u32)] = &[];
+    /// The state atoms the checks' tableaux read, which TLC tests on each successor as Next
+    /// generates it rather than on the state its VIEW stands for
+    pub const TABLEAU_ATOMS: &[u32] = &[];
     /// Property conjuncts checked on the initial states: (property, state atom)
     pub const INIT: &[(&str, u32)] = &[];
     /// `[][A]_v` property conjuncts checked on every step: (property, step atom)

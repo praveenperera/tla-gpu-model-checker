@@ -16,7 +16,9 @@ use crate::generated::LiveCheck;
 
 /// The recorded graph as the checks read it: state `s`'s successors are
 /// `dst[off[s]..off[s + 1]]`, with `ebw` bytes of step atom bits per edge in `eb` and `sbw`
-/// bytes of state atom bits per state in `sb`
+/// bytes of state atom bits per state in `sb`. Under a VIEW a state stands for every state of
+/// its view, and `dbw` bytes per edge in `db` hold the atoms of the state the edge's step
+/// reached, when a tableau reads one of the `tableau` atoms
 pub(super) struct Graph<'a> {
     pub off: &'a [u64],
     pub dst: &'a [u32],
@@ -24,7 +26,11 @@ pub(super) struct Graph<'a> {
     pub ebw: usize,
     pub sb: &'a [u8],
     pub sbw: usize,
+    pub db: &'a [u8],
+    pub dbw: usize,
     pub init: &'a [u32],
+    pub view: bool,
+    pub tableau: &'a [u32],
 }
 
 impl Graph<'_> {
@@ -40,6 +46,11 @@ impl Graph<'_> {
     #[inline]
     pub fn step_bit(&self, e: usize, atom: u32) -> bool {
         self.eb[e * self.ebw + atom as usize / 8] >> (atom % 8) & 1 != 0
+    }
+
+    #[inline]
+    fn reached_bit(&self, e: usize, atom: u32) -> bool {
+        self.db[e * self.dbw + atom as usize / 8] >> (atom % 8) & 1 != 0
     }
 
     #[inline]
@@ -97,9 +108,17 @@ const MAX_NODES: u64 = 1 << 31;
 struct Product<'a> {
     g: &'a Graph<'a>,
     nodes: &'static [TNode],
-    /// Each tableau node's state literals and step literals
+    /// Each tableau node's state literals and step literals. Under a VIEW whose graph keeps
+    /// the states its steps reach, the literals over the `tableau` atoms are in `reached_lits`,
+    /// tested on the state a step reached, and the rest on the graph's state, which stands for
+    /// its view, as TLC tests its tableau on each successor and its other conditions on the
+    /// states it explores
     state_lits: Vec<Lits>,
+    reached_lits: Vec<Lits>,
     step_lits: Vec<Lits>,
+    /// Whether the check reads a `tableau` atom: TLC checks one that reads none without a
+    /// tableau, and keeps its edges as `first_edge` says
+    tableau: bool,
     /// Words of tableau-node bits per state
     kw: usize,
     /// The tableau nodes each state pairs with in the product
@@ -127,10 +146,44 @@ impl Product<'_> {
         self.st.len()
     }
 
+    /// Whether node `q`'s literals hold in state `s` itself, as on an initial state, which
+    /// is the first of its view and so the one TLC tests
     #[inline]
     fn state_ok(&self, q: usize, s: u32) -> bool {
         let g = self.g;
-        self.state_lits[q].hold(g.sb, s as usize * g.sbw, g.sbw, |a| g.state_bit(s, a))
+        let on_s = |l: &Lits| l.hold(g.sb, s as usize * g.sbw, g.sbw, |a| g.state_bit(s, a));
+        on_s(&self.state_lits[q]) && on_s(&self.reached_lits[q])
+    }
+
+    /// Whether node `q`'s literals hold where edge `e` to state `t` arrives
+    #[inline]
+    fn arrives(&self, q: usize, e: usize, t: u32) -> bool {
+        let g = self.g;
+        self.state_lits[q].hold(g.sb, t as usize * g.sbw, g.sbw, |a| g.state_bit(t, a)) && self.reached_lits[q].hold(g.db, e * g.dbw, g.dbw, |a| g.reached_bit(e, a))
+    }
+
+    /// Whether edge `e` from state `s` to `t` is the edge the product keeps to the pair
+    /// (t, q2). Without a VIEW, edges to one state carry one step's atoms. Under one, TLC
+    /// keeps an edge per successor until a pair it reaches is in its graph, then only the
+    /// first to it: with a tableau a pair is in the graph once reached, so the first edge in
+    /// the order Next generates the successors, the stutter last, whose state meets q2 counts;
+    /// without one a state is in the graph once explored, so to a state explored before `s`
+    /// only its first edge counts. An edge the step literals refuse still comes first, as TLC
+    /// reads the step's atoms on the edge it kept
+    #[inline]
+    fn first_edge(&self, s: u32, e: usize, t: u32, q2: usize) -> bool {
+        let g = self.g;
+        if !g.view {
+            return true;
+        }
+        // edges to one state are next to each other, in that order
+        let start = g.off[s as usize] as usize;
+        let mut earlier = (start..e).rev().take_while(|&f| g.dst[f] == t);
+        if self.tableau {
+            earlier.all(|f| !self.reached_lits[q2].hold(g.db, f * g.dbw, g.dbw, |a| g.reached_bit(f, a)))
+        } else {
+            t >= s || earlier.next().is_none()
+        }
     }
 
     #[inline]
@@ -169,9 +222,9 @@ impl Product<'_> {
     }
 
     /// The next product edge out of the node (s, q) from `c`: its target, the graph edge it
-    /// follows and the target's state. (s, q) is a node, so a step to it whose step literals
-    /// hold reaches each (t, q2) whose state literals hold, and the product holds exactly
-    /// those: the mask answers for the literals
+    /// follows and the target's state. (s, q) is a node, so a step from it whose step literals
+    /// hold reaches each (t, q2) whose state literals hold where it arrives, if it is the edge
+    /// the product keeps to that pair, and the product holds every pair so reached
     #[inline]
     fn next(&self, s: u32, q: usize, c: &mut Cur) -> Option<(u32, usize, u32)> {
         let end = self.g.off[s as usize + 1];
@@ -182,8 +235,10 @@ impl Product<'_> {
             while (c.j as usize) < succ.len() {
                 let q2 = succ[c.j as usize];
                 c.j += 1;
-                if let Some(w) = self.held(t, q2) {
-                    debug_assert!(self.state_ok(q2 as usize, t));
+                if let Some(w) = self.held(t, q2)
+                    && self.arrives(q2 as usize, e, t)
+                    && self.first_edge(s, e, t, q2 as usize)
+                {
                     return Some((w, e, t));
                 }
             }
@@ -234,8 +289,14 @@ fn build<'a>(g: &'a Graph<'a>, nodes: &'static [TNode], graph_ram: u64, mem: &Me
     if graph_ram + per_state > mem.budget {
         mem.start_spilling();
     }
-    let split = |l: bool, bytes: usize| -> Vec<Lits> { nodes.iter().map(|node| Lits::new(node.1.iter().copied().filter(|x| (x & 2 != 0) == l), bytes)).collect() };
-    let mut p = Product { g, nodes, state_lits: split(false, g.sbw), step_lits: split(true, g.ebw), kw, mask: mem.zeroed(n * kw)?, base: Arr::Ram(Vec::new()), st: Arr::Ram(Vec::new()), q: Arr::Ram(Vec::new()), held: 0 };
+    // a tableau atom's literal is tested where a step arrives only when the graph keeps the
+    // atoms of the states its steps reach
+    let reached = |l: u32| l & 2 == 0 && g.dbw > 0 && g.tableau.contains(&(l >> 2));
+    let split = |keep: &dyn Fn(u32) -> bool, bytes: usize| -> Vec<Lits> { nodes.iter().map(|node| Lits::new(node.1.iter().copied().filter(|&l| keep(l)), bytes)).collect() };
+    let state_lits = split(&|l| l & 2 == 0 && !reached(l), g.sbw);
+    let reached_lits = split(&reached, g.sbw);
+    let tableau = nodes.iter().any(|node| node.1.iter().any(|&l| l & 2 == 0 && g.tableau.contains(&(l >> 2))));
+    let mut p = Product { g, nodes, state_lits, reached_lits, step_lits: split(&|l| l & 2 != 0, g.ebw), tableau, kw, mask: mem.zeroed(n * kw)?, base: Arr::Ram(Vec::new()), st: Arr::Ram(Vec::new()), q: Arr::Ram(Vec::new()), held: 0 };
 
     // a breadth-first search over the pairs, each marked in its state's mask as reached
     let mut queue = SpillQueue::<u64>::new(mem);
@@ -259,7 +320,7 @@ fn build<'a>(g: &'a Graph<'a>, nodes: &'static [TNode], graph_ram: u64, mem: &Me
             let t = g.dst[e];
             for &q2 in nodes[q].2 {
                 let at = t as usize * kw * 64 + q2 as usize;
-                if p.state_ok(q2 as usize, t) && !bit(&p.mask, at) {
+                if p.arrives(q2 as usize, e, t) && p.first_edge(s, e, t, q2 as usize) && !bit(&p.mask, at) {
                     set_bit(&mut p.mask, at);
                     queue.push(pair(t, q2 as usize), mem)?;
                 }
@@ -1010,7 +1071,7 @@ mod tests {
         let n = 200u32;
         let off: Vec<u64> = (0..=u64::from(n)).map(|s| s * u64::from(n)).collect();
         let dst: Vec<u32> = (0..n).flat_map(|_| 0..n).collect();
-        let g = Graph { off: &off, dst: &dst, eb: &[], ebw: 0, sb: &[], sbw: 0, init: &[0] };
+        let g = Graph { off: &off, dst: &dst, eb: &[], ebw: 0, sb: &[], sbw: 0, db: &[], dbw: 0, init: &[0], view: false, tableau: &[] };
         const NODES: &[TNode] = &[(true, &[], &[0])];
         let checks: Vec<LiveCheck> = vec![("P", NODES, &[]); 4];
         let worst = worst_bytes(&g, &checks[0]);

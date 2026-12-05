@@ -123,18 +123,14 @@ pub const HAS_PRUNED_CHECKS: bool = false;
 pub fn enabled(s: &State) -> [u64; MASK_WORDS] {
     let mut m = [0u64; MASK_WORDS];
     {
-        // Next Inc
-        let v0: u64 = (s[0] >> 0) & 0x1f;
-        let v1: i64 = (v0 as i64) + 0;
-        let v2: bool = v1 < 3i64;
-        m[0] |= (((v2)) as u64) << 0;
-    }
-    {
-        // Next Reset
-        let v4: u64 = (s[0] >> 0) & 0x1f;
-        let v5: i64 = (v4 as i64) + 0;
-        let v6: bool = v5 == 3i64;
-        m[0] |= (((v6)) as u64) << 1;
+    // Next Inc
+    let v0: u64 = (s[0] >> 0) & 0x1f;
+    let v1: i64 = (v0 as i64) + 0;
+    let v2: bool = v1 < 3i64;
+    m[0] |= (((v2)) as u64) << 0;
+    // Next Reset
+    let v6: bool = v1 == 3i64;
+    m[0] |= (((v6)) as u64) << 1;
     }
     m
 }
@@ -677,6 +673,9 @@ pub mod live {
 
     /// The SPECIFICATION's fairness: (strong, ENABLED <<A>>_v state atom, <<A>>_v step atom)
     pub const FAIR: &[(bool, u32, u32)] = &[];
+    /// The state atoms the checks' tableaux read, which TLC tests on each successor as Next
+    /// generates it rather than on the state its VIEW stands for
+    pub const TABLEAU_ATOMS: &[u32] = &[0];
     /// Property conjuncts checked on the initial states: (property, state atom)
     pub const INIT: &[(&str, u32)] = &[];
     /// `[][A]_v` property conjuncts checked on every step: (property, step atom)

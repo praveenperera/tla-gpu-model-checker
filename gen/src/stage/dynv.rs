@@ -195,24 +195,26 @@ impl Gen<'_> {
     /// current one, 0 past the last
     pub fn h_level(&self, cx: &mut Cx, h: &str) -> (V, Level) {
         let j = cx.family.len();
+        // a witness search's loop steps a cursor of its own (`Gen::witness_loop`)
+        let it = cx.cursor.clone().unwrap_or_else(|| "it".into());
         let ms = self.t(cx, "(&[u32], bool)", format!("gm::members(arena(), {h})"));
         self.check(cx, format!("{ms}.1"), Kind::Error);
         let n = self.t(cx, "u64", format!("{ms}.0.len() as u64"));
         let at = self.t(
             cx,
             "u64",
-            format!("if it[{j}] == 0 {{ 0 }} else {{ it[{j}] - 1 }}"),
+            format!("if {it}[{j}] == 0 {{ 0 }} else {{ {it}[{j}] - 1 }}"),
         );
         let cur = self.t(
             cx,
             "u32",
             format!("{ms}.0.get({at} as usize).copied().unwrap_or(0)"),
         );
-        let level = Level {
-            cur: cur.clone(),
-            has: format!("{n} > 0"),
-            next: format!("if {at} + 1 < {n} {{ {at} + 2 }} else {{ 0 }}"),
-        };
+        let level = self.loop_level(
+            cur.clone(),
+            format!("{n} > 0"),
+            format!("if {at} + 1 < {n} {{ {at} + 2 }} else {{ 0 }}"),
+        );
         (V::H(cur), level)
     }
 

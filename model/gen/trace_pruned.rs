@@ -130,12 +130,10 @@ pub const HAS_PRUNED_CHECKS: bool = true;
 pub fn enabled(s: &State) -> [u64; MASK_WORDS] {
     let mut m = [0u64; MASK_WORDS];
     {
-        // d=1 Up(1)
-        m[0] |= ((true) as u64) << 0;
-    }
-    {
-        // d=2 Up(2)
-        m[0] |= ((true) as u64) << 1;
+    // d=1 Up(1)
+    m[0] |= ((true) as u64) << 0;
+    // d=2 Up(2)
+    m[0] |= ((true) as u64) << 1;
     }
     m
 }
@@ -955,6 +953,9 @@ pub mod live {
 
     /// The SPECIFICATION's fairness: (strong, ENABLED <<A>>_v state atom, <<A>>_v step atom)
     pub const FAIR: &[(bool, u32, u32)] = &[];
+    /// The state atoms the checks' tableaux read, which TLC tests on each successor as Next
+    /// generates it rather than on the state its VIEW stands for
+    pub const TABLEAU_ATOMS: &[u32] = &[];
     /// Property conjuncts checked on the initial states: (property, state atom)
     pub const INIT: &[(&str, u32)] = &[];
     /// `[][A]_v` property conjuncts checked on every step: (property, step atom)

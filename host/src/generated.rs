@@ -17,6 +17,42 @@ use crate::checkpoint::{self, CheckpointArgs, Mode, Session};
 pub(crate) use crate::spill::first_failure;
 use crate::trace;
 
+/// Refuses liveness PROPERTIES under both a VIEW and a SYMMETRY. Under a VIEW the graph's
+/// nodes are views, each the first state found with it, as TLC's are; under SYMMETRY too the
+/// temporal pass walks single states, whose fingerprints are not their views
+pub(crate) fn view_liveness_ok<P: Spec>() -> Result<()> {
+    if P::meta().view && P::meta().symmetry {
+        bail!("liveness PROPERTIES under both the cfg's VIEW and SYMMETRY are not supported: the liveness pass under SYMMETRY walks single states, which a VIEW would merge (--skip-liveness checks safety only)");
+    }
+    Ok(())
+}
+
+/// A generated model's `INIT`: its initial states listed, or, for a model with too many to
+/// list, runs `(first, step, n)`, each the `n` states `first + i * step`, word by word with
+/// wrapping
+pub trait InitTable<const W: usize> {
+    /// The states, expanded into `once` the first time where they are runs
+    fn states(&'static self, once: &'static std::sync::OnceLock<Vec<[u64; W]>>) -> &'static [[u64; W]];
+}
+
+impl<const W: usize, const N: usize> InitTable<W> for [[u64; W]; N] {
+    fn states(&'static self, _: &'static std::sync::OnceLock<Vec<[u64; W]>>) -> &'static [[u64; W]] {
+        self
+    }
+}
+
+impl<const W: usize> InitTable<W> for &'static [([u64; W], [u64; W], u64)] {
+    fn states(&'static self, once: &'static std::sync::OnceLock<Vec<[u64; W]>>) -> &'static [[u64; W]] {
+        once.get_or_init(|| {
+            let mut out = Vec::new();
+            for (first, step, n) in self.iter() {
+                out.extend((0..*n).map(|i| std::array::from_fn(|k| first[k].wrapping_add(step[k].wrapping_mul(i)))));
+            }
+            out
+        })
+    }
+}
+
 /// What the drivers need from one generated model
 pub trait Spec: 'static {
     /// Words per state
@@ -272,6 +308,10 @@ pub struct LiveMeta {
     pub action: &'static [(&'static str, u32)],
     /// One tableau per liveness check
     pub checks: &'static [LiveCheck],
+    /// The state atoms the tableaux read, which TLC tests on each successor as Next generates
+    /// it: under VIEW, a state other than the one its view stands for, whose atoms the graph's
+    /// node holds
+    pub tableau: &'static [u32],
 }
 
 /// A liveness check as a generated model lists it: the property, the tableau's nodes as
@@ -860,6 +900,7 @@ macro_rules! models {
                             init: $name::live::INIT,
                             action: $name::live::ACTION,
                             checks: $name::live::CHECKS,
+                            tableau: $name::live::TABLEAU_ATOMS,
                         },
                         intern: $crate::intern_of!($name),
                         runtime: $crate::__runtime_meta!($name $($rt)?),
@@ -869,8 +910,8 @@ macro_rules! models {
                 }
 
                 fn init() -> &'static [Self::St] {
-                    static INIT: &[$name::State] = &$name::INIT;
-                    INIT
+                    static ONCE: std::sync::OnceLock<Vec<$name::State>> = std::sync::OnceLock::new();
+                    $crate::generated::InitTable::states(&$name::INIT, &ONCE)
                 }
 
                 fn load(w: &[u64]) -> Self::St {
@@ -1098,6 +1139,9 @@ models! {
     spill_full_pruned => "../../model/gen/spill_full_pruned.rs",
     pruned_unshown => "../../model/gen/pruned_unshown.rs",
     pruned_kept_trace => "../../model/gen/pruned_kept_trace.rs",
+    sym_sparse => "../../model/gen/sym_sparse.rs",
+    sym_wide_seq => "../../model/gen/sym_wide_seq.rs",
+    sym_wide_split => "../../model/gen/sym_wide_split.rs",
 }
 
 // with the sweep feature the runner binary lists its models instead (src/main.rs)
@@ -2057,10 +2101,7 @@ impl WithModel for CpuBfs<'_> {
 
         let threads = rt_begin::<P>(threads, ck.recover.is_some())?;
         if !args.skip_liveness && P::meta().live.on {
-            // the generator refuses these, and a model library's `has_view` is checked here
-            if P::meta().view {
-                bail!("liveness PROPERTIES under the cfg's VIEW are not supported: TLC checks them on the graph of views, whose cycles need not be behaviors' (--skip-liveness checks safety only)");
-            }
+            view_liveness_ok::<P>()?;
 
             if compact.is_some() {
                 bail!("the liveness pass keeps its own state graph; --compact needs --skip-liveness");

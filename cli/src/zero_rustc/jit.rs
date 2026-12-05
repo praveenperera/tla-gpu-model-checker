@@ -275,6 +275,9 @@ fn leak_liveness(l: &LiveMeta) -> &'static LivenessTables {
         n_action: action.len(),
         checks: checks.as_ptr(),
         n_checks: checks.len(),
+        // the JIT runs no model with a VIEW, whose tableaux alone read these
+        tableau_atoms: std::ptr::null(),
+        n_tableau_atoms: 0,
     }))
 }
 

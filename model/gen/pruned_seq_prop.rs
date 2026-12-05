@@ -124,8 +124,8 @@ pub const HAS_PRUNED_CHECKS: bool = true;
 pub fn enabled(s: &State) -> [u64; MASK_WORDS] {
     let mut m = [0u64; MASK_WORDS];
     {
-        //
-        m[0] |= ((true) as u64) << 0;
+    //
+    m[0] |= ((true) as u64) << 0;
     }
     m
 }
@@ -634,9 +634,9 @@ pub mod live {
     #[inline(always)]
     pub fn step(s: &State, t: &State, real: bool, out: &mut [u64]) -> u32 {
         if real {
-            let v81: u64 = (s[0] >> 0) & 0xffffffffffffffff;
-            let v82: u64 = v81 & 0xf;
-            if !((!(true) || (v82 < 12))) {
+            let v82: u64 = (s[0] >> 0) & 0xffffffffffffffff;
+            let v83: u64 = v82 & 0xf;
+            if !((!(true) || (v83 < 12))) {
                 return 1;
             }
             if true {
@@ -650,9 +650,9 @@ pub mod live {
     /// conjuncts on the transition `s -> t`, in the order `step` evaluates them; 0 when none
     pub fn step_fault(s: &State, t: &State) -> u32 {
         {
-            let v81: u64 = (s[0] >> 0) & 0xffffffffffffffff;
-            let v82: u64 = v81 & 0xf;
-            if !(!(true) || (v82 < 12)) {
+            let v82: u64 = (s[0] >> 0) & 0xffffffffffffffff;
+            let v83: u64 = v82 & 0xf;
+            if !(!(true) || (v83 < 12)) {
                 return FAULT_OVERFLOW;
             }
         }
@@ -661,6 +661,9 @@ pub mod live {
 
     /// The SPECIFICATION's fairness: (strong, ENABLED <<A>>_v state atom, <<A>>_v step atom)
     pub const FAIR: &[(bool, u32, u32)] = &[];
+    /// The state atoms the checks' tableaux read, which TLC tests on each successor as Next
+    /// generates it rather than on the state its VIEW stands for
+    pub const TABLEAU_ATOMS: &[u32] = &[];
     /// Property conjuncts checked on the initial states: (property, state atom)
     pub const INIT: &[(&str, u32)] = &[];
     /// `[][A]_v` property conjuncts checked on every step: (property, step atom)

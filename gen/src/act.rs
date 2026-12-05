@@ -10,8 +10,8 @@
 
 use crate::cv::{CV, EVAL_ERROR, R};
 use crate::stage::{
-    Bind, Cx, Env, FAMILY_LEVELS, FAMILY_MIN, FAMILY_SPAN, Fresh, Gen, Kind, Level, SetX, V, bind,
-    bound_before_enabled, is_fresh, lookup,
+    Bind, Cx, Env, FAMILY_COPY_BYTES, FAMILY_LEVELS, FAMILY_MIN, FAMILY_SPAN, Fresh, Gen, Kind,
+    SetX, V, WITNESS_ELEMS, bind, bound_before_enabled, is_fresh, lookup,
 };
 use std::collections::BTreeSet;
 use std::rc::Rc;
@@ -280,6 +280,8 @@ impl<'a> Gen<'a> {
             return Ok(None);
         }
         let name = &b.names[0];
+        // a witness search's loop steps a cursor of its own (`Gen::witness_loop`)
+        let it: &str = br.cursor.as_deref().unwrap_or("it");
         let mut b0 = br.clone();
         b0.used_prime = false;
         let ranges: Option<Vec<(&'a Ast, &'a Ast)>> = match &b.set {
@@ -330,17 +332,15 @@ impl<'a> Gen<'a> {
                 let (lo, hi) = (int_code(&lo), int_code(&hi));
                 let x = self.ti(
                     &mut b0,
-                    format!("if it[{j}] == 0 {{ {lo} }} else {{ {lo} + (it[{j}] - 1) as i64 }}"),
+                    format!(
+                        "if {it}[{j}] == 0 {{ {lo} }} else {{ {lo} + ({it}[{j}] - 1) as i64 }}"
+                    ),
                     Some((lmin, hmax.max(lmin))),
                 );
                 let V::I(cur) = &x else { unreachable!() };
                 let has = self.t(&mut b0, "bool", format!("{lo} <= {hi}"));
                 let next = format!("if {cur} < {hi} {{ ({cur} - {lo} + 2) as u64 }} else {{ 0 }}");
-                b0.family.push(Level {
-                    cur: cur.clone(),
-                    has,
-                    next,
-                });
+                b0.family.push(self.loop_level(cur.clone(), has, next));
                 xs.push(x);
             }
             if xs.len() == 1 {
@@ -353,6 +353,12 @@ impl<'a> Gen<'a> {
                 return Ok(None);
             }
             let set = self.ev(&mut b0, env, &b.set)?;
+            if let V::Set(u, ws) = &set {
+                let Some((b1, x)) = self.member_level(br, b0, u, ws, it)? else {
+                    return Ok(None);
+                };
+                return Ok(Some(self.family_branch(br, b1, env, name, x)));
+            }
             // a set of interned values, or SUBSET of one, which the arena lists: the level
             // walks its members in TLC's order
             let listed = match &set {
@@ -402,25 +408,112 @@ impl<'a> Gen<'a> {
                 let j = b0.family.len();
                 let (code, may) = ws[0].clone();
                 let avail = self.t(&mut b0, "u64", code);
-                let sub = self.t(&mut b0, "u64", format!("it[{j}] & !(1u64 << 63)"));
-                b0.family.push(Level {
-                cur: sub.clone(),
-                has: "true".into(),
+                let sub = self.t(&mut b0, "u64", format!("{it}[{j}] & !(1u64 << 63)"));
                 // the next submask up: carry through the bits outside S
-                next: format!(
+                let next = format!(
                     "if {sub} == {avail} {{ 0 }} else {{ (({sub} | !{avail}).wrapping_add(1) & {avail}) | (1u64 << 63) }}"
-                ),
-            });
+                );
+                b0.family
+                    .push(self.loop_level(sub.clone(), "true".into(), next));
                 V::Set(u, vec![(sub, may)])
             }
         };
+        Ok(Some(self.family_branch(br, b0, env, name, value)))
+    }
+
+    /// The branch `b0` of `\E name \in D` from `br`, with a new loop level, and its scope
+    /// binding `name` to the level's `value`
+    fn family_branch(
+        &self,
+        br: &Cx,
+        mut b0: Cx,
+        env: &Env<'a>,
+        name: &str,
+        value: V,
+    ) -> (Cx, Env<'a>) {
         b0.used_prime = br.used_prime;
         b0.label.push(format!("{name}=*"));
         // TLC splits Next at an \E only over a constant domain
         b0.act.fixed = true;
-        let e2 = bind(env, name, Bind::Val(value));
-        Ok(Some((b0, e2)))
+        (b0, bind(env, name, Bind::Val(value)))
     }
+    /// The branch `b0` of `\E x \in S` over the runtime bitset S (universe `u`, words `ws`) with
+    /// a loop level walking S's members in universe order, and the member it is at, an index
+    /// into `u`; None where S's universe has at most `Gen::action_unroll` candidates (in a
+    /// search with its own cursor, `ENABLED` or a liveness atom, `WITNESS_ELEMS`), which unroll
+    /// unless that copies over `FAMILY_COPY_BYTES` of the branch's code, or where a witness
+    /// search would walk them in an order other than TLC's. The level's
+    /// cursor is 0 before the first member, else one more than the member's index
+    fn member_level(
+        &self,
+        br: &Cx,
+        mut b0: Cx,
+        u: &Rc<crate::cv::Univ>,
+        ws: &[(String, u64)],
+        it: &str,
+    ) -> R<Option<(Cx, V)>> {
+        let may: u32 = ws.iter().map(|(_, m)| m.count_ones()).sum();
+        let unroll = if br.cursor.is_some() {
+            WITNESS_ELEMS
+        } else {
+            self.action_unroll
+        };
+        let copies = || b0.stmts.iter().map(String::len).sum::<usize>() * may as usize;
+        if (may <= unroll && copies() <= FAMILY_COPY_BYTES) || br.family.len() >= FAMILY_LEVELS {
+            if may > WITNESS_ELEMS && br.cursor.is_none() {
+                self.unrolled_members.set(true);
+            }
+            return Ok(None);
+        }
+        // TLC searches a set in its own value order, which a universe need not list
+        if br.witness && !u.list.windows(2).all(|w| w[0] < w[1]) {
+            return Ok(None);
+        }
+        let j = b0.family.len();
+        let words: Vec<(usize, String)> = ws
+            .iter()
+            .enumerate()
+            .filter(|(_, (_, m))| *m != 0)
+            .map(|(k, (c, m))| (k, self.t(&mut b0, "u64", format!("({c}) & {m}"))))
+            .collect();
+        // the first member at or past word `from`'s bits `mask`, as its index plus one
+        let first = |mask: &dyn Fn(usize) -> String| {
+            let mut e = "0".to_string();
+            for (k, w) in words.iter().rev() {
+                let m = mask(*k);
+                e = format!(
+                    "if ({w} & {m}) != 0 {{ {} + ({w} & {m}).trailing_zeros() as u64 }} else {{ {e} }}",
+                    k * 64 + 1
+                );
+            }
+            e
+        };
+        let start = first(&|_| "u64::MAX".to_string());
+        let cur = self.t(
+            &mut b0,
+            "u64",
+            format!("(if {it}[{j}] == 0 {{ {start} }} else {{ {it}[{j}] }}).wrapping_sub(1)"),
+        );
+        let has = if words.is_empty() {
+            "false".to_string()
+        } else {
+            words
+                .iter()
+                .map(|(_, w)| format!("{w} != 0"))
+                .collect::<Vec<_>>()
+                .join(" || ")
+        };
+        // the bits past `cur` in word k: none below its word, those above it in its word
+        let next = first(&|k| {
+            format!(
+                "(if ({cur} >> 6) < {k} {{ u64::MAX }} else if ({cur} >> 6) == {k} {{ (u64::MAX << ({cur} & 63)) << 1 }} else {{ 0 }})"
+            )
+        });
+        b0.family
+            .push(self.loop_level(cur.clone(), format!("({has})"), next));
+        Ok(Some((b0, V::E(u.clone(), cur))))
+    }
+
     /// `enumerate` for `e`, code a call or an argument enters, with the branch's fresh
     /// variables narrowed to those that still enclose it (`Gen::narrowed`)
     fn enumerate_in(&self, e: &'a Ast, env: &Env<'a>, mut br: Cx) -> R<Vec<Cx>> {
@@ -519,9 +612,55 @@ impl<'a> Gen<'a> {
             Ast::Temporal("ENABLED", _) => {
                 self.guard_expr(br, env, e).map(|b| b.into_iter().collect())
             }
-            Ast::Temporal(..) | Ast::BoxAction(..) => {
-                Err("temporal operator inside an action".into())
+            // [A]_v in an action is A \/ UNCHANGED v: TLC walks A's successors, then the
+            // one leaving v unchanged (Tool.java getNextStates, OPCODE_sa)
+            Ast::BoxAction(a, v) => {
+                let mut out = self.enumerate(a, env, br.clone())?;
+                let mut b = br;
+                let mark = (b.checks.len(), b.err_at.len());
+                match self.enumerate_unchanged(v, env, b.clone()) {
+                    Ok(bs) => out.extend(bs),
+                    // a search for a witness reaches UNCHANGED v only where A has none
+                    // (Tool.java enabled, OPCODE_sa), so a v it cannot read there is an
+                    // error of that state, which TLC never raises while A has a witness
+                    Err(m) if b.witness && m.ends_with("read before it is assigned") => {
+                        self.fail_branch(&mut b, mark, format!("{EVAL_ERROR}{m}"))?;
+                        out.push(b);
+                    }
+                    Err(m) => {
+                        self.fail_branch(&mut b, mark, m)?;
+                        out.push(b);
+                    }
+                }
+                Ok(out)
             }
+            // <<A>>_v walks A's successors, then keeps the ones that change v before the
+            // conjuncts after it (Tool.java getNextStates and enabled, OPCODE_aa)
+            Ast::Temporal("<<>>_", xs) if xs.len() == 2 => {
+                let mut out = Vec::new();
+                for mut b in self.enumerate(&xs[0], env, br)? {
+                    if b.dead || b.failed.is_some() {
+                        out.push(b);
+                        continue;
+                    }
+                    let mark = (b.checks.len(), b.err_at.len());
+                    let moved = self
+                        .unchanged(&mut b, env, &xs[1])
+                        .and_then(|same| self.not(&mut b, same));
+                    match moved {
+                        Ok(moved) => {
+                            b.used_prime = true;
+                            out.extend(self.guard(b, moved)?);
+                        }
+                        Err(m) => {
+                            self.fail_branch(&mut b, mark, m)?;
+                            out.push(b);
+                        }
+                    }
+                }
+                Ok(out)
+            }
+            Ast::Temporal(..) => Err("temporal operator inside an action".into()),
             _ => self.guard_expr(br, env, e).map(|b| b.into_iter().collect()),
         }
     }
@@ -553,6 +692,19 @@ impl<'a> Gen<'a> {
     }
 
     /// Each conjunct of `xs` in turn on every branch the ones before it leave
+    /// Fails, and sets `over_cap`, where a conjunction has forked into more branches than
+    /// `branch_cap` allows
+    fn within_cap(&self, brs: &[Cx]) -> R<()> {
+        if brs.len() > self.branch_cap.get() {
+            self.over_cap.set(true);
+            return Err(format!(
+                "a conjunction forks into over {} branches",
+                self.branch_cap.get()
+            ));
+        }
+        Ok(())
+    }
+
     fn enumerate_and(&self, xs: &'a [Ast], env: &Env<'a>, br: Cx) -> R<Vec<Cx>> {
         let outer = self.cont.get();
         let mut br = br;
@@ -571,6 +723,7 @@ impl<'a> Gen<'a> {
                 next.extend(r?);
             }
             brs = next;
+            self.within_cap(&brs)?;
             if brs.is_empty() {
                 break;
             }
@@ -867,6 +1020,13 @@ impl<'a> Gen<'a> {
             if let Some(out) = self.pick_sparse(&mut b0, &v, &s)? {
                 return Ok(out);
             }
+            // a listed set's members are taken as they are, not copied
+            let s = match s {
+                V::C(CV::Set(xs)) if b0.init && !self.cont.get() && xs.len() > 1 => {
+                    return Ok(vec![Self::init_members(b0, v, xs)]);
+                }
+                s => s,
+            };
             let mut dom = match self.domain_of(&mut b0, &s) {
                 Ok(d) => d,
                 Err(m) => {
@@ -890,6 +1050,14 @@ impl<'a> Gen<'a> {
             if dom.is_empty() {
                 return Ok(self.guard(b0, V::C(CV::Bool(false)))?.into_iter().collect());
             }
+            if b0.init
+                && !self.cont.get()
+                && dom.len() > 1
+                && dom.iter().all(|(_, g)| matches!(g, V::C(CV::Bool(true))))
+            {
+                let members = dom.into_iter().map(|(x, _)| x).collect();
+                return Ok(vec![Self::init_members(b0, v, members)]);
+            }
             let mut out = Vec::new();
             for (x, g) in dom {
                 let Some(mut b) = self.guard(b0.clone(), g)? else {
@@ -902,6 +1070,16 @@ impl<'a> Gen<'a> {
             return Ok(out);
         }
         self.guard_expr(br, env, e).map(|b| b.into_iter().collect())
+    }
+
+    /// The one branch Init's last conjunct `v \\in S` over a constant set S with `members`
+    /// leaves: every member's branch would be `b0` with `v` assigned, so it stays one branch
+    /// listing them rather than a copy per member, which millions of initial states could not
+    /// hold (`Cx::init_states`)
+    fn init_members(mut b0: Cx, v: String, members: Vec<CV>) -> Cx {
+        b0.label.push(format!("{v}'=<{} members>", members.len()));
+        b0.init_members = Some((v, Rc::new(members)));
+        b0
     }
 
     /// UNCHANGED `x`: assigns each variable not yet assigned and guards the others
@@ -1300,6 +1478,7 @@ impl<'a> Gen<'a> {
                 }
             }
             brs = next;
+            self.within_cap(&brs)?;
             if brs.is_empty() {
                 break;
             }
@@ -1349,6 +1528,8 @@ impl<'a> Gen<'a> {
                 ),
                 Ast::And(xs) => xs.iter().all(|x| fairness(g, x)),
                 Ast::Quant(_, _, body) => fairness(g, body),
+                // `c => WF_v(A)`, fairness under a condition on the quantifier's bound names
+                Ast::Bin("=>", _, q) => fairness(g, q),
                 Ast::Ident(n) => g.spec_def(n).is_some_and(|d| fairness(g, &d.body)),
                 _ => false,
             }

@@ -151,67 +151,36 @@ pub const HAS_PRUNED_CHECKS: bool = false;
 pub fn enabled(s: &State) -> [u64; MASK_WORDS] {
     let mut m = [0u64; MASK_WORDS];
     {
-        // p=p1 Enqueue(p1)
-        let v0: u64 = (s[0] >> 62) & 0x3;
-        let v3: bool = v0 == 1;
-        let v4: u64 = (s[0] >> 31) & 0x7ff;
-        let v5: i64 = (v4 & 0x7) as i64;
-        let v6: bool = v5 < 3i64;
-        m[0] |= (((v3) && (v6)) as u64) << 0;
-    }
-    {
-        // p=p2 Enqueue(p2)
-        let v27: u64 = (s[1] >> 8) & 0x3;
-        let v29: bool = v27 == 1;
-        let v30: u64 = (s[0] >> 31) & 0x7ff;
-        let v31: i64 = (v30 & 0x7) as i64;
-        let v32: bool = v31 < 3i64;
-        m[0] |= (((v29) && (v32)) as u64) << 1;
-    }
-    {
-        // p=p3 Enqueue(p3)
-        let v54: u64 = (s[1] >> 10) & 0x3;
-        let v55: bool = v54 == 1;
-        let v56: u64 = (s[0] >> 31) & 0x7ff;
-        let v57: i64 = (v56 & 0x7) as i64;
-        let v58: bool = v57 < 3i64;
-        m[0] |= (((v55) && (v58)) as u64) << 2;
-    }
-    {
-        // p=p1 v=0 Send(p1, 0)
-        let v78: u64 = (s[0] >> 62) & 0x3;
-        let v81: bool = v78 == 2;
-        m[0] |= (((v81)) as u64) << 3;
-    }
-    {
-        // p=p1 v=1 Send(p1, 1)
-        let v124: u64 = (s[0] >> 62) & 0x3;
-        let v127: bool = v124 == 2;
-        m[0] |= (((v127)) as u64) << 4;
-    }
-    {
-        // p=p2 v=0 Send(p2, 0)
-        let v189: u64 = (s[1] >> 8) & 0x3;
-        let v191: bool = v189 == 2;
-        m[0] |= (((v191)) as u64) << 5;
-    }
-    {
-        // p=p2 v=1 Send(p2, 1)
-        let v235: u64 = (s[1] >> 8) & 0x3;
-        let v237: bool = v235 == 2;
-        m[0] |= (((v237)) as u64) << 6;
-    }
-    {
-        // p=p3 v=0 Send(p3, 0)
-        let v300: u64 = (s[1] >> 10) & 0x3;
-        let v301: bool = v300 == 2;
-        m[0] |= (((v301)) as u64) << 7;
-    }
-    {
-        // p=p3 v=1 Send(p3, 1)
-        let v346: u64 = (s[1] >> 10) & 0x3;
-        let v347: bool = v346 == 2;
-        m[0] |= (((v347)) as u64) << 8;
+    // p=p1 Enqueue(p1)
+    let v0: u64 = (s[0] >> 62) & 0x3;
+    let v3: bool = v0 == 1;
+    let v4: u64 = (s[0] >> 31) & 0x7ff;
+    let v5: i64 = (v4 & 0x7) as i64;
+    let v6: bool = v5 < 3i64;
+    m[0] |= (((v3) && (v6)) as u64) << 0;
+    // p=p2 Enqueue(p2)
+    let v27: u64 = (s[1] >> 8) & 0x3;
+    let v29: bool = v27 == 1;
+    m[0] |= (((v29) && (v6)) as u64) << 1;
+    // p=p3 Enqueue(p3)
+    let v54: u64 = (s[1] >> 10) & 0x3;
+    let v55: bool = v54 == 1;
+    m[0] |= (((v55) && (v6)) as u64) << 2;
+    // p=p1 v=0 Send(p1, 0)
+    let v81: bool = v0 == 2;
+    m[0] |= (((v81)) as u64) << 3;
+    // p=p1 v=1 Send(p1, 1)
+    m[0] |= (((v81)) as u64) << 4;
+    // p=p2 v=0 Send(p2, 0)
+    let v191: bool = v27 == 2;
+    m[0] |= (((v191)) as u64) << 5;
+    // p=p2 v=1 Send(p2, 1)
+    m[0] |= (((v191)) as u64) << 6;
+    // p=p3 v=0 Send(p3, 0)
+    let v301: bool = v54 == 2;
+    m[0] |= (((v301)) as u64) << 7;
+    // p=p3 v=1 Send(p3, 1)
+    m[0] |= (((v301)) as u64) << 8;
     }
     m
 }
@@ -2498,6 +2467,9 @@ pub mod live {
 
     /// The SPECIFICATION's fairness: (strong, ENABLED <<A>>_v state atom, <<A>>_v step atom)
     pub const FAIR: &[(bool, u32, u32)] = &[];
+    /// The state atoms the checks' tableaux read, which TLC tests on each successor as Next
+    /// generates it rather than on the state its VIEW stands for
+    pub const TABLEAU_ATOMS: &[u32] = &[];
     /// Property conjuncts checked on the initial states: (property, state atom)
     pub const INIT: &[(&str, u32)] = &[];
     /// `[][A]_v` property conjuncts checked on every step: (property, step atom)

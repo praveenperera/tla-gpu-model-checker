@@ -61,6 +61,129 @@ pub fn needed(stmts: &[String], roots: &[&str]) -> Vec<String> {
     idx.into_iter().map(|i| stmts[i].clone()).collect()
 }
 
+/// The lets one scope of `enabled` holds before the next slot opens a new one
+const ENABLED_LETS: usize = 512;
+
+/// Straight-line statements written into one block, each temp defined once: a statement
+/// another list already wrote is skipped, as a temp's name is its definition, and a `let`
+/// whose type and value repeat an earlier one's is dropped for the earlier temp, which the
+/// statements and roots after it read instead. The atoms of a liveness pass and the guards of
+/// the slots each restage what they read from a fresh staging, so most of their statements
+/// repeat
+#[derive(Clone, Default)]
+pub struct Block {
+    /// each dropped temp, and the temp that holds its value
+    ren: HashMap<String, String>,
+    defined: HashSet<String>,
+    /// each `type = value` written, and its temp
+    values: HashMap<String, String>,
+}
+
+impl Block {
+    /// `stmt` with the dropped temps it reads renamed, or None where it is not written
+    pub fn push(&mut self, stmt: &str) -> Option<String> {
+        let s = self.rename(stmt);
+        let Some(def) = s.strip_prefix("let ") else {
+            return Some(s);
+        };
+        let Some((name, rest)) = def.split_once(": ") else {
+            return Some(s);
+        };
+        if !self.defined.insert(name.to_string()) {
+            return None;
+        }
+        // a call into the runtime is its own each time (`rt::Gen::fresh`), and any call
+        // other than a pure method is kept as it is
+        let value = rest.strip_suffix(';').unwrap_or(rest);
+        if !is_temp(name) || !pure(value) {
+            return Some(s);
+        }
+        match self.values.get(value) {
+            Some(t) => {
+                self.ren.insert(name.to_string(), t.clone());
+                None
+            }
+            None => {
+                self.values.insert(value.to_string(), name.to_string());
+                Some(s)
+            }
+        }
+    }
+
+    /// `code` reading the temps that hold the dropped temps' values
+    pub fn rename(&self, code: &str) -> String {
+        if self.ren.is_empty() {
+            return code.to_string();
+        }
+        let b = code.as_bytes();
+        let mut out = String::with_capacity(code.len());
+        let mut i = 0;
+        while i < b.len() {
+            let starts =
+                b[i] == b'v' && (i == 0 || !(b[i - 1].is_ascii_alphanumeric() || b[i - 1] == b'_'));
+            if starts {
+                let mut j = i + 1;
+                while j < b.len() && b[j].is_ascii_digit() {
+                    j += 1;
+                }
+                if j > i + 1 && (j == b.len() || !(b[j].is_ascii_alphanumeric() || b[j] == b'_')) {
+                    out.push_str(
+                        self.ren
+                            .get(&code[i..j])
+                            .map_or(&code[i..j], String::as_str),
+                    );
+                    i = j;
+                    continue;
+                }
+            }
+            let c = code[i..].chars().next().unwrap();
+            out.push(c);
+            i += c.len_utf8();
+        }
+        out
+    }
+}
+
+/// Whether `name` is a staging temp, `v` and digits
+fn is_temp(name: &str) -> bool {
+    name.len() > 1 && name.starts_with('v') && name[1..].bytes().all(|c| c.is_ascii_digit())
+}
+
+/// Whether `value` calls nothing but the pure integer methods the staging writes
+fn pure(value: &str) -> bool {
+    const PURE: &[&str] = &[
+        "wrapping_add",
+        "wrapping_sub",
+        "wrapping_mul",
+        "wrapping_shl",
+        "wrapping_shr",
+        "count_ones",
+        "trailing_zeros",
+        "leading_zeros",
+        "reverse_bits",
+        "min",
+        "max",
+        "abs",
+        "rem_euclid",
+        "div_euclid",
+    ];
+    let b = value.as_bytes();
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'(' && i > 0 && (b[i - 1].is_ascii_alphanumeric() || b[i - 1] == b'_') {
+            let mut j = i;
+            while j > 0 && (b[j - 1].is_ascii_alphanumeric() || b[j - 1] == b'_') {
+                j -= 1;
+            }
+            if j == 0 || b[j - 1] != b'.' || !PURE.contains(&&value[j..i]) {
+                return false;
+            }
+        }
+        i += 1;
+    }
+    true
+}
+
 /// Whether `root`, through the statements it depends on, reads temp `t`
 pub fn reads(stmts: &[String], root: &str, t: &str) -> bool {
     let p = format!("let {t}:");
@@ -670,6 +793,39 @@ fn rt_items(o: &mut String, r: &crate::rt::RtModel) {
     o.push_str("    0\n}\n\n");
 }
 
+/// The most initial states `INIT` lists one by one; past this it is written as runs
+pub const INIT_LISTED: usize = 1 << 16;
+
+/// `states` as runs `(first, step, n)`, in order: the `n` states from `first` on, each
+/// `step` past the one before it, word by word with wrapping
+pub fn init_runs(states: &[Vec<u64>]) -> Vec<(&[u64], Vec<u64>, u64)> {
+    let mut runs = Vec::new();
+    let mut i = 0;
+    while i < states.len() {
+        let first = &states[i];
+        let step: Vec<u64> = match states.get(i + 1) {
+            Some(next) => next
+                .iter()
+                .zip(first)
+                .map(|(b, a)| b.wrapping_sub(*a))
+                .collect(),
+            None => vec![0; first.len()],
+        };
+        let mut n = 1;
+        while let Some(s) = states.get(i + n)
+            && s.iter()
+                .zip(&states[i + n - 1])
+                .zip(&step)
+                .all(|((b, a), d)| b.wrapping_sub(*a) == *d)
+        {
+            n += 1;
+        }
+        runs.push((first.as_slice(), step, n as u64));
+        i += n;
+    }
+    runs
+}
+
 /// The generated Rust file of model `m`, which defines the helpers on wide sequences its
 /// staging and this emission call
 pub fn file(m: &Model, r: &Report) -> String {
@@ -820,22 +976,29 @@ pub const FAULT_ASSERT: u32 = 3;
     let idx: Vec<usize> = (0..w).collect();
     writeln!(o, "/// Reads one state from `W` consecutive words\n///\n/// # Safety\n/// `p` must point to `W` readable words\n#[inline(always)]\npub unsafe fn load(p: *const u64) -> State {{\n    unsafe {{ [{}] }}\n}}\n", idx.iter().map(|i| format!("*p.add({i})")).collect::<Vec<_>>().join(", ")).unwrap();
     writeln!(o, "/// Writes one state to `W` consecutive words\n///\n/// # Safety\n/// `p` must point to `W` writable words\n#[inline(always)]\npub unsafe fn store(p: *mut u64, s: &State) {{\n    unsafe {{\n{}    }}\n}}\n", idx.iter().map(|i| format!("        *p.add({i}) = s[{i}];\n")).collect::<String>()).unwrap();
-    writeln!(
-        o,
-        "/// Init's states that satisfy the CONSTRAINT\npub const INIT: [State; {}] = [",
-        m.init.len()
-    )
-    .unwrap();
-    for s in &m.init {
+    let words = |s: &[u64]| {
+        s.iter()
+            .map(|x| format!("{x:#x}"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    // millions of initial states listed one per line would be too much code to compile, while
+    // the states a product of ranges lists step through its last range a word at a time
+    if m.init.len() > INIT_LISTED {
+        writeln!(o, "/// Init's states that satisfy the CONSTRAINT, too many to list: each run `(first, step, n)`\n/// stands for the `n` states `first + i * step`, word by word with wrapping, for `i` in `0..n`\npub const INIT: &[(State, State, u64)] = &[").unwrap();
+        for (first, step, n) in init_runs(&m.init) {
+            writeln!(o, "    ([{}], [{}], {n}),", words(first), words(&step)).unwrap();
+        }
+    } else {
         writeln!(
             o,
-            "    [{}],",
-            s.iter()
-                .map(|x| format!("{x:#x}"))
-                .collect::<Vec<_>>()
-                .join(", ")
+            "/// Init's states that satisfy the CONSTRAINT\npub const INIT: [State; {}] = [",
+            m.init.len()
         )
         .unwrap();
+        for s in &m.init {
+            writeln!(o, "    [{}],", words(s)).unwrap();
+        }
     }
     writeln!(o, "];\n/// Init's states as TLC counts them generated, before the CONSTRAINT\npub const INIT_GENERATED: u64 = {};", m.init_generated).unwrap();
     // no blank line before either, so a model without a VIEW, whose checkpoint identity
@@ -866,25 +1029,40 @@ pub const FAULT_ASSERT: u32 = 3;
 
     // enabled
     writeln!(o, "/// Bit k of word k / 64 set when slot k's guards over the current state hold\n#[inline(always)]\npub fn enabled(s: &State) -> [u64; MASK_WORDS] {{\n    let mut m = [0u64; MASK_WORDS];").unwrap();
+    // the slots' guards share a block, as every slot's are evaluated and the slots fork
+    // from common prefixes; a new scope starts after ENABLED_LETS lets, as each let nests
+    // the debug info's scope a level deeper and rustc overflows its stack on a chain of
+    // a few thousand
+    let mut block = Block::default();
+    let mut lets = 0;
+    writeln!(o, "    {{").unwrap();
     for (k, sl) in m.slots.iter().enumerate() {
+        if lets >= ENABLED_LETS {
+            writeln!(o, "    }}\n    {{").unwrap();
+            block = Block::default();
+            lets = 0;
+        }
         let pre: Vec<String> = sl.cx.pre.iter().map(|c| format!("({c})")).collect();
         let roots: Vec<&str> = pre.iter().map(|s| s.as_str()).collect();
         // an action with no label of its own leaves no trailing space
-        let line = format!("        // {}", text::comment(&sl.label));
-        writeln!(o, "    {{\n{}", line.trim_end()).unwrap();
+        let line = format!("    // {}", text::comment(&sl.label));
+        writeln!(o, "{}", line.trim_end()).unwrap();
         for s in needed(&sl.cx.stmts, &roots) {
-            writeln!(o, "        {s}").unwrap();
+            if let Some(s) = block.push(&s) {
+                lets += usize::from(s.starts_with("let "));
+                writeln!(o, "    {s}").unwrap();
+            }
         }
         writeln!(
             o,
-            "        m[{}] |= (({}) as u64) << {};\n    }}",
+            "    m[{}] |= (({}) as u64) << {};",
             k / 64,
-            conj(&pre),
+            block.rename(&conj(&pre)),
             k % 64
         )
         .unwrap();
     }
-    writeln!(o, "    m\n}}\n").unwrap();
+    writeln!(o, "    }}\n    m\n}}\n").unwrap();
 
     // build
     let fam = m.slots.iter().map(|s| s.cx.family.len()).max().unwrap_or(0);
@@ -1414,10 +1592,15 @@ pub mod live {{
         roots.push(h);
         roots.extend(oks.iter().map(|c| c.as_str()));
     }
+    let mut block = Block::default();
     for st in needed(&l.state_stmts, &roots) {
-        writeln!(o, "        {st}").unwrap();
+        if let Some(st) = block.push(&st) {
+            writeln!(o, "        {st}").unwrap();
+        }
     }
     for (k, (h, oks)) in l.state.iter().enumerate() {
+        let h = &block.rename(h);
+        let oks: &Vec<String> = &oks.iter().map(|c| block.rename(c)).collect();
         // TLC evaluates an initial-state conjunct on the initial states alone
         let only = if l.init_only.get(k).copied().unwrap_or(false) {
             "init && "
@@ -1465,30 +1648,49 @@ pub mod live {{
     // the [][A]_v conjuncts' atoms come first
     let actions = order.len();
     order.extend((0..l.step.len()).filter(|k| !l.actions.iter().any(|&(_, a)| a == *k)));
+    // the atoms evaluated on every step share one block; one evaluated only on a real
+    // transition reads what is already in it, in a block of its own
+    let mut shared = Block::default();
     for &k in &order {
         let (stmts, h, oks) = &l.step[k];
         let oks: Vec<String> = oks.iter().map(|(c, _)| c.clone()).collect();
         let mut roots: Vec<&str> = vec![h];
         roots.extend(oks.iter().map(|c| c.as_str()));
         // TLC checks a PROPERTY's [][A]_v only on the transitions it generates
-        if l.real_only.get(k).copied().unwrap_or(false) {
+        let real_only = l.real_only.get(k).copied().unwrap_or(false);
+        let mut own = shared.clone();
+        let (block, ind) = if real_only {
             writeln!(o, "        if real {{").unwrap();
+            (&mut own, "            ")
         } else {
-            writeln!(o, "        {{").unwrap();
-        }
+            (&mut shared, "        ")
+        };
         for st in needed(stmts, &roots) {
-            writeln!(o, "            {st}").unwrap();
+            if let Some(st) = block.push(&st) {
+                writeln!(o, "{ind}{st}").unwrap();
+            }
         }
+        let oks: Vec<String> = oks.iter().map(|c| block.rename(c)).collect();
         if !oks.is_empty() {
             writeln!(
                 o,
-                "            if !({}) {{\n                return {};\n            }}",
+                "{ind}if !({}) {{\n{ind}    return {};\n{ind}}}",
                 conj(&oks),
                 k + 1
             )
             .unwrap();
         }
-        writeln!(o, "            if {h} {{\n                out[{}] |= 1 << {};\n            }}\n        }}", k / 64, k % 64).unwrap();
+        writeln!(
+            o,
+            "{ind}if {} {{\n{ind}    out[{}] |= 1 << {};\n{ind}}}",
+            block.rename(h),
+            k / 64,
+            k % 64
+        )
+        .unwrap();
+        if real_only {
+            writeln!(o, "        }}").unwrap();
+        }
     }
     writeln!(o, "        0\n    }}\n").unwrap();
 
@@ -1527,6 +1729,10 @@ pub mod live {{
         .collect();
     writeln!(o, "    /// The SPECIFICATION's fairness: (strong, ENABLED <<A>>_v state atom, <<A>>_v step atom)
     pub const FAIR: &[(bool, u32, u32)] = &[{}];", fair.join(", ")).unwrap();
+    let tableau: Vec<String> = l.tableau_atoms.iter().map(usize::to_string).collect();
+    writeln!(o, "    /// The state atoms the checks' tableaux read, which TLC tests on each successor as Next
+    /// generates it rather than on the state its VIEW stands for
+    pub const TABLEAU_ATOMS: &[u32] = &[{}];", tableau.join(", ")).unwrap();
     let pairs = |xs: &[(String, usize)]| {
         xs.iter()
             .map(|(n, k)| format!("({}, {k})", text::str_lit(n)))

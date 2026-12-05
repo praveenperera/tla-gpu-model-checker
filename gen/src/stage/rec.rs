@@ -221,6 +221,11 @@ pub struct Loops {
     failed: RefCell<HashSet<String>>,
     /// The top-level definitions that reach themselves through another definition
     mutual: std::cell::OnceCell<HashSet<String>>,
+    /// The region of recursion a call on runtime values is staging (`cycle`)
+    pub(super) region: RefCell<Option<super::cycle::Region>>,
+    /// The bound each recursive operator's last region of recursion settled on, by body and
+    /// scope
+    pub(super) bounds: RefCell<HashMap<String, usize>>,
 }
 
 impl Loops {
@@ -433,7 +438,9 @@ impl<'a> Gen<'a> {
         match r {
             Ok(v) => Ok(Some(v)),
             Err(m) if m == UNROLL => {
-                self.rec.failed.borrow_mut().insert(sig);
+                if !self.region_dropped() {
+                    self.rec.failed.borrow_mut().insert(sig);
+                }
                 Ok(None)
             }
             Err(m) => Err(m),
