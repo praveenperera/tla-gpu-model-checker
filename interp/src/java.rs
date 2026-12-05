@@ -206,6 +206,41 @@ impl Java {
     }
 }
 
+/// The text of the bytes read from `p`, or `op`'s error for bytes that are not UTF-8
+fn utf8(bytes: Vec<u8>, p: &Path, op: &str) -> R<String> {
+    String::from_utf8(bytes).map_err(|_| {
+        Fault::eval(format!(
+            "{op}: {}: stream did not contain valid UTF-8",
+            p.display()
+        ))
+    })
+}
+
+/// The program Java's launcher runs for `name`: a name with a slash as it is, any other
+/// the first executable file of that name on this process's `PATH`, not the one the
+/// command's environment sets; None where there is none
+fn java_program(name: &str) -> Option<PathBuf> {
+    if name.contains('/') {
+        return Some(PathBuf::from(name));
+    }
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    for dir in std::env::split_paths(&path) {
+        // an empty entry is the working directory
+        let f = if dir.as_os_str().is_empty() {
+            PathBuf::from(name)
+        } else {
+            dir.join(name)
+        };
+        let executable = std::fs::metadata(&f).is_ok_and(|m| {
+            m.is_file() && std::os::unix::fs::PermissionsExt::mode(&m.permissions()) & 0o111 != 0
+        });
+        if executable {
+            return Some(f);
+        }
+    }
+    None
+}
+
 /// Whether `v` holds a record of two fields or more, which TLC may print in another order
 /// than tier 0's
 fn holds_wide_record(v: &Value) -> bool {
@@ -272,7 +307,15 @@ fn file_was(p: &Path) -> FileWas {
     }
     match std::fs::read(p) {
         Ok(b) => FileWas::Bytes(b),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => FileWas::Missing,
+        // a name under a file is missing too, as Java's `File.exists` finds it
+        Err(e)
+            if matches!(
+                e.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+            ) =>
+        {
+            FileWas::Missing
+        }
         Err(e) => FileWas::Unreadable(e.to_string()),
     }
 }
@@ -412,6 +455,13 @@ impl<'p> Machine<'p> {
             (Java::IoEnvExecTemplate, [vars, cmd, ps]) => {
                 self.exec(op, Some(vars), cmd, &args[1], Some((ps, &args[2])), env)
             }
+            // Java parses every Unicode decimal digit, which this does not
+            (Java::Atoi, [Value::Str(s)]) if !s.as_str().is_ascii() => {
+                Err(Fault::unsupported(format!(
+                    "atoi of \"{}\", which holds characters past ASCII",
+                    s.as_str()
+                )))
+            }
             (Java::Atoi, [Value::Str(s)]) => s
                 .as_str()
                 .parse::<i32>()
@@ -434,7 +484,24 @@ impl<'p> Machine<'p> {
                 },
             )),
             (Java::ToJson, [v]) => Ok(str_of(&formats::to_json(v)?)),
+            // the Java picks the JSON form by how TLC holds the value: a function on 1..n is
+            // an array, a tuple an object keyed from 0, a function on strings an object and a
+            // record no array
+            (Java::ToJsonArray, [v @ Value::Rec(_)]) => {
+                match self.held_if_ambiguous(v, &args[0], env) {
+                    Held::Function => Ok(str_of(&formats::to_json_object(v)?)),
+                    Held::Plain => Ok(str_of(&formats::to_json_array(v)?)),
+                    Held::Unknown => Err(unheld(op, v)),
+                }
+            }
             (Java::ToJsonArray, [v]) => Ok(str_of(&formats::to_json_array(v)?)),
+            (Java::ToJsonObject, [v @ Value::Seq(_)]) => {
+                match self.held_if_ambiguous(v, &args[0], env) {
+                    Held::Function => Ok(str_of(&formats::to_json(v)?)),
+                    Held::Plain => Ok(str_of(&formats::to_json_object(v)?)),
+                    Held::Unknown => Err(unheld(op, v)),
+                }
+            }
             (Java::ToJsonObject, [v]) => Ok(str_of(&formats::to_json_object(v)?)),
             (Java::JsonSerialize, [Value::Str(p), v]) => {
                 if !matches!(v, Value::Seq(_) | Value::Rec(_)) {
@@ -474,10 +541,10 @@ impl<'p> Machine<'p> {
             }
             (Java::CborDeserialize, [Value::Str(p)]) => self.cbor_deserialize(p.as_str()),
             (Java::SvgElemToString, [e]) => {
-                match self.held_if_ambiguous(e, &args[0], env) {
+                match self.svg_held(e, &args[0], env, 0) {
                     Held::Function => {
                         return Err(Fault::eval(format!(
-                            "SVGElemToString of {e}, a function rather than a record"
+                            "SVGElemToString of {e}, an element of which is a function rather than a record"
                         )));
                     }
                     Held::Unknown => return Err(unheld(op, e)),
@@ -486,7 +553,15 @@ impl<'p> Machine<'p> {
                 Ok(str_of(&formats::svg_elem(e)?))
             }
             (Java::NodeOfRingNetwork, [a, b, c, d, e]) => formats::ring_node([a, b, c, d, e], i),
-            (Java::PointOnLine, [from, to, k]) => formats::point_on_line(from, to, k, i),
+            // the Java casts both points to records
+            (Java::PointOnLine, [from, to, k]) => {
+                for (v, e) in [(from, &args[0]), (to, &args[1])] {
+                    if self.held_if_ambiguous(v, e, env) != Held::Plain {
+                        return Err(unheld(op, v));
+                    }
+                }
+                formats::point_on_line(from, to, k, i)
+            }
             (Java::ChiSquare, [e, a, Value::Str(alpha)]) => {
                 formats::chi_square(e, a, alpha.as_str())
             }
@@ -595,6 +670,19 @@ impl<'p> Machine<'p> {
     /// out of what the name before it links to, and fails after a directory that is not on
     /// disk. Whatever part exists is spelled canonically
     fn path(&self, p: &str, op: &str) -> R<PathBuf> {
+        // Java keeps a `.` past the first name, an empty name and a trailing slash, and
+        // fails or succeeds on them as this resolution, which drops them, does not
+        let odd = p
+            .split('/')
+            .enumerate()
+            .any(|(i, name)| i > 0 && (name == "." || name.is_empty()))
+            // Java reads the empty path as the working directory, and `File` as no file
+            || p.is_empty();
+        if odd {
+            return Err(Fault::unsupported(format!(
+                "{op} of the path {p:?}, spelled empty, with a `.`, an empty name or a trailing slash, which Java resolves otherwise than tier 0"
+            )));
+        }
         let raw = Path::new(p);
         let full = if raw.is_absolute() {
             raw.to_path_buf()
@@ -658,10 +746,9 @@ impl<'p> Machine<'p> {
         r.map_err(|e| Fault::unsupported(format!("{short}: {}: {e}", p.display())))
     }
 
-    /// The bytes of a file
-    fn read_bytes(&self, path: &str, op: &str) -> R<Vec<u8>> {
-        let p = self.path(path, op)?;
-        match file_was(&p) {
+    /// The bytes [`file_was`] found at `p`, or the error reading them gives
+    fn bytes_of(&self, p: &Path, was: FileWas, op: &str) -> R<Vec<u8>> {
+        match was {
             FileWas::Bytes(b) => Ok(b),
             FileWas::Missing => Err(Fault::eval(format!(
                 "{op}: {}: No such file or directory (os error 2)",
@@ -677,23 +764,19 @@ impl<'p> Machine<'p> {
 
     /// The text of a file
     fn read_file(&self, path: &str, op: &str) -> R<String> {
-        let bytes = self.read_bytes(path, op)?;
-        String::from_utf8(bytes).map_err(|_| {
-            let p = self.path(path, op).map(|p| p.display().to_string());
-            Fault::eval(format!(
-                "{op}: {}: stream did not contain valid UTF-8",
-                p.unwrap_or_else(|_| path.to_string())
-            ))
-        })
+        let p = self.path(path, op)?;
+        let bytes = self.bytes_of(&p, file_was(&p), op)?;
+        utf8(bytes, &p, op)
     }
 
-    /// The text of file `path`, or `None` when nothing is there
+    /// The text of file `path`, or `None` when nothing is there, read once, as a pipe gives
+    /// its text only to the first reader
     fn read_if_exists(&self, path: &str, op: &str) -> R<Option<String>> {
         let p = self.path(path, op)?;
-        if file_was(&p) == FileWas::Missing {
-            return Ok(None);
+        match file_was(&p) {
+            FileWas::Missing => Ok(None),
+            was => utf8(self.bytes_of(&p, was, op)?, &p, op).map(Some),
         }
-        self.read_file(path, op).map(Some)
     }
 
     /// CSVWrite: the sequence's members, each as TLC prints it, formatted into the template
@@ -822,8 +905,7 @@ impl<'p> Machine<'p> {
                     "{op}: java.io.IOException: Is a directory"
                 )));
             }
-            FileWas::Bytes(b) => b,
-            FileWas::Unreadable(_) => self.read_bytes(path, "CBORDeserialize")?,
+            was => self.bytes_of(&p, was, "CBORDeserialize")?,
         };
         cbor::decode(&bytes, &op, &self.prog.interner, &|m| self.has_model(m))
     }
@@ -909,9 +991,14 @@ impl<'p> Machine<'p> {
                     Value::Seq(xs) | Value::Set(xs) => {
                         xs.iter().try_for_each(|c| self.svg_attrs_order_holds(c))?
                     }
-                    Value::Rec(cs) => cs
-                        .iter()
-                        .try_for_each(|(_, c)| self.svg_attrs_order_holds(c))?,
+                    Value::Rec(cs) => {
+                        // the Java writes children held in a record in that record's order
+                        if cs.len() > 1 {
+                            self.record_order_holds("SVG!SVGElemToString", v)?;
+                        }
+                        cs.iter()
+                            .try_for_each(|(_, c)| self.svg_attrs_order_holds(c))?
+                    }
                     Value::Fun(cs) => cs
                         .iter()
                         .try_for_each(|(_, c)| self.svg_attrs_order_holds(c))?,
@@ -998,14 +1085,32 @@ impl<'p> Machine<'p> {
             return Err(Fault::eval(format!("{short} of an empty command")));
         }
         self.changes_world(op, &format!("runs {}", argv.join(" ")))?;
-        let out = std::process::Command::new(&argv[0])
-            .args(&argv[1..])
-            .envs(vars.iter().map(|(k, v)| (k, v)))
-            .stdin(std::process::Stdio::null())
-            .output()
-            .map_err(|e| {
-                Fault::eval(format!("{short}: Cannot run program \"{}\": {e}", argv[0]))
-            })?;
+        let Some(program) = java_program(&argv[0]) else {
+            return Err(Fault::eval(format!(
+                "{short}: Cannot run program \"{}\": error=2, No such file or directory",
+                argv[0]
+            )));
+        };
+        let run = |shell: bool| {
+            let mut cmd = if shell {
+                let mut c = std::process::Command::new("/bin/sh");
+                c.arg(&program);
+                c
+            } else {
+                std::process::Command::new(&program)
+            };
+            cmd.args(&argv[1..])
+                .envs(vars.iter().map(|(k, v)| (k, v)))
+                .stdin(std::process::Stdio::null())
+                .output()
+        };
+        // as Java's launcher, a file the kernel will not run is read by the shell
+        const ENOEXEC: i32 = 8;
+        let out = match run(false) {
+            Err(e) if e.raw_os_error() == Some(ENOEXEC) => run(true),
+            r => r,
+        }
+        .map_err(|e| Fault::eval(format!("{short}: Cannot run program \"{}\": {e}", argv[0])))?;
         self.exec_record(
             exit_value(&out.status),
             &String::from_utf8_lossy(&out.stdout),
@@ -1129,6 +1234,7 @@ impl<'p> Machine<'p> {
         self.changes_world(op, &format!("writes {path}"))?;
         let p = match self.path(path, "Serialize") {
             Ok(p) => p,
+            Err(f @ Fault::Unsupported(_)) => return Err(f),
             Err(_) => return failed(format!("java.nio.file.NoSuchFileException: {path}")),
         };
         let was = file_was(&p);
@@ -1362,6 +1468,120 @@ impl<'p> Machine<'p> {
                 None => Held::Unknown,
             },
         }
+    }
+
+    /// How TLC holds the SVG element `v`, which `e` builds, and each of its children: a
+    /// child the Java finds held as a function fails its cast to a record
+    fn svg_held(&self, v: &Value, e: &'p Expr, env: &Env<'p>, depth: u32) -> Held {
+        let h = self.held_if_ambiguous(v, e, env);
+        if h != Held::Plain || depth > HELD_DEPTH {
+            return if h == Held::Plain { Held::Unknown } else { h };
+        }
+        let Value::Rec(fs) = v else {
+            return Held::Plain;
+        };
+        let Some(kids) = fs
+            .iter()
+            .find(|(n, _)| n.as_str() == "children")
+            .map(|(_, c)| c)
+        else {
+            return Held::Plain;
+        };
+        let kids: Vec<&Value> = match kids {
+            Value::Seq(xs) => xs.iter().collect(),
+            Value::Rec(cs) => cs.iter().map(|(_, c)| c).collect(),
+            _ => return Held::Plain,
+        };
+        if kids.is_empty() {
+            return Held::Plain;
+        }
+        let field = fs
+            .iter()
+            .find(|(n, _)| n.as_str() == "children")
+            .map(|(n, _)| n);
+        let Some((ce, cenv)) = field.and_then(|f| self.field_expr(e, env, f, depth)) else {
+            return Held::Unknown;
+        };
+        let Some((ce, cenv)) = self.resolve(ce, cenv, depth) else {
+            return Held::Unknown;
+        };
+        let exprs: Vec<(&'p Expr, Env<'p>)> = match ce {
+            // a constant TLC built, as `held` takes it
+            Expr::Lit(_) => return Held::Plain,
+            Expr::Tuple(xs) => xs.iter().map(|x| (x, cenv.clone())).collect(),
+            Expr::Record(cs) => cs.iter().map(|(_, x)| (x, cenv.clone())).collect(),
+            // children a function gives, which the Java takes as it takes a tuple: each is
+            // the body, its bound names standing for keys whose form is not followed
+            Expr::FuncCons(binds, body) => {
+                let env = binds.iter().fold(cenv, |env, b| {
+                    push(&env, (0..b.n).map(|_| Binding::Val(Value::TRUE)).collect())
+                });
+                vec![(&**body, env); kids.len()]
+            }
+            _ => return Held::Unknown,
+        };
+        if exprs.len() != kids.len() {
+            return Held::Unknown;
+        }
+        // one child held as a function fails the whole element, unless another is unknown
+        let held: Vec<Held> = kids
+            .iter()
+            .zip(&exprs)
+            .map(|(k, (x, xenv))| self.svg_held(k, x, xenv, depth + 1))
+            .collect();
+        if held.contains(&Held::Unknown) {
+            Held::Unknown
+        } else if held.contains(&Held::Function) {
+            Held::Function
+        } else {
+            Held::Plain
+        }
+    }
+
+    /// The expression and environment of field `field` of the record `e` builds, where tier
+    /// 0 can follow it to a record literal
+    fn field_expr(
+        &self,
+        e: &'p Expr,
+        env: &Env<'p>,
+        field: &Atom,
+        depth: u32,
+    ) -> Option<(&'p Expr, Env<'p>)> {
+        if depth > HELD_DEPTH {
+            return None;
+        }
+        match e {
+            Expr::Record(fs) => fs
+                .iter()
+                .find(|(n, _)| n == field)
+                .map(|(_, x)| (x, env.clone())),
+            Expr::Except(base, ups) => {
+                let touched = ups.iter().any(|(path, _)| match path.first() {
+                    Some(PathEl::Field(f)) => f == field,
+                    _ => true,
+                });
+                if touched {
+                    return None;
+                }
+                self.field_expr(base, env, field, depth + 1)
+            }
+            _ => {
+                let (x, xenv) = self.follow(e, env)?;
+                self.field_expr(x, &xenv, field, depth + 1)
+            }
+        }
+    }
+
+    /// `e` followed through definitions, LETs and arguments as far as they go
+    fn resolve(&self, e: &'p Expr, env: Env<'p>, depth: u32) -> Option<(&'p Expr, Env<'p>)> {
+        let (mut e, mut env) = (e, env);
+        for _ in depth..=HELD_DEPTH {
+            match self.follow(e, &env) {
+                Some((x, xenv)) => (e, env) = (x, xenv),
+                None => return Some((e, env)),
+            }
+        }
+        None
     }
 
     /// [`Self::held`] of field `field` of the record `e` builds

@@ -11,6 +11,8 @@ ASSUME PrintT(ToString([q |-> 1, b |-> {2, 1}, a |-> <<"s">>]))
 ASSUME PrintT(ToJson([b |-> {TRUE}, a |-> <<1, "x">>]))
 ASSUME PrintT(ToJsonArray(<<1, [k |-> 2]>>))
 ASSUME PrintT(ToJsonObject([k |-> 1, j |-> "v"]))
+\* a function shown in the other form than the one asked for, as TLC shows it
+ASSUME PrintT(<<ToJsonArray([i \in {"a"} |-> 1]), ToJsonObject([i \in 1..2 |-> i])>>)
 ASSUME PrintT(ChiSquare([i \in 1..3 |-> 10], [i \in 1..3 |-> 9 + i], "0.05"))
 ASSUME PrintT(SVGElemToString(Group(<<Rect(1, 2, 3, 4, [fill |-> "red"]), Text(0, 0, "t<", <<>>)>>, <<>>)))
 ASSUME PrintT(NodeOfRingNetwork(10, 10, 5, 1, 4))

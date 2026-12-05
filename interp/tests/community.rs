@@ -55,6 +55,7 @@ fn pure_operators_print_as_tlc_prints_them() {
             r#""{\"b\":[true],\"a\":[1,\"x\"]}""#,
             r#""[1,{\"k\":2}]""#,
             r#""{\"k\":1,\"j\":\"v\"}""#,
+            r#"<<"{\"a\":1}", "[1,2]">>"#,
             "TRUE",
             r#""<g><rect x='1' fill='red' y='2' width='3' height='4'></rect><text x='0' y='0'>t<</text></g>""#,
             "[x |-> 10, y |-> 15]",

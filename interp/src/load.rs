@@ -1165,13 +1165,48 @@ impl<'a> Loader<'a> {
                 assumes.push((format!("{} of module {}", a.range, m.name), top(&a.expr)));
             }
         }
-        let effectful = op_effects(&ops);
-        let startup = ops
+        let effectful = op_reaching(&ops, is_effect);
+        let startup: Vec<OpId> = ops
             .iter()
             .enumerate()
             .filter(|&(i, op)| op.kept && op.params.is_empty() && effectful[i])
             .map(|(i, _)| i as OpId)
             .collect();
+        // TLC computes a cfg substitution's definition once for it, then each definition
+        // of each module in its own order, so a write happens once more, or in another
+        // order, than the root module's order tier 0 follows
+        let writes = op_reaching(
+            &ops,
+            |e| matches!(e, Expr::Builtin(Bi::Java(j), _) if j.reach() == Reach::Writes),
+        );
+        if let Some(root) = self.modules.last() {
+            for &id in &startup {
+                let (om, on) = &self.origins[id as usize];
+                if writes[id as usize] && *om != root.name {
+                    return Err(unsupported(format!(
+                        "{om}!{on}, a definition of another module than the root that writes a file at startup, which TLC computes in an order tier 0 does not reproduce"
+                    )));
+                }
+            }
+        }
+        for (name, by) in &self.replace {
+            if self.index.get(by).is_some_and(|&id| writes[id as usize]) {
+                return Err(unsupported(format!(
+                    "the cfg's {name} <- {by}, where {by} writes a file, which TLC does once for the substitution and again for the definition"
+                )));
+            }
+        }
+        if let Some(n) = &cfg.symmetry
+            && self
+                .index
+                .get(&n.name)
+                .is_some_and(|&id| writes[id as usize])
+        {
+            return Err(unsupported(format!(
+                "the SYMMETRY {}, which writes a file, and which TLC computes again for the symmetry after startup",
+                n.name
+            )));
+        }
         let mut model_values = HashSet::new();
         for c in &cfg.constants {
             match c {
@@ -1465,17 +1500,17 @@ fn model_names(v: &cfg::Value, out: &mut HashSet<String>) {
     }
 }
 
-/// Which operators may, evaluated, print, set TLC's registers, read or write a file, start
-/// a process or make a model value, through the operators they reach: TLC computes the
-/// constant ones at startup, so those effects happen then, in module order
-fn op_effects(ops: &[OpDef]) -> Vec<bool> {
-    fn reaches(e: &Expr, eff: &[bool]) -> bool {
+/// Which operators reach an expression `direct` holds of, through the operators they call:
+/// with [`is_effect`], those that may print, set TLC's registers, read or write a file,
+/// start a process or make a model value, which TLC does at startup for the constant ones
+fn op_reaching(ops: &[OpDef], direct: fn(&Expr) -> bool) -> Vec<bool> {
+    fn reaches(e: &Expr, eff: &[bool], direct: fn(&Expr) -> bool) -> bool {
         match e {
-            e if is_effect(e) => true,
+            e if direct(e) => true,
             Expr::Call(id, _) | Expr::OpRef(id) if eff[*id as usize] => true,
             _ => {
                 let mut any = false;
-                e.each_child(&mut |c| any = any || reaches(c, eff));
+                e.each_child(&mut |c| any = any || reaches(c, eff, direct));
                 any
             }
         }
@@ -1484,7 +1519,7 @@ fn op_effects(ops: &[OpDef]) -> Vec<bool> {
     loop {
         let mut changed = false;
         for (i, op) in ops.iter().enumerate() {
-            if !eff[i] && reaches(&op.body, &eff) {
+            if !eff[i] && reaches(&op.body, &eff, direct) {
                 eff[i] = true;
                 changed = true;
             }
@@ -1601,11 +1636,12 @@ fn record_order(all: &[&Expr], interner: &Interner) -> RecordOrder {
 }
 
 /// Which operators reach `TLCGet` or `TLCSet`, whose value TLC computes at each use even at
-/// constant level, as it does not keep it at startup
+/// constant level, as it does not keep it at startup. `TLCGetOrDefault` is not one: TLC
+/// computes it at startup, where it gives the default, and keeps that
 fn op_volatile(ops: &[OpDef]) -> Vec<bool> {
     fn reaches(e: &Expr, vol: &[bool]) -> bool {
         match e {
-            Expr::Builtin(Bi::TlcGet | Bi::TlcSet | Bi::Java(Java::TlcGetOrDefault), _) => true,
+            Expr::Builtin(Bi::TlcGet | Bi::TlcSet, _) => true,
             Expr::Call(id, _) | Expr::OpRef(id) if vol[*id as usize] => true,
             _ => {
                 let mut any = false;

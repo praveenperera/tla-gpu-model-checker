@@ -47,6 +47,10 @@ pub(crate) fn java_format(template: &str, params: &[String]) -> R<String> {
         let d = digits(&mut i);
         if !d.is_empty() && cs.get(i) == Some(&'$') {
             i += 1;
+            // Java's Formatter takes an index from 1 to its largest int, else throws
+            if !matches!(d.parse::<i32>(), Ok(n) if n > 0) {
+                return Err(fail(format!("Illegal format argument index = {d}")));
+            }
             index = Some(d);
         } else {
             i = save;
@@ -101,9 +105,10 @@ pub(crate) fn java_format(template: &str, params: &[String]) -> R<String> {
         if left && width.is_none() {
             return Err(fail(spec));
         }
+        // Java pads to a width in UTF-16 units, so a character past the BMP counts twice
         let pad = |text: String| match width {
-            Some(w) if text.chars().count() < w => {
-                let fill = " ".repeat(w - text.chars().count());
+            Some(w) if text.encode_utf16().count() < w => {
+                let fill = " ".repeat(w - text.encode_utf16().count());
                 if left { text + &fill } else { fill + &text }
             }
             _ => text,
@@ -153,6 +158,12 @@ pub(crate) fn java_format(template: &str, params: &[String]) -> R<String> {
                     }
                 };
                 let text = match precision {
+                    // Java cuts at a UTF-16 unit, which may split a character past the BMP
+                    Some(_) if text.chars().any(|c| c.len_utf16() > 1) => {
+                        return Err(Fault::unsupported(format!(
+                            "the format {spec} of {text:?}, which Java cuts in UTF-16 units, past what tier 0 reproduces"
+                        )));
+                    }
                     Some(n) => text.chars().take(n).collect(),
                     None => text,
                 };
@@ -465,23 +476,37 @@ pub(crate) fn nd_json_file_text(v: &Value) -> R<String> {
 
 /// The value JsonDeserialize reads from the text of the file at `path`, which an error names
 pub(crate) fn json_file_value(text: &str, path: &str, interner: &Interner) -> R<Value> {
-    let j: serde_json::Value = serde_json::from_str(text)
-        .map_err(|e| Fault::eval(format!("JsonDeserialize: {path}: {e}")))?;
+    if text.starts_with('\u{feff}') {
+        return Err(Fault::unsupported(format!(
+            "JsonDeserialize of {path}, which starts with a byte order mark Gson reads past in a way tier 0 does not reproduce"
+        )));
+    }
+    let j: serde_json::Value = serde_json::from_str(text).map_err(|e| unparsed(path, e))?;
     from_json(&j, interner)
+}
+
+/// Gson parses leniently, so it reads much that strict JSON rejects (unquoted keys, single
+/// quotes, comments); which of those it reads is past what tier 0 reproduces
+fn unparsed(path: &str, e: serde_json::Error) -> Fault {
+    Fault::unsupported(format!(
+        "reading {path}, which is not strict JSON ({e}), and which Gson's lenient parser may read"
+    ))
 }
 
 /// The sequence ndJsonDeserialize reads from the text of the file at `path`, one value for
 /// each line that is not blank
 pub(crate) fn nd_json_file_value(text: &str, path: &str, interner: &Interner) -> R<Value> {
     let mut out = Vec::new();
-    for (i, line) in text.lines().enumerate() {
+    // Java's readLine ends a line at \n, \r or \r\n, and its trim drops every control
+    // character and space at either end, and nothing else
+    for (i, line) in java_lines(text).into_iter().enumerate() {
         // empty lines are skipped, as the ndjson spec says
-        let line = line.trim();
+        let line = line.trim_matches(|c: char| c <= ' ');
         if line.is_empty() {
             continue;
         }
         let j: serde_json::Value = serde_json::from_str(line)
-            .map_err(|e| Fault::eval(format!("ndJsonDeserialize: {path}: line {}: {e}", i + 1)))?;
+            .map_err(|e| unparsed(&format!("{path} at line {}", i + 1), e))?;
         out.push(from_json(&j, interner)?);
     }
     Ok(Value::Seq(List::from(out)))
@@ -563,6 +588,14 @@ fn write_json_object(o: &mut String, v: &Value) -> R<()> {
             .collect(),
         _ => return Err(Fault::eval(format!("{v} as a JSON object"))),
     };
+    // Gson's object keeps one value for a key, and which one depends on the Java's order
+    // of the function's domain
+    let mut keys = std::collections::HashSet::new();
+    if let Some((k, _)) = pairs.iter().find(|(k, _)| !keys.insert(k.as_str())) {
+        return Err(Fault::unsupported(format!(
+            "the JSON object of {v}, which has the key {k:?} twice"
+        )));
+    }
     o.push('{');
     for (i, (k, x)) in pairs.iter().enumerate() {
         if i > 0 {
@@ -603,23 +636,24 @@ fn from_json(j: &serde_json::Value, interner: &Interner) -> R<Value> {
         )?,
         J::Bool(b) => Value::Bool(*b),
         J::String(s) => Value::Str(interner.atom(s)),
-        J::Number(n) => Value::Int(gson_int(n)),
+        J::Number(n) => Value::Int(gson_int(n)?),
         J::Null => return Err(Fault::eval("JSON null has no TLA+ value")),
     })
 }
 
-/// A JSON number as Gson's `getAsInt` reads it: an integer narrowed to its low 32 bits, and
-/// any other number's integer part narrowed the same way, so 1.9 is 1
-fn gson_int(n: &serde_json::Number) -> i64 {
+/// A JSON integer as Gson's `getAsInt` reads it, narrowed to its low 32 bits. Gson reads
+/// any other number exactly as a decimal, whose integer part this cannot recover from the
+/// double it was parsed into, so those are refused
+fn gson_int(n: &serde_json::Number) -> R<i64> {
     if let Some(i) = n.as_i64() {
-        return i64::from(i as i32);
+        return Ok(i64::from(i as i32));
     }
     if let Some(u) = n.as_u64() {
-        return i64::from(u as u32 as i32);
+        return Ok(i64::from(u as u32 as i32));
     }
-    // the remainder keeps the low 32 bits of the integer part exactly
-    let f = n.as_f64().unwrap_or(0.0).trunc() % 4_294_967_296.0;
-    i64::from(f as i64 as i32)
+    Err(Fault::unsupported(format!(
+        "the JSON number {n}, which Gson narrows from its exact decimal value"
+    )))
 }
 
 /// Statistics' ChiSquare as Apache Commons Math's `ChiSquareTest.chiSquareTest(expected,
@@ -977,7 +1011,7 @@ mod tests {
             "ndJsonSerialize of {1}, which is not a sequence"
         );
 
-        let back = nd_json_file_value("{\"k\":1}\n\n  [2.9, 4294967297]  \r\n", "p", &i).unwrap();
+        let back = nd_json_file_value("{\"k\":1}\n\n  [2, 4294967297]  \r\n", "p", &i).unwrap();
         assert_eq!(
             back,
             seq(vec![
@@ -985,8 +1019,11 @@ mod tests {
                 seq(vec![Value::Int(2), Value::Int(1)]),
             ])
         );
-        let m = eval_msg(nd_json_file_value("1\nnope\n", "p", &i));
-        assert!(m.starts_with("ndJsonDeserialize: p: line 2: "), "{m}");
+        // lenient Gson reads `nope` as the string "nope", so tier 0 refuses it
+        match nd_json_file_value("1\nnope\n", "p", &i) {
+            Err(Fault::Unsupported(m)) => assert!(m.starts_with("reading p at line 2, "), "{m}"),
+            other => panic!("expected a refusal, got {other:?}"),
+        }
         assert_eq!(
             eval_msg(json_file_value("null", "p", &i)),
             "JSON null has no TLA+ value"

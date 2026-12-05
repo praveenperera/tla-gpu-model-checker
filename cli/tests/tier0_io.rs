@@ -124,6 +124,41 @@ fn a_fallback_redoes_nothing_the_generator_did() {
     assert_eq!(v["prints"], serde_json::json!(["2"]), "{v}");
 }
 
+#[test]
+fn the_interpreter_computes_each_startup_definition_once_as_tlc_does() {
+    // only the interpreter: the generator writes out.csv twice and looks for echo on the
+    // child's PATH
+    let d = workdir(TIER0, "StartupCached", |_| {});
+    let out = check(
+        d.path(),
+        "StartupCached",
+        &[],
+        &["--json", "--cpu-backend", "interp"],
+    );
+    let v = json(&out);
+    assert_eq!(out.status.code(), Some(0), "{v}");
+    assert_eq!(counts(&v), (1, 2, 1));
+    assert_eq!(v["prints"], serde_json::json!(["\"ok\\n\""]), "{v}");
+    assert_eq!(read(d.path(), "out.csv"), "1\n");
+
+    // TLC writes out.csv for the cfg's substitution before the definitions, so the
+    // interpreter refuses before it writes anything
+    let d = workdir(TIER0, "StartupSubstituted", |_| {});
+    let out = check(
+        d.path(),
+        "StartupSubstituted",
+        &[],
+        &["--cpu-backend", "interp"],
+    );
+    let text = format!("{}{}", stdout(&out), String::from_utf8_lossy(&out.stderr));
+    assert_eq!(out.status.code(), Some(1), "{text}");
+    assert!(
+        text.contains("the cfg's C <- B, where B writes a file"),
+        "{text}"
+    );
+    assert!(!d.path().join("out.csv").exists());
+}
+
 /// What `--cpu-backend interp` gives for a fixture: TLC's exit code, or a refusal naming why
 #[derive(Clone, Copy, Debug)]
 enum Interp {
