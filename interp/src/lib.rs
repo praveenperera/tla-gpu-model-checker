@@ -25,18 +25,21 @@ mod bundled;
 mod cbor;
 mod check;
 mod compile;
+mod cup;
+mod early;
 mod error;
 mod eval;
 mod formats;
 mod ir;
 mod java;
 mod list;
+mod live;
 mod load;
 mod value;
 
 use std::path::{Path, PathBuf};
 
-pub use check::{Limits, PropertyKind, Report, Stats, Stop, Trace, Verdict};
+pub use check::{Lasso, Limits, PropertyKind, Report, Stats, Stop, Trace, Verdict};
 pub use java::EffectPolicy;
 pub use load::Options;
 

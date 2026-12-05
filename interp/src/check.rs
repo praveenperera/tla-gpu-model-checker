@@ -4,16 +4,20 @@
 //! a deadlock before a failed invariant before an error computing a successor
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+
+use hashbrown::HashTable;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use serde_json::{Map, Value as Json, json};
 
-use crate::action::{Label, Sink, enumerate_init, enumerate_named};
+use crate::action::{Label, Sink, Succ, enumerate_init, enumerate_named};
+use crate::early::{Decided, Known};
 use crate::error::{Fault, R};
-use crate::eval::{Ctx, Machine};
+use crate::eval::{Ctx, Machine, St};
 use crate::ir::Expr;
 use crate::list::{Build, List};
+use crate::live::{self, Plan, Recorder};
 use crate::load::Program;
 use crate::value::{Atom, Value};
 
@@ -75,6 +79,23 @@ pub enum Verdict {
     Assumption {
         message: String,
     },
+    /// A temporal PROPERTY fails on the behavior the lasso shows
+    LivenessViolated {
+        property: String,
+        lasso: Lasso,
+    },
+}
+
+/// A liveness counterexample: a behavior that runs through `stem` states into a cycle of
+/// `cycle` states it repeats forever, as TLC prints it and as the runner's JSON
+/// (`{"stem", "cycle", "back_to"}`)
+#[derive(Clone, Debug, PartialEq)]
+pub struct Lasso {
+    pub stem: u64,
+    /// At least 1: a cycle of one state stutters there
+    pub cycle: u64,
+    pub text: String,
+    pub json: Json,
 }
 
 /// What part of a PROPERTY a [`Verdict::PropertyViolated`] names
@@ -172,17 +193,108 @@ enum At {
     },
 }
 
+/// A state the search checks: one it built, or a successor where the enumeration holds it,
+/// which it builds only to keep it or show it in a trace
+#[derive(Clone, Copy)]
+enum State<'a> {
+    Built(&'a List<Value>),
+    Held(Succ<'a>),
+}
+
+impl<'a> State<'a> {
+    fn st(self) -> St<'a> {
+        match self {
+            State::Built(t) => St::Full(t),
+            State::Held(t) => t.st(),
+        }
+    }
+
+    /// The hash of the state as a sequence, which keys it without a VIEW or SYMMETRY
+    fn hash64(self) -> u64 {
+        match self {
+            State::Built(t) => Value::seq_hash(t.iter()),
+            State::Held(t) => t.hash64(),
+        }
+    }
+
+    fn same_as(self, u: &[Value]) -> bool {
+        match self {
+            State::Built(t) => t[..] == *u,
+            State::Held(t) => t.same_as(u),
+        }
+    }
+
+    fn to_list(self) -> List<Value> {
+        match self {
+            State::Built(t) => t.clone(),
+            State::Held(t) => t.to_list(),
+        }
+    }
+}
+
+/// The compound values of the kept states, each held once: a kept state takes the equal
+/// value held already in place of its own, so states share their parts, and comparing a
+/// successor with a kept state finds shared parts equal at once
+#[derive(Default)]
+struct Pool {
+    table: HashTable<Value>,
+}
+
+impl Pool {
+    /// The value held equal to `v`, which is held from now on when none was
+    fn intern(&mut self, v: &Value) -> Value {
+        if matches!(
+            v,
+            Value::Bool(_) | Value::Int(_) | Value::Str(_) | Value::Model(_)
+        ) {
+            return v.clone();
+        }
+        let h = v.hash64();
+        if let Some(x) = self.table.find(h, |x| x == v) {
+            return x.clone();
+        }
+        self.table.insert_unique(h, v.clone(), Value::hash64);
+        v.clone()
+    }
+
+    /// State `t` with each value the one held
+    fn state(&mut self, t: State<'_>) -> List<Value> {
+        match t {
+            State::Built(t) => t.iter().map(|v| self.intern(v)).collect(),
+            State::Held(t) => t.iter().map(|v| self.intern(v)).collect(),
+        }
+    }
+}
+
+/// Where [`Search::admit`] put a state: kept as the state with this id, or seen before as it
+enum Admitted {
+    New(u32),
+    Seen(u32),
+}
+
+/// The kept states, told apart by their keys: a table of their ids, by key hash
+#[derive(Default)]
+struct Seen {
+    table: HashTable<u32>,
+    /// Each kept state's key, by id, under a VIEW or SYMMETRY; empty when the key is the
+    /// state itself
+    keys: Vec<Value>,
+}
+
 struct Search<'m, 'p> {
     m: &'m Machine<'p>,
     prog: &'p Program,
     nodes: Vec<Node>,
-    seen: HashSet<Value, Build>,
+    seen: Seen,
+    pool: Pool,
     perms: Vec<HashMap<Atom, Value>>,
     stats: Stats,
     limits: Limits,
     start: Instant,
     /// The limit the search passed
     limit: Option<String>,
+    /// The state graph the liveness checks search, recorded when the program has any
+    live: Option<Recorder<'p>>,
 }
 
 /// Checks `prog`, giving up past `limits`
@@ -264,23 +376,34 @@ fn run_with(m: &Machine<'_>, prog: &Program, limits: Limits) -> Result<Found, St
     };
     // what TLC computes once at startup is done; what follows it computes for each state
     m.stage.set(crate::eval::Stage::Search);
+    let live = Plan::new(m).map_err(stop)?.map(Recorder::new);
     let mut s = Search {
         m,
         prog,
         nodes: Vec::new(),
-        seen: HashSet::default(),
+        seen: Seen::default(),
+        pool: Pool::default(),
         perms,
         stats: Stats::default(),
         limits,
         start,
         limit: None,
+        live,
     };
     let r = s.search();
-    s.stats.seconds = start.elapsed().as_secs_f64();
     if let Some(why) = s.limit.take() {
+        s.stats.seconds = start.elapsed().as_secs_f64();
         return Err(Stop::Limit(why));
     }
-    let (verdict, trace) = r.map_err(stop)?;
+    let (mut verdict, trace) = r.map_err(stop)?;
+    // the temporal properties are checked once the search found every state, and nothing
+    // else, as TLC checks them
+    if let (Verdict::Passed, Some(g)) = (&verdict, &s.live)
+        && let Some((property, lasso)) = live::check(m, g).map_err(stop)?
+    {
+        verdict = Verdict::LivenessViolated { property, lasso };
+    }
+    s.stats.seconds = start.elapsed().as_secs_f64();
     Ok((verdict, s.stats, trace))
 }
 
@@ -424,19 +547,22 @@ enum Failure {
 }
 
 impl<'m, 'p> Search<'m, 'p> {
-    /// The key a state is told apart by: its VIEW, or under SYMMETRY the least of its
-    /// permutations
-    fn key(&self, t: &List<Value>) -> R<Value> {
+    /// The key state `t` is told apart by when it is not the state itself: its VIEW, or
+    /// under SYMMETRY the least of its permutations, with the state when building the key
+    /// built it
+    fn derived_key(&self, t: State<'_>) -> R<Option<(Value, Option<List<Value>>)>> {
         if let Some(v) = &self.prog.view {
             if !self.perms.is_empty() {
                 return Err(Fault::unsupported("a VIEW together with a SYMMETRY"));
             }
-            return self.m.eval(v, &None, &Ctx::state(t))?.normalized();
+            let cx = Ctx::succ(None, t.st());
+            return Ok(Some((self.m.eval(v, &None, &cx)?.normalized()?, None)));
         }
-        let plain = Value::Seq(t.clone());
         if self.perms.is_empty() {
-            return Ok(plain);
+            return Ok(None);
         }
+        let built = t.to_list();
+        let plain = Value::Seq(built.clone());
         let mut best = plain.clone();
         for p in &self.perms {
             let q = permute(&plain, p)?;
@@ -444,16 +570,58 @@ impl<'m, 'p> Search<'m, 'p> {
                 best = q;
             }
         }
-        Ok(best)
+        Ok(Some((best, Some(built))))
+    }
+
+    /// Keeps state `t`, reached from `parent` by `action`, unless a state with its key is
+    /// kept already
+    fn admit(&mut self, t: State<'_>, parent: Option<u32>, action: Option<Label>) -> R<Admitted> {
+        let derived = self.derived_key(t)?;
+        let hash = match &derived {
+            Some((k, _)) => k.hash64(),
+            None => t.hash64(),
+        };
+        let Search {
+            nodes, seen, pool, ..
+        } = self;
+        let found = match &derived {
+            Some((k, _)) => seen.table.find(hash, |&j| seen.keys[j as usize] == *k),
+            None => seen
+                .table
+                .find(hash, |&j| t.same_as(&nodes[j as usize].state)),
+        };
+        if let Some(&j) = found {
+            return Ok(Admitted::Seen(j));
+        }
+        let id = nodes.len() as u32;
+        let state = match &derived {
+            Some((_, Some(built))) => pool.state(State::Built(built)),
+            _ => pool.state(t),
+        };
+        nodes.push(Node {
+            state,
+            parent,
+            action,
+        });
+        if let Some((k, _)) = derived {
+            seen.keys.push(k);
+        }
+        let Seen { table, keys } = seen;
+        table.insert_unique(hash, id, |&j| match keys.get(j as usize) {
+            Some(k) => k.hash64(),
+            None => Value::seq_hash(nodes[j as usize].state.iter()),
+        });
+        Ok(Admitted::New(id))
     }
 
     /// The first invariant `t`, a state at TLC level `level`, fails, as a code, with why when
     /// it fails to evaluate
-    fn invariants(&self, t: &[Value], level: u64) -> R<Option<(u32, String)>> {
+    fn invariants(&self, t: St<'_>, level: u64) -> R<Option<(u32, String)>> {
         self.m.level.set(level);
+        let cx = Ctx::succ(None, t);
         for (k, (_, e)) in self.prog.invariants.iter().enumerate() {
             let code = k as u32 + 1;
-            match self.m.eval(e, &None, &Ctx::state(t)) {
+            match self.m.eval(e, &None, &cx) {
                 Ok(Value::Bool(true)) => {}
                 Ok(Value::Bool(false)) => return Ok(Some((code, String::new()))),
                 Ok(v) => {
@@ -480,12 +648,12 @@ impl<'m, 'p> Search<'m, 'p> {
         &self,
         kind: PropertyKind,
         s: Option<&[Value]>,
-        t: &[Value],
+        t: St<'_>,
         level: u64,
     ) -> R<Option<usize>> {
         let (parts, cx) = match (kind, s) {
-            (PropertyKind::Initial, _) => (&self.prog.init_props, Ctx::state(t)),
-            (PropertyKind::Action, Some(s)) => (&self.prog.action_props, Ctx::step(s, t)),
+            (PropertyKind::Initial, _) => (&self.prog.init_props, Ctx::succ(None, t)),
+            (PropertyKind::Action, Some(s)) => (&self.prog.action_props, Ctx::succ(Some(s), t)),
             (PropertyKind::Action, None) => return Ok(None),
         };
         self.m.level.set(level);
@@ -506,16 +674,24 @@ impl<'m, 'p> Search<'m, 'p> {
 
     /// Whether `t`, a state at TLC level `level`, passes the CONSTRAINTs and, from `s`, the
     /// ACTION_CONSTRAINTs
-    fn in_model(&self, s: Option<&[Value]>, t: &[Value], level: u64) -> R<bool> {
+    fn in_model(&self, s: Option<&[Value]>, t: St<'_>, level: u64, known: &Known) -> R<bool> {
         self.m.level.set(level);
-        for c in &self.prog.constraints {
-            if !self.m.bool(c, &None, &Ctx::state(t))? {
+        // the conjuncts the enumeration asked hold, and the one after them gives its verdict
+        match &known.decided {
+            Some(Decided::False) => return Ok(false),
+            Some(Decided::Failed(f)) => return Err(f.clone()),
+            None => {}
+        }
+        let cx = Ctx::succ(None, t);
+        for c in &self.prog.conjuncts[known.held..] {
+            if !self.m.bool(c.at.expr(self.prog), &None, &cx)? {
                 return Ok(false);
             }
         }
         if let Some(s) = s {
+            let cx = Ctx::succ(Some(s), t);
             for c in &self.prog.action_constraints {
-                if !self.m.bool(c, &None, &Ctx::step(s, t))? {
+                if !self.m.bool(c, &None, &cx)? {
                     return Ok(false);
                 }
             }
@@ -551,8 +727,8 @@ impl<'m, 'p> Search<'m, 'p> {
         let res = {
             let this = &mut *self;
             let (found, level) = (&mut found, &mut level);
-            let mut emit = |t: &[Value], _: &crate::action::Act| -> R<bool> {
-                let t: List<Value> = List::from(t);
+            let mut emit = |t: Succ<'_>, _: &crate::action::Act, _: &Known| -> R<bool> {
+                let t: List<Value> = t.to_list();
                 this.stats.generated += 1;
                 if !uniq.insert(Value::Seq(t.clone())) {
                     return Ok(true);
@@ -598,16 +774,17 @@ impl<'m, 'p> Search<'m, 'p> {
                 let res = {
                     let this = &mut *self;
                     let (found, next_level) = (&mut found, &mut next_level);
-                    let mut emit = |t: &[Value], act: &crate::action::Act| -> R<bool> {
-                        count += 1;
-                        *found = this.successor(i, &s, t, act, depth + 1, next_level)?;
-                        m.level.set(depth);
-                        // and within one state's successors, however many it has
-                        if found.is_none() {
-                            this.within_limits()?;
-                        }
-                        Ok(found.is_none())
-                    };
+                    let mut emit =
+                        |t: Succ<'_>, act: &crate::action::Act, known: &Known| -> R<bool> {
+                            count += 1;
+                            *found = this.successor(i, &s, t, act, known, next_level)?;
+                            m.level.set(depth);
+                            // and within one state's successors, however many it has
+                            if found.is_none() {
+                                this.within_limits()?;
+                            }
+                            Ok(found.is_none())
+                        };
                     let mut sink = Sink::new(&mut emit);
                     enumerate_named(m, &prog.next, &None, &s, &mut buf, &start, &mut sink)
                 };
@@ -630,6 +807,9 @@ impl<'m, 'p> Search<'m, 'p> {
                 if count == 0 && self.prog.check_deadlock {
                     return self.failed(Failure::Deadlock(i));
                 }
+                if let Some(g) = &mut self.live {
+                    g.expanded(self.m, i)?;
+                }
                 self.within_limits()?;
             }
             level = next_level;
@@ -642,84 +822,96 @@ impl<'m, 'p> Search<'m, 'p> {
     fn initial(&mut self, t: List<Value>, level: &mut Vec<u32>) -> R<Option<Failure>> {
         // an error evaluating the CONSTRAINT or VIEW of an initial state stops the run as
         // one computing Init does
-        let kept = self
-            .in_model(None, &t, 1)
-            .and_then(|k| k.then(|| self.key(&t)).transpose())?;
-        let at = match kept {
-            Some(key) => {
-                if !self.seen.insert(key) {
-                    return Ok(None);
+        let at = if self.in_model(None, St::Full(&t), 1, &Known::NONE)? {
+            match self.admit(State::Built(&t), None, None)? {
+                Admitted::Seen(_) => return Ok(None),
+                Admitted::New(id) => {
+                    level.push(id);
+                    if let Some(g) = &mut self.live {
+                        g.state(self.m, id, &self.nodes[id as usize].state, true)?;
+                    }
+                    At::Kept(id)
                 }
-                let id = self.nodes.len() as u32;
-                self.nodes.push(Node {
-                    state: t.clone(),
-                    parent: None,
-                    action: None,
-                });
-                level.push(id);
-                At::Kept(id)
             }
-            None => At::Pruned {
+        } else {
+            At::Pruned {
                 parent: None,
                 state: t.clone(),
                 action: None,
-            },
+            }
         };
         // TLC checks a new initial state's invariants, then the PROPERTY's state predicates
-        if let Some((code, why)) = self.invariants(&t, 1)? {
+        if let Some((code, why)) = self.invariants(St::Full(&t), 1)? {
             return Ok(Some(Failure::Invariant(code, at, why)));
         }
         Ok(self
-            .properties(PropertyKind::Initial, None, &t, 1)?
+            .properties(PropertyKind::Initial, None, St::Full(&t), 1)?
             .map(|k| Failure::Property(PropertyKind::Initial, k, at)))
     }
 
     /// Checks successor `t` of kept state `i` as TLC does when it generates it: a state the
-    /// CONSTRAINT or ACTION_CONSTRAINT prunes, at TLC level `depth`, has its invariants
-    /// checked each time, and a kept one the first time
+    /// CONSTRAINT or ACTION_CONSTRAINT prunes has its invariants checked each time, and a
+    /// kept one the first time; `known` is what the enumeration asked of its CONSTRAINT
     fn successor(
         &mut self,
         i: u32,
         s: &List<Value>,
-        t: &[Value],
+        t: Succ<'_>,
         act: &crate::action::Act,
-        depth: u64,
+        known: &Known,
         next_level: &mut Vec<u32>,
     ) -> R<Option<Failure>> {
-        let t: List<Value> = List::from(t);
-        // an error evaluating a constraint is one computing the successor
-        let at = if !self.in_model(Some(s), &t, depth)? {
-            At::Pruned {
+        // its TLC level, one past the state expanded
+        let depth = self.stats.depth + 1;
+        /// Where the successor went, its state built only when a failure shows it
+        enum Went {
+            Pruned,
+            Seen,
+            Kept(u32),
+        }
+        let at = |went: &Went| match *went {
+            Went::Kept(id) => At::Kept(id),
+            Went::Pruned => At::Pruned {
                 parent: Some(i),
-                state: t.clone(),
+                state: t.to_list(),
                 action: Some(act.label()),
-            }
-        } else if !self.seen.insert(self.key(&t)?) {
-            At::Seen {
+            },
+            Went::Seen => At::Seen {
                 parent: i,
-                state: t.clone(),
+                state: t.to_list(),
                 action: act.label(),
-            }
+            },
+        };
+        // an error evaluating a constraint is one computing the successor
+        let went = if !self.in_model(Some(s), t.st(), depth, known)? {
+            Went::Pruned
         } else {
-            let id = self.nodes.len() as u32;
-            self.nodes.push(Node {
-                state: t.clone(),
-                parent: Some(i),
-                action: Some(act.label()),
-            });
-            next_level.push(id);
-            At::Kept(id)
+            let (went, to) = match self.admit(State::Held(t), Some(i), Some(act.label()))? {
+                Admitted::New(id) => {
+                    next_level.push(id);
+                    if let Some(g) = &mut self.live {
+                        g.state(self.m, id, &self.nodes[id as usize].state, false)?;
+                    }
+                    (Went::Kept(id), id)
+                }
+                Admitted::Seen(j) => (Went::Seen, j),
+            };
+            // the liveness graph's edge, the step Next took to a state it keeps
+            if let Some(g) = &mut self.live {
+                g.edge(i, to, act.label());
+            }
+            went
         };
         // TLC checks the invariants of a state it has not seen, then the PROPERTY's
         // [][A]_v on every step it generates
-        if !matches!(at, At::Seen { .. })
-            && let Some((code, why)) = self.invariants(&t, depth)?
+        if !matches!(went, Went::Seen)
+            && let Some((code, why)) = self.invariants(t.st(), depth)?
         {
-            return Ok(Some(Failure::Invariant(code, at, why)));
+            return Ok(Some(Failure::Invariant(code, at(&went), why)));
         }
         Ok(self
-            .properties(PropertyKind::Action, Some(s), &t, depth)?
-            .map(|k| Failure::Property(PropertyKind::Action, k, at)))
+            .properties(PropertyKind::Action, Some(s), t.st(), depth)?
+            .map(|k| Failure::Property(PropertyKind::Action, k, at(&went))))
     }
 
     /// The verdict and trace for the failure that stopped the search
@@ -862,30 +1054,14 @@ impl<'m, 'p> Search<'m, 'p> {
                 }
                 text.push_str(&format!("State {}: <{action}>\n", i + 1));
             }
-            let mut vars = Map::new();
-            let mut tla = Map::new();
-            let many = self.prog.vars.len() > 1;
-            for (k, (var, v)) in self.prog.vars.iter().zip(s.iter()).enumerate() {
-                if k > 0 {
-                    text.push('\n');
-                }
-                if many {
-                    text.push_str("/\\ ");
-                }
-                let mut shown = String::new();
-                v.write_tla(&mut shown);
-                text.push_str(var);
-                text.push_str(" = ");
-                text.push_str(&shown);
-                vars.insert(var.clone(), v.to_json());
-                tla.insert(var.clone(), Json::String(shown));
-            }
+            let (shown, vars, tla) = show_state(self.prog, s);
+            text.push_str(&shown);
             text.push_str("\n\n");
             let mut step = json!({
                 "action": action,
                 "state": i + 1,
-                "tla": Json::Object(tla),
-                "vars": Json::Object(vars),
+                "tla": tla,
+                "vars": vars,
             });
             // the dumps read an action's context from the arguments it was applied to
             if let Some(call) = label.as_ref().and_then(Label::call) {
@@ -905,6 +1081,31 @@ impl<'m, 'p> Search<'m, 'p> {
             json,
         }
     }
+}
+
+/// State `s` as TLC prints it in a trace, `/\ x = 1` a line for each variable when there
+/// are several, and as the runner's JSON: each variable's value, and its TLA+ text
+pub(crate) fn show_state(prog: &Program, s: &[Value]) -> (String, Json, Json) {
+    let mut text = String::new();
+    let mut vars = Map::new();
+    let mut tla = Map::new();
+    let many = prog.vars.len() > 1;
+    for (k, (var, v)) in prog.vars.iter().zip(s.iter()).enumerate() {
+        if k > 0 {
+            text.push('\n');
+        }
+        if many {
+            text.push_str("/\\ ");
+        }
+        let mut shown = String::new();
+        v.write_tla(&mut shown);
+        text.push_str(var);
+        text.push_str(" = ");
+        text.push_str(&shown);
+        vars.insert(var.clone(), v.to_json());
+        tla.insert(var.clone(), Json::String(shown));
+    }
+    (text, Json::Object(vars), Json::Object(tla))
 }
 
 #[derive(Clone, Copy)]

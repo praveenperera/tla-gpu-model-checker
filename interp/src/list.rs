@@ -147,12 +147,7 @@ impl<T: Part> List<T> {
         if h != UNKNOWN {
             return h;
         }
-        let mut h = mix(SEED ^ self.len() as u64);
-        for x in self.iter() {
-            h = mix(h ^ x.part_hash());
-        }
-        // a computed hash is never the marker of one not computed
-        let h = if h == UNKNOWN { 1 } else { h };
+        let h = hash_parts(self.iter());
         self.header().hash.set(h);
         h
     }
@@ -174,6 +169,16 @@ impl<T: Part> List<T> {
 }
 
 const SEED: u64 = 0x243f_6a88_85a3_08d3;
+
+/// The hash [`List::content_hash`] gives a list of `parts`, computed without one
+pub fn hash_parts<'a, T: Part + 'a>(parts: impl ExactSizeIterator<Item = &'a T>) -> u64 {
+    let mut h = mix(SEED ^ parts.len() as u64);
+    for x in parts {
+        h = mix(h ^ x.part_hash());
+    }
+    // a computed hash is never the marker of one not computed
+    if h == UNKNOWN { 1 } else { h }
+}
 
 /// Mixes a word into a well-spread hash: splitmix64's finalizer
 pub fn mix(mut x: u64) -> u64 {

@@ -8,7 +8,11 @@ repository.workspace = true
 publish = false
 
 [dependencies]
+# temporal formulas and their tableaux, built as the generator builds them
+warpspec-tableau = { path = "../tableau" }
 # the front end: SANY's checks, the lowered expression tree and TLC's cfg
 warpspec-syntax = { path = "../syntax" }
 # counterexample traces as the runner's JSON
 serde_json = { version = "1", features = ["preserve_order"] }
+# the table of kept states, probed by a successor's hash before the state is built
+hashbrown = { version = "0.16", default-features = false }

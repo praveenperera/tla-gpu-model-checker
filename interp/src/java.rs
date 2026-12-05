@@ -169,6 +169,26 @@ impl Java {
         )
     }
 
+    /// Whether its value is the same wherever it is evaluated and it interns no new
+    /// string: no effect, no read, no register, and a value of numbers, Booleans or the
+    /// strings it was given
+    pub(crate) fn same_everywhere(self) -> bool {
+        use Java::*;
+        match self {
+            Atoi | ToCbor | ChiSquare | SetToSeq | SetToSeqs | NodeOfRingNetwork | PointOnLine => {
+                true
+            }
+            // these build strings the check may not have interned yet
+            ToJson | ToJsonArray | ToJsonObject | FromCbor | SvgElemToString | TlcModelValue => {
+                false
+            }
+            IoEnv | IoEnvField | IoExec | IoEnvExec | IoExecTemplate | IoEnvExecTemplate
+            | Serialize | Deserialize | CsvWrite | CsvWriteRecord | CsvRead | CsvRecords
+            | JsonSerialize | JsonDeserialize | NdJsonSerialize | NdJsonDeserialize
+            | CborSerialize | CborDeserialize | TlcGetOrDefault => false,
+        }
+    }
+
     /// What evaluating it does beyond computing its value
     pub fn reach(self) -> Reach {
         use Java::*;
